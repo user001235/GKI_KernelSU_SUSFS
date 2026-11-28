@@ -417,6 +417,7 @@ jobs:
           allow_version_mismatch: true
 
       - name: Build Normal Kernel
+        id: kernel-build
         env:
           SOURCE_DATE_EPOCH: ${{ env.SOURCE_DATE_EPOCH }}
           KBUILD_BUILD_TIMESTAMP: ${{ env.KBUILD_BUILD_TIMESTAMP }}
@@ -426,6 +427,7 @@ jobs:
         with:
           version: ${{ inputs.version }}
           page_size: ${{ inputs.page_size }}
+          build_path_shield: ${{ inputs.version == 'android15-6.6' && steps.extract.outputs.sublevel == '163' && inputs.root_flavor == 'kernelsu' }}
 
       - name: ABI gate
         # Compares Module.symvers CRCs against the stock ABI of the tree that was
@@ -466,6 +468,37 @@ jobs:
           path: ${{ github.workspace }}/AnyKernel3/**
           if-no-files-found: ignore
           compression-level: 9
+
+      - name: Verify and pack Path Shield
+        if: steps.kernel-build.outputs.path_shield_ko != ''
+        shell: bash
+        env:
+          PATH_SHIELD_KO: ${{ steps.kernel-build.outputs.path_shield_ko }}
+        run: |
+          set -euo pipefail
+          image="AnyKernel3/Image"
+          kernel_release=$(LC_ALL=C strings "$image" | awk '/^Linux version / && !found {print $3; found = 1}')
+          vermagic=$(modinfo -F vermagic "$PATH_SHIELD_KO")
+          if [[ "$kernel_release" != 6.6.163 && "$kernel_release" != 6.6.163-* ]] ||
+             [[ "${vermagic%% *}" != "$kernel_release" ]]; then
+            echo "::error::Path Shield vermagic '$vermagic' does not match the 6.6.163 kernel image release '$kernel_release'."
+            exit 1
+          fi
+          echo "Path Shield vermagic: $vermagic"
+
+          artifact_dir="$RUNNER_TEMP/path-shield"
+          mkdir -p "$artifact_dir"
+          cp "$PATH_SHIELD_KO" "$artifact_dir/path_shield.ko"
+          bash modules/path-shield/scripts/pack_ksu.sh \
+            "$artifact_dir/path_shield.ko" "$artifact_dir/path_shield_lkm_ksu.zip"
+
+      - name: Upload Path Shield artifacts
+        if: steps.kernel-build.outputs.path_shield_ko != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.extract.outputs.file_name }}-PathShield
+          path: ${{ runner.temp }}/path-shield/
+          if-no-files-found: error
 
       - name: Write Build-verified only artifact metadata
         if: success() && inputs.root_flavor != '' && inputs.root_flavor != 'none'
