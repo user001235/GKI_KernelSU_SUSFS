@@ -1,0 +1,2 @@
+obj-m := path_shield.o
+ccflags-y += -Wno-unused-function -Wno-unused-variable
