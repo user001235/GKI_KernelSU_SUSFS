@@ -9,11 +9,19 @@ inputs:
     required: false
     type: string
     default: '4k'
+  build_path_shield:
+    description: 'Also build the Path Shield external module with Kleaf'
+    required: false
+    default: 'false'
   allow_version_mismatch:
     description: 'Whether to force-load version-mismatched modules'
     required: false
     type: boolean
     default: false
+outputs:
+  path_shield_ko:
+    description: 'Absolute path of the Path Shield module when built'
+    value: ${{ steps.kleaf.outputs.path_shield_ko }}
 runs:
   using: composite
   steps:
@@ -73,9 +81,12 @@ runs:
         build/build.sh -j"$(nproc)"
 
     - name: 'Build Kernel (Kleaf)'
+      id: kleaf
       if: ${{ !startsWith(inputs.version, 'android12') && !startsWith(inputs.version, 'android13') }}
       shell: bash
       working-directory: ${{ github.workspace }}/kernel
+      env:
+        BUILD_PATH_SHIELD: ${{ inputs.build_path_shield }}
       run: |
         set -euo pipefail
         # Kleaf evaluates build.config.gki.aarch64 in its own environment, so the
@@ -98,11 +109,26 @@ runs:
         if [ "${{ inputs.page_size }}" = "16k" ]; then
           PAGE_SIZE_FLAGS+=(--page_size=16k)
         fi
+        TARGETS=(//common:kernel_aarch64)
+        if [ "$BUILD_PATH_SHIELD" = "true" ]; then
+          mkdir -p path_shield
+          cp -r "$GITHUB_WORKSPACE/modules/path-shield/src/." path_shield/
+          TARGETS+=(//path_shield:path_shield_lkm)
+        fi
         tools/bazel build \
           --config=fast \
           "${PAGE_SIZE_FLAGS[@]}" \
           --defconfig_fragment=//common:wild_defconfig.fragment \
-          //common:kernel_aarch64
+          "${TARGETS[@]}"
+
+        if [ "$BUILD_PATH_SHIELD" = "true" ]; then
+          ko="$PWD/bazel-bin/path_shield/path_shield_lkm/path_shield.ko"
+          if [ ! -s "$ko" ]; then
+            echo "::error::Kleaf did not produce $ko"
+            exit 1
+          fi
+          echo "path_shield_ko=$ko" >> "$GITHUB_OUTPUT"
+        fi
     - name: 'Verify Page Size in Generated .config'
       shell: bash
       working-directory: ${{ github.workspace }}/kernel
