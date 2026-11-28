@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * path_shield.c (v3.1.0 Final - VFS/LSM 统一总闸门纯净版)
+ * path_shield.c (v3.3.0 Final - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT 版)
  * Target: Android GKI 6.6 (arm64, Clang/LLVM, kCFI, 无受保护符号依赖)
  *
  * 设计理念：
- * 直接在 Linux VFS/LSM 全部文件系统权限判定总闸门出口拦截，
- * 将命中 UID 过滤范围的进程收到的 -EACCES（可选含 -EPERM）统一改写为 -ENOENT：
- *   - 核心 VFS 总闸门：inode_permission (EXPORT_SYMBOL，覆盖所有目录遍历与访问的 DAC+SELinux)
- *   - 读/查属性 LSM 闸门：security_inode_getattr / security_file_open / security_inode_readlink /
- *     security_inode_follow_link / security_inode_getxattr / security_inode_listxattr / security_sb_statfs
- *   - 写/改属性 LSM 闸门：security_inode_setattr / security_inode_setxattr / security_inode_removexattr /
- *     security_inode_unlink / security_inode_rmdir / security_inode_rename / security_inode_link /
- *     security_inode_mkdir / security_inode_symlink
- *   - 可选自定义前缀强制隐藏：getname_flags（仅在配置 add 前缀时启用，零 fd 泄露）
- *
- * 审计加固要点：
- * 1. arm64 32 位返回值截断：上述 VFS/LSM 函数均返回 32 位 int (w0)，在 x0 中负数高位可能被零扩展，
- *    必须转为 32 位有符号 int 再与 -EACCES 比较。
- * 2. 零 GKI 受保护符号：使用内联宏 __kuid_val() 替代 from_kuid_munged / init_user_ns，无需签名即可加载。
- * 3. 100% 仅作用于文件系统，不拦截 socket/mmap/Binder 等非文件系统调用；永远放行 root 与内核线程。
- * 4. 安全卸载：先摘除 /proc 节点与全部探针，再经 synchronize_rcu() 释放内存，无竞态 Panic。
+ * 1. 17 个 VFS/LSM 文件系统权限总闸门：统一将命中 UID 范围进程的 -EACCES（可选 -EPERM）
+ *    改写为 -ENOENT，覆盖全部文件系统操作且不误伤网络/内存/Binder。
+ * 2. 8 个核心路径系统调用 ENOTDIR 闸门（默认开启，可在 rules.conf 通过 include_enotdir 开关）：
+ *    当 App 往目标路径后拼 "/x" 触发 -ENOTDIR 时，统一改写为 -ENOENT，堵死“文件/目录类型反推”。
+ * 3. 可选 getname_flags 前置隐藏：仅在配置了自定义 add 前缀时启用，零 fd 泄露。
  */
 
 #include <linux/module.h>
@@ -63,6 +52,10 @@ static bool include_eperm = false;
 module_param(include_eperm, bool, 0644);
 MODULE_PARM_DESC(include_eperm, "Also convert VFS/LSM -EPERM to -ENOENT (default: 0)");
 
+static bool include_enotdir = true;
+module_param(include_enotdir, bool, 0644);
+MODULE_PARM_DESC(include_enotdir, "Also convert path syscall -ENOTDIR to -ENOENT (default: 1)");
+
 /*
  * uid_mode:
  *   0 = 仅普通 Android 应用 (uid % 100000 >= 10000，含多用户与双开，默认最安全)
@@ -83,8 +76,9 @@ MODULE_PARM_DESC(max_uid, "Maximum UID when uid_mode=1 (0=unlimited)");
 
 /* ---------------- 统计计数器 ---------------- */
 
-static atomic64_t stat_eacces_rewritten = ATOMIC64_INIT(0);
-static atomic64_t stat_getname_masked   = ATOMIC64_INIT(0);
+static atomic64_t stat_eacces_rewritten  = ATOMIC64_INIT(0);
+static atomic64_t stat_enotdir_rewritten = ATOMIC64_INIT(0);
+static atomic64_t stat_getname_masked    = ATOMIC64_INIT(0);
 
 /* ---------------- RCU 保护的规则表（自定义强制隐藏前缀 / 豁免 UID） ---------------- */
 
@@ -283,11 +277,10 @@ static __always_inline void set_arm64_ret(struct pt_regs *regs, long val)
 #endif
 }
 
-/* ---------------- VFS / LSM 权限总闸门统一回调 ---------------- */
+/* ---------------- 1. VFS / LSM 权限总闸门回调（EACCES / 可选 EPERM -> ENOENT） ---------------- */
 
 static int vfs_gate_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	/* 非目标进程或已关闭全局转换时直接跳过 return handler，几乎零开销 */
 	if (!READ_ONCE(global_eacces) || !is_target_process())
 		return 1;
 	return 0;
@@ -295,11 +288,7 @@ static int vfs_gate_entry_handler(struct kretprobe_instance *ri, struct pt_regs 
 
 static int vfs_gate_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	/*
-	 * arm64 调用约定：所有 VFS/LSM 权限函数均返回 32 位 int (w0)，
-	 * 负数 -EACCES (-13) 在 x0 中高位可能为零扩展 (0x00000000fffffff3)，
-	 * 必须先转为 32 位有符号 int 再比较。
-	 */
+	/* arm64 上 VFS/LSM 函数返回 32 位 int (w0)，必须截断为 32 位有符号 int 比较 */
 	int ret = (int)get_arm64_ret(regs);
 
 	if (ret == -EACCES || (READ_ONCE(include_eperm) && ret == -EPERM)) {
@@ -309,7 +298,27 @@ static int vfs_gate_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 	return 0;
 }
 
-/* ---------------- 可选：getname_flags 自定义路径前缀强制隐藏 ---------------- */
+/* ---------------- 2. 核心路径系统调用回调（ENOTDIR -> ENOENT） ---------------- */
+
+static int enotdir_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	if (!READ_ONCE(include_enotdir) || !is_target_process())
+		return 1;
+	return 0;
+}
+
+static int enotdir_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	long ret = get_arm64_ret(regs);
+
+	if (ret == -ENOTDIR) {
+		set_arm64_ret(regs, -ENOENT);
+		atomic64_inc(&stat_enotdir_rewritten);
+	}
+	return 0;
+}
+
+/* ---------------- 3. 可选：getname_flags 自定义路径前缀强制隐藏 ---------------- */
 
 static int getname_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
@@ -340,41 +349,76 @@ static int getname_ret_handler(struct kretprobe_instance *ri, struct pt_regs *re
 	return 0;
 }
 
-/* ---------------- VFS / LSM 全覆盖探针表（100% 仅文件系统，零非文件误伤） ---------------- */
+/* ---------------- 探针表 ---------------- */
+
+enum probe_kind {
+	PROBE_VFS_EACCES = 0,
+	PROBE_SYS_ENOTDIR,
+	PROBE_VFS_GETNAME,
+};
 
 struct managed_probe {
 	const char *sym;
-	bool is_getname;
+	enum probe_kind kind;
 	bool registered;
 	struct kretprobe rp;
 };
 
 static struct managed_probe probes[] = {
-	/* 1. 核心 VFS 权限总入口 */
-	{ .sym = "inode_permission",           .is_getname = false },
+	/* 1. 核心 VFS/LSM 文件系统权限总闸门（EACCES -> ENOENT） */
+	{ .sym = "inode_permission",           .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_getattr",     .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_file_open",         .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_readlink",    .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_follow_link", .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_getxattr",    .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_listxattr",   .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_sb_statfs",         .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_setattr",     .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_setxattr",    .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_removexattr", .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_unlink",      .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_rmdir",       .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_rename",      .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_link",        .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_mkdir",       .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_symlink",     .kind = PROBE_VFS_EACCES  },
 
-	/* 2. 读/查属性/遍历符号链接 LSM 闸门 */
-	{ .sym = "security_inode_getattr",     .is_getname = false },
-	{ .sym = "security_file_open",         .is_getname = false },
-	{ .sym = "security_inode_readlink",    .is_getname = false },
-	{ .sym = "security_inode_follow_link", .is_getname = false },
-	{ .sym = "security_inode_getxattr",    .is_getname = false },
-	{ .sym = "security_inode_listxattr",   .is_getname = false },
-	{ .sym = "security_sb_statfs",         .is_getname = false },
+	/* 2. 全量 31 个 arm64 路径系统调用 ENOTDIR 闸门（ENOTDIR -> ENOENT，不被 ThinLTO 内联） */
+	{ .sym = "__arm64_sys_openat",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_openat2",           .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_newfstatat",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_statx",             .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_faccessat",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_faccessat2",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_readlinkat",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_chdir",             .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_statfs",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_inotify_add_watch", .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_truncate",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_mkdirat",           .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_unlinkat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_renameat2",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_linkat",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_symlinkat",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_fchmodat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_fchmodat2",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_fchownat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_utimensat",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_mknodat",           .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_execve",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_execveat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_getxattr",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_lgetxattr",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_listxattr",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_llistxattr",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_setxattr",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_lsetxattr",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_removexattr",       .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_lremovexattr",      .kind = PROBE_SYS_ENOTDIR },
 
-	/* 3. 写/删/改属性探测 LSM 闸门（堵死 rename/unlink/mkdir/setattr/xattr 探测） */
-	{ .sym = "security_inode_setattr",     .is_getname = false },
-	{ .sym = "security_inode_setxattr",    .is_getname = false },
-	{ .sym = "security_inode_removexattr", .is_getname = false },
-	{ .sym = "security_inode_unlink",      .is_getname = false },
-	{ .sym = "security_inode_rmdir",       .is_getname = false },
-	{ .sym = "security_inode_rename",      .is_getname = false },
-	{ .sym = "security_inode_link",        .is_getname = false },
-	{ .sym = "security_inode_mkdir",       .is_getname = false },
-	{ .sym = "security_inode_symlink",     .is_getname = false },
-
-	/* 4. 可选：自定义前缀强制隐藏（零 fd 泄露） */
-	{ .sym = "getname_flags",              .is_getname = true  },
+	/* 3. 可选：自定义前缀强制隐藏（零 fd 泄露） */
+	{ .sym = "getname_flags",              .kind = PROBE_VFS_GETNAME },
 };
 
 /* ---------------- 规则管理辅助函数 ---------------- */
@@ -503,16 +547,18 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	struct uid_exempt_node *u;
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v3.1.0 Final (VFS/LSM Unified Gate) ===\n");
-	seq_printf(m, "enabled:        %d\n", READ_ONCE(enabled) ? 1 : 0);
-	seq_printf(m, "global_eacces:  %d\n", READ_ONCE(global_eacces) ? 1 : 0);
-	seq_printf(m, "include_eperm:  %d\n", READ_ONCE(include_eperm) ? 1 : 0);
-	seq_printf(m, "uid_mode:       %d (0=apps>=10000, 1=range, 2=non-root)\n",
+	seq_puts(m, "=== path_shield LKM v3.3.0 Final (VFS/LSM + ENOTDIR) ===\n");
+	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled) ? 1 : 0);
+	seq_printf(m, "global_eacces:   %d\n", READ_ONCE(global_eacces) ? 1 : 0);
+	seq_printf(m, "include_eperm:   %d\n", READ_ONCE(include_eperm) ? 1 : 0);
+	seq_printf(m, "include_enotdir: %d\n", READ_ONCE(include_enotdir) ? 1 : 0);
+	seq_printf(m, "uid_mode:        %d (0=apps>=10000, 1=range, 2=non-root)\n",
 		   READ_ONCE(uid_mode));
-	seq_printf(m, "uid_range:      %u..%u (0=unlimited)\n",
+	seq_printf(m, "uid_range:       %u..%u (0=unlimited)\n",
 		   READ_ONCE(min_uid), READ_ONCE(max_uid));
-	seq_printf(m, "stats:          eacces->enoent=%lld, getname_masked=%lld\n",
+	seq_printf(m, "stats:           eacces->enoent=%lld, enotdir->enoent=%lld, getname_masked=%lld\n",
 		   (long long)atomic64_read(&stat_eacces_rewritten),
+		   (long long)atomic64_read(&stat_enotdir_rewritten),
 		   (long long)atomic64_read(&stat_getname_masked));
 
 	seq_puts(m, "\n[active_gates]\n");
@@ -537,7 +583,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 
 	seq_puts(m, "\n[commands]\n"
 		    "  enable <0|1>         global_eacces <0|1>   include_eperm <0|1>\n"
-		    "  uid_mode <0|1|2>     uid_range <min> <max>\n"
+		    "  include_enotdir <0|1> uid_mode <0|1|2>     uid_range <min> <max>\n"
 		    "  add </path/prefix>   del </path/prefix>    clear\n"
 		    "  exempt <uid>         unexempt <uid>        clear_exempt\n"
 		    "  reset_stats\n");
@@ -592,6 +638,10 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 		if (kstrtol(arg, 10, &val))
 			return -EINVAL;
 		WRITE_ONCE(include_eperm, val != 0);
+	} else if (strcmp(cmd, "include_enotdir") == 0 && arg) {
+		if (kstrtol(arg, 10, &val))
+			return -EINVAL;
+		WRITE_ONCE(include_enotdir, val != 0);
 	} else if (strcmp(cmd, "uid_mode") == 0 && arg) {
 		if (kstrtol(arg, 10, &val) || val < 0 || val > 2)
 			return -EINVAL;
@@ -641,6 +691,7 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "reset_stats") == 0) {
 		atomic64_set(&stat_eacces_rewritten, 0);
+		atomic64_set(&stat_enotdir_rewritten, 0);
 		atomic64_set(&stat_getname_masked, 0);
 	} else {
 		return -EINVAL;
@@ -683,12 +734,19 @@ static int __init path_shield_init(void)
 		probes[i].rp.maxactive = KRETPROBE_MAXACT;
 		probes[i].rp.data_size = 0;
 
-		if (probes[i].is_getname) {
-			probes[i].rp.entry_handler = getname_entry_handler;
-			probes[i].rp.handler = getname_ret_handler;
-		} else {
+		switch (probes[i].kind) {
+		case PROBE_VFS_EACCES:
 			probes[i].rp.entry_handler = vfs_gate_entry_handler;
 			probes[i].rp.handler = vfs_gate_ret_handler;
+			break;
+		case PROBE_SYS_ENOTDIR:
+			probes[i].rp.entry_handler = enotdir_entry_handler;
+			probes[i].rp.handler = enotdir_ret_handler;
+			break;
+		case PROBE_VFS_GETNAME:
+			probes[i].rp.entry_handler = getname_entry_handler;
+			probes[i].rp.handler = getname_ret_handler;
+			break;
 		}
 
 		ret = register_kretprobe(&probes[i].rp);
@@ -709,8 +767,9 @@ static int __init path_shield_init(void)
 		return -ENODEV;
 	}
 
-	pr_info(MODULE_TAG ": v3.1.0 loaded (%d/%zu gates active, global_eacces=%d, uid_mode=%d)\n",
-		active_cnt, ARRAY_SIZE(probes), global_eacces ? 1 : 0, uid_mode);
+	pr_info(MODULE_TAG ": v3.3.0 loaded (%d/%zu gates active, eacces=%d, enotdir=%d, uid_mode=%d)\n",
+		active_cnt, ARRAY_SIZE(probes),
+		global_eacces ? 1 : 0, include_enotdir ? 1 : 0, uid_mode);
 	return 0;
 }
 
@@ -737,7 +796,7 @@ static void __exit path_shield_exit(void)
 
 	synchronize_rcu();
 
-	pr_info(MODULE_TAG ": v3.1.0 unloaded cleanly\n");
+	pr_info(MODULE_TAG ": v3.3.0 unloaded cleanly\n");
 }
 
 module_init(path_shield_init);
@@ -745,5 +804,5 @@ module_exit(path_shield_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
-MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES-to-ENOENT Shield LKM v3.1 Final");
-MODULE_VERSION("3.1.0");
+MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.3 Full");
+MODULE_VERSION("3.3.0");
