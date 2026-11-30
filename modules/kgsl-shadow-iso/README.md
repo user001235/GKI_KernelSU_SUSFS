@@ -12,7 +12,7 @@
    - 完全移除 `vfs_ioctl` 的 `copy_from_user_nofault` 用户态缓冲区重读，普通应用无法通过并发篡改缓冲区污染 `shadow_pgoff`/`shadow_size` 或伪造上下文槽位。
    - 几何参数仅由模块加载参数与 `0500/0200` root 独占的 `/proc/kgsl_shadow_iso/ctl` 控制。
 3. **Kleaf 构建与安装检查**
-   - `pr-356` 上的 Android 15 GKI 6.6.163 / KernelSU / 4 KB 构建使用同一个 Kleaf 内核目标编译 KGSL 和 Path Shield。
+   - `pr-356` 上的 Android 15 GKI 6.6 LTS / KernelSU / 4 KB 构建使用同一个 Kleaf 内核目标编译 KGSL 和 Path Shield。补丁版本从 LTS 内核源码的 `Makefile` 读取。
    - CI 核对 KGSL 模块的 vermagic 和同次编译的内核镜像版本，并在 `*-KGSLShadowIso` 中上传 `kgsl_shadow_iso.ko` 和 `kgsl_shadow_iso_ksu_v1.2.0.zip`。
    - `customize.sh` 通过 KernelSU 的 BusyBox 检查设备架构和 Linux 6.6 版本。
 
