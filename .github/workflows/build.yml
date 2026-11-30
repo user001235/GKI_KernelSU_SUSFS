@@ -427,8 +427,8 @@ jobs:
         with:
           version: ${{ inputs.version }}
           page_size: ${{ inputs.page_size }}
-          build_path_shield: ${{ inputs.version == 'android15-6.6' && steps.extract.outputs.sublevel == '163' && inputs.root_flavor == 'kernelsu' }}
-          build_kgsl_shadow_iso: ${{ inputs.version == 'android15-6.6' && steps.extract.outputs.sublevel == '163' && inputs.root_flavor == 'kernelsu' && inputs.page_size == '4k' }}
+          build_path_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
+          build_kgsl_shadow_iso: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' && inputs.page_size == '4k' }}
 
       - name: ABI gate
         # Compares Module.symvers CRCs against the stock ABI of the tree that was
@@ -478,11 +478,12 @@ jobs:
         run: |
           set -euo pipefail
           image="AnyKernel3/Image"
+          expected_release="6.6.$SUBLEVEL"
           kernel_release=$(LC_ALL=C strings "$image" | awk '/^Linux version / && !found {print $3; found = 1}')
           vermagic=$(modinfo -F vermagic "$PATH_SHIELD_KO")
-          if [[ "$kernel_release" != 6.6.163 && "$kernel_release" != 6.6.163-* ]] ||
+          if [[ "$kernel_release" != "$expected_release" && "$kernel_release" != "$expected_release"[-+]* ]] ||
              [[ "${vermagic%% *}" != "$kernel_release" ]]; then
-            echo "::error::Path Shield vermagic '$vermagic' does not match the 6.6.163 kernel image release '$kernel_release'."
+            echo "::error::Path Shield vermagic '$vermagic' must match kernel image release '$kernel_release' for $expected_release."
             exit 1
           fi
           echo "Path Shield vermagic: $vermagic"
@@ -508,11 +509,12 @@ jobs:
           KGSL_SHADOW_ISO_KO: ${{ steps.kernel-build.outputs.kgsl_shadow_iso_ko }}
         run: |
           set -euo pipefail
+          expected_release="6.6.$SUBLEVEL"
           kernel_release=$(LC_ALL=C strings AnyKernel3/Image | awk '/^Linux version / && !found {print $3; found = 1}')
           vermagic=$(modinfo -F vermagic "$KGSL_SHADOW_ISO_KO")
-          if [[ "$kernel_release" != 6.6.163 && "$kernel_release" != 6.6.163-* ]] ||
+          if [[ "$kernel_release" != "$expected_release" && "$kernel_release" != "$expected_release"[-+]* ]] ||
              [[ "${vermagic%% *}" != "$kernel_release" ]]; then
-            echo "::error::KGSL Shadow Page Isolation vermagic '$vermagic' does not match the 6.6.163 kernel image release '$kernel_release'."
+            echo "::error::KGSL Shadow Page Isolation vermagic '$vermagic' must match kernel image release '$kernel_release' for $expected_release."
             exit 1
           fi
           echo "KGSL Shadow Page Isolation vermagic: $vermagic"
