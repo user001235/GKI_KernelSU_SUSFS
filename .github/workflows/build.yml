@@ -428,6 +428,7 @@ jobs:
           version: ${{ inputs.version }}
           page_size: ${{ inputs.page_size }}
           build_path_shield: ${{ inputs.version == 'android15-6.6' && steps.extract.outputs.sublevel == '163' && inputs.root_flavor == 'kernelsu' }}
+          build_kgsl_shadow_iso: ${{ inputs.version == 'android15-6.6' && steps.extract.outputs.sublevel == '163' && inputs.root_flavor == 'kernelsu' && inputs.page_size == '4k' }}
 
       - name: ABI gate
         # Compares Module.symvers CRCs against the stock ABI of the tree that was
@@ -498,6 +499,41 @@ jobs:
         with:
           name: ${{ steps.extract.outputs.file_name }}-PathShield
           path: ${{ runner.temp }}/path-shield/
+          if-no-files-found: error
+
+      - name: Verify and pack KGSL Shadow Page Isolation
+        if: steps.kernel-build.outputs.kgsl_shadow_iso_ko != ''
+        shell: bash
+        env:
+          KGSL_SHADOW_ISO_KO: ${{ steps.kernel-build.outputs.kgsl_shadow_iso_ko }}
+        run: |
+          set -euo pipefail
+          kernel_release=$(LC_ALL=C strings AnyKernel3/Image | awk '/^Linux version / && !found {print $3; found = 1}')
+          vermagic=$(modinfo -F vermagic "$KGSL_SHADOW_ISO_KO")
+          if [[ "$kernel_release" != 6.6.163 && "$kernel_release" != 6.6.163-* ]] ||
+             [[ "${vermagic%% *}" != "$kernel_release" ]]; then
+            echo "::error::KGSL Shadow Page Isolation vermagic '$vermagic' does not match the 6.6.163 kernel image release '$kernel_release'."
+            exit 1
+          fi
+          echo "KGSL Shadow Page Isolation vermagic: $vermagic"
+
+          artifact_dir="$RUNNER_TEMP/kgsl-shadow-iso"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p "$artifact_dir"
+          install -m 0644 "$KGSL_SHADOW_ISO_KO" "$artifact_dir/kgsl_shadow_iso.ko"
+          cp -r modules/kgsl-shadow-iso/ksu_module/. "$stage/"
+          install -m 0644 "$artifact_dir/kgsl_shadow_iso.ko" "$stage/kgsl_shadow_iso.ko"
+          chmod 0755 "$stage"/*.sh
+          chmod 0644 "$stage/module.prop" "$stage/config.conf"
+          (cd "$stage" && zip -qr9 "$artifact_dir/kgsl_shadow_iso_ksu_v1.2.0.zip" .)
+
+      - name: Upload KGSL Shadow Page Isolation artifacts
+        if: steps.kernel-build.outputs.kgsl_shadow_iso_ko != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.extract.outputs.file_name }}-KGSLShadowIso
+          path: ${{ runner.temp }}/kgsl-shadow-iso/
           if-no-files-found: error
 
       - name: Write Build-verified only artifact metadata
