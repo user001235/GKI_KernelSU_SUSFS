@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * path_shield.c (v3.3.0 Final - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT 版)
+ * path_shield.c (v3.3.1 Final - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT 版)
  * Target: Android GKI 6.6 (arm64, Clang/LLVM, kCFI, 无受保护符号依赖)
  *
  * 设计理念：
@@ -36,7 +36,8 @@
 #define MAX_PATH_CHECK      256
 #define MAX_RULES_COUNT     128
 #define MAX_EXEMPT_UIDS     128
-#define KRETPROBE_MAXACT    256
+#define KRETPROBE_MAXACT_HI 512
+#define KRETPROBE_MAXACT_LO 128
 
 /* ---------------- 模块启动参数 ---------------- */
 
@@ -360,13 +361,15 @@ enum probe_kind {
 struct managed_probe {
 	const char *sym;
 	enum probe_kind kind;
+	bool required;
+	bool high_freq;
 	bool registered;
 	struct kretprobe rp;
 };
 
 static struct managed_probe probes[] = {
 	/* 1. 核心 VFS/LSM 文件系统权限总闸门（EACCES -> ENOENT） */
-	{ .sym = "inode_permission",           .kind = PROBE_VFS_EACCES  },
+	{ .sym = "inode_permission",           .kind = PROBE_VFS_EACCES, .required = true, .high_freq = true },
 	{ .sym = "security_inode_getattr",     .kind = PROBE_VFS_EACCES  },
 	{ .sym = "security_file_open",         .kind = PROBE_VFS_EACCES  },
 	{ .sym = "security_inode_readlink",    .kind = PROBE_VFS_EACCES  },
@@ -547,7 +550,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	struct uid_exempt_node *u;
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v3.3.0 Final (VFS/LSM + ENOTDIR) ===\n");
+	seq_puts(m, "=== path_shield LKM v3.3.1 Final (VFS/LSM + ENOTDIR) ===\n");
 	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled) ? 1 : 0);
 	seq_printf(m, "global_eacces:   %d\n", READ_ONCE(global_eacces) ? 1 : 0);
 	seq_printf(m, "include_eperm:   %d\n", READ_ONCE(include_eperm) ? 1 : 0);
@@ -556,6 +559,19 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 		   READ_ONCE(uid_mode));
 	seq_printf(m, "uid_range:       %u..%u (0=unlimited)\n",
 		   READ_ONCE(min_uid), READ_ONCE(max_uid));
+	{
+		int act = 0;
+		long long missed_sum = 0;
+
+		for (i = 0; i < ARRAY_SIZE(probes); i++) {
+			if (probes[i].registered) {
+				act++;
+				missed_sum += probes[i].rp.nmissed;
+			}
+		}
+		seq_printf(m, "coverage:        %d/%zu active, total_nmissed=%lld\n",
+			   act, ARRAY_SIZE(probes), missed_sum);
+	}
 	seq_printf(m, "stats:           eacces->enoent=%lld, enotdir->enoent=%lld, getname_masked=%lld\n",
 		   (long long)atomic64_read(&stat_eacces_rewritten),
 		   (long long)atomic64_read(&stat_enotdir_rewritten),
@@ -724,6 +740,11 @@ static int __init path_shield_init(void)
 
 	for (i = 0; i < ARRAY_SIZE(probes); i++) {
 		if (!symbol_exists(probes[i].sym)) {
+			if (probes[i].required) {
+				pr_err(MODULE_TAG ": required symbol %s missing, aborting load\n",
+				       probes[i].sym);
+				goto err_unwind;
+			}
 			pr_info(MODULE_TAG ": symbol %s not present (possibly LTO-inlined), skipping\n",
 				probes[i].sym);
 			continue;
@@ -731,7 +752,7 @@ static int __init path_shield_init(void)
 
 		memset(&probes[i].rp, 0, sizeof(probes[i].rp));
 		probes[i].rp.kp.symbol_name = probes[i].sym;
-		probes[i].rp.maxactive = KRETPROBE_MAXACT;
+		probes[i].rp.maxactive = probes[i].high_freq ? KRETPROBE_MAXACT_HI : KRETPROBE_MAXACT_LO;
 		probes[i].rp.data_size = 0;
 
 		switch (probes[i].kind) {
@@ -751,9 +772,14 @@ static int __init path_shield_init(void)
 
 		ret = register_kretprobe(&probes[i].rp);
 		if (ret < 0) {
+			probes[i].registered = false;
+			if (probes[i].required) {
+				pr_err(MODULE_TAG ": required kretprobe(%s) failed: %d, aborting\n",
+				       probes[i].sym, ret);
+				goto err_unwind;
+			}
 			pr_warn(MODULE_TAG ": register_kretprobe(%s) failed: %d (skipped)\n",
 				probes[i].sym, ret);
-			probes[i].registered = false;
 		} else {
 			probes[i].registered = true;
 			active_cnt++;
@@ -762,15 +788,26 @@ static int __init path_shield_init(void)
 
 	if (active_cnt == 0) {
 		pr_err(MODULE_TAG ": no kretprobes could be registered, aborting load\n");
-		proc_remove(proc_entry);
-		proc_entry = NULL;
-		return -ENODEV;
+		goto err_unwind;
 	}
 
-	pr_info(MODULE_TAG ": v3.3.0 loaded (%d/%zu gates active, eacces=%d, enotdir=%d, uid_mode=%d)\n",
+	pr_info(MODULE_TAG ": v3.3.1 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
 		active_cnt, ARRAY_SIZE(probes),
-		global_eacces ? 1 : 0, include_enotdir ? 1 : 0, uid_mode);
+		enabled ? 1 : 0, global_eacces ? 1 : 0, include_enotdir ? 1 : 0, uid_mode);
 	return 0;
+
+err_unwind:
+	for (i = 0; i < ARRAY_SIZE(probes); i++) {
+		if (probes[i].registered) {
+			unregister_kretprobe(&probes[i].rp);
+			probes[i].registered = false;
+		}
+	}
+	if (proc_entry) {
+		proc_remove(proc_entry);
+		proc_entry = NULL;
+	}
+	return -ENODEV;
 }
 
 static void __exit path_shield_exit(void)
@@ -796,7 +833,7 @@ static void __exit path_shield_exit(void)
 
 	synchronize_rcu();
 
-	pr_info(MODULE_TAG ": v3.3.0 unloaded cleanly\n");
+	pr_info(MODULE_TAG ": v3.3.1 unloaded cleanly\n");
 }
 
 module_init(path_shield_init);
@@ -805,4 +842,4 @@ module_exit(path_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
 MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.3 Full");
-MODULE_VERSION("3.3.0");
+MODULE_VERSION("3.3.1");
