@@ -1,9 +1,24 @@
 #!/system/bin/sh
-# uninstall.sh - 卸载模块前安全 rmmod，防止残留内核探针
+# uninstall.sh - 卸载前先停用拦截，再重试安全 rmmod，不静默吞错
 
 BB="/data/adb/ksu/bin/busybox"
+PROC="/proc/path_shield"
 
+# 1. 立即关闭拦截开关，确保即使 rmmod 暂时受阻也不会继续拦截
+[ -w "$PROC" ] && echo "enable 0" > "$PROC" 2>/dev/null
+
+# 2. 最多重试 3 次卸载内核模块，并保留真实错误输出
 if "$BB" grep -q '^path_shield ' /proc/modules 2>/dev/null; then
-    "$BB" rmmod path_shield 2>/dev/null
+    TRY=1
+    while [ "$TRY" -le 3 ]; do
+        RM_OUT=$("$BB" rmmod path_shield 2>&1)
+        if [ $? -eq 0 ]; then
+            echo "[+] path_shield 已安全卸载"
+            exit 0
+        fi
+        "$BB" sleep 1
+        TRY=$((TRY + 1))
+    done
+    echo "[!] rmmod path_shield 失败（已先通过 enable 0 停用，重启后将彻底移除）: $RM_OUT" >&2
 fi
 exit 0

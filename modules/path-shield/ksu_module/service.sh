@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh - 开机完成后安全加载 path_shield.ko 并下发 rules.conf（兼容 CRLF，支持 exempt_pkg）
+# service.sh - 零空窗安全加载：先以 enabled=0 加载，全部规则与豁免写入成功后再开启总开关
 
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
@@ -11,33 +11,6 @@ PKG_LIST="/data/system/packages.list"
 
 log() {
     echo "$("$BB" date '+%Y-%m-%d %H:%M:%S') [path_shield] $1" >> "$LOG"
-}
-
-apply_conf() {
-    [ -f "$CONF" ] || return 0
-    while IFS= read -r line || [ -n "$line" ]; do
-        trimmed=$(echo "$line" | "$BB" tr -d '\r' | "$BB" sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-        [ -z "$trimmed" ] && continue
-        case "$trimmed" in
-            \#*) continue ;;
-            exempt_pkg\ *)
-                pkg=$(echo "$trimmed" | "$BB" awk '{print $2}')
-                if [ -n "$pkg" ] && [ -r "$PKG_LIST" ]; then
-                    uid=$("$BB" awk -v p="$pkg" '$1 == p {print $2; exit}' "$PKG_LIST")
-                    if [ -n "$uid" ]; then
-                        echo "exempt $uid" > "$PROC" 2>>"$LOG" && log "INFO: exempted $pkg (uid=$uid)"
-                    else
-                        log "WARN: exempt_pkg not installed: $pkg"
-                    fi
-                fi
-                ;;
-            *)
-                if ! echo "$trimmed" > "$PROC" 2>>"$LOG"; then
-                    log "WARN: failed to apply rule: $trimmed"
-                fi
-                ;;
-        esac
-    done < "$CONF"
 }
 
 "$BB" mkdir -p "$MODDIR/logs"
@@ -59,16 +32,18 @@ if [ ! -f "$KO" ]; then
     exit 0
 fi
 
+# 1. 先以 enabled=0 静默加载，消除“先拦截、后加豁免”的空窗期
 if ! "$BB" grep -q '^path_shield ' /proc/modules 2>/dev/null; then
-    INSMOD_OUT=$("$BB" insmod "$KO" 2>&1)
+    INSMOD_OUT=$("$BB" insmod "$KO" enabled=0 2>&1)
     INSMOD_RET=$?
     if [ "$INSMOD_RET" -ne 0 ]; then
         log "ERROR: insmod failed (ret=$INSMOD_RET, kernel=$(uname -r)): $INSMOD_OUT"
         exit 0
     fi
-    log "INFO: loaded $KO on kernel $(uname -r)"
+    log "INFO: loaded $KO (enabled=0) on kernel $(uname -r)"
 else
-    log "INFO: path_shield already loaded"
+    echo "enable 0" > "$PROC" 2>>"$LOG"
+    log "INFO: path_shield already loaded, paused for config apply"
 fi
 
 if [ ! -w "$PROC" ]; then
@@ -76,6 +51,54 @@ if [ ! -w "$PROC" ]; then
     exit 0
 fi
 
-apply_conf
-log "INFO: applied rules from $CONF"
+# 2. 先下发所有非 enable 的规则与豁免，最后再下发 enable 开关
+FINAL_ENABLE="1"
+FAIL_CNT=0
+
+if [ -f "$CONF" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        trimmed=$(echo "$line" | "$BB" tr -d '\r' | "$BB" sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        [ -z "$trimmed" ] && continue
+        case "$trimmed" in
+            \#*) continue ;;
+            enable\ *)
+                FINAL_ENABLE=$(echo "$trimmed" | "$BB" awk '{print $2}')
+                ;;
+            exempt_pkg\ *)
+                pkg=$(echo "$trimmed" | "$BB" awk '{print $2}')
+                if [ -n "$pkg" ] && [ -r "$PKG_LIST" ]; then
+                    uid=$("$BB" awk -v p="$pkg" '$1 == p {print $2; exit}' "$PKG_LIST")
+                    if [ -n "$uid" ]; then
+                        if err=$(echo "exempt $uid" 2>&1 > "$PROC"); then
+                            log "INFO: exempted $pkg (uid=$uid)"
+                        else
+                            FAIL_CNT=$((FAIL_CNT + 1))
+                            log "ERROR: failed exempt $pkg (uid=$uid): $err"
+                        fi
+                    else
+                        log "WARN: exempt_pkg not installed: $pkg"
+                    fi
+                fi
+                ;;
+            *)
+                if ! err=$(echo "$trimmed" 2>&1 > "$PROC"); then
+                    FAIL_CNT=$((FAIL_CNT + 1))
+                    log "ERROR: failed rule [$trimmed]: $err"
+                fi
+                ;;
+        esac
+    done < "$CONF"
+fi
+
+# 3. 全部规则就绪后，再统一开启/设置总开关
+if ! err=$(echo "enable $FINAL_ENABLE" 2>&1 > "$PROC"); then
+    FAIL_CNT=$((FAIL_CNT + 1))
+    log "ERROR: failed to set enable $FINAL_ENABLE: $err"
+fi
+
+if [ "$FAIL_CNT" -gt 0 ]; then
+    log "WARN: config applied with $FAIL_CNT error(s), enable=$FINAL_ENABLE"
+else
+    log "INFO: config applied cleanly (0 errors), enable=$FINAL_ENABLE"
+fi
 exit 0
