@@ -2,7 +2,8 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.2.0 (In-flight refcount-pinned + RCU-quiesced unload barrier)
+ * Version: 1.3.0 (Fail-closed OOM zero-page fallback + low-stack batched reclaim +
+ *                 exit_mmap-first probe ordering + in-flight refcount pinning)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
  *
@@ -12,31 +13,24 @@
  *        -> kgsl_paged_vmfault() -> vm_insert_page(vma, addr, page)
  *      (8 discontiguous 4KB System RAM pages, pgoff=0xeffff, size=32768,
  *       VmFlags: rd sh mr me ms dc de dd mm [VM_MIXEDMAP, VM_DONTCOPY]).
- *   2. Airtight in-flight & unload reference-count invariant:
- *      - Uses kretprobe on vm_insert_page():
- *        * entry_handler acquires an extra get_page(priv_page) UNDER mm_ht_lock
- *          and increments inflight_inserts BEFORE handing priv_page to
- *          vm_insert_page().
- *        * Thus, while vm_insert_page() is in flight (even before insert_page()
- *          takes its own PTE ref), the page is pinned by this call's refcount
- *          against both concurrent exit_mmap() and module_exit().
- *        * ret_handler queues deferred put_page(held_page) and decrements
- *          inflight_inserts, waking module_exit() when it reaches 0.
- *      - On module_exit():
- *        1) Set unloading=true and call synchronize_rcu() so all pre-existing
- *           entry_handlers finish and no new calls can start.
- *        2) Wait until inflight_inserts == 0 BEFORE unregistering krp_vm_ins_page,
- *           guaranteeing every in-flight vm_insert_page() completes its
- *           ret_handler cleanly.
- *        3) Only then unregister probes, flush deferred work, and drop the
- *           module's own single page references via put_page().
- *   3. Zero userspace double-fetch / TOCTOU:
- *      - No ioctl userspace buffer re-reads. shadow_pgoff and shadow_size
- *        are set strictly via module parameters or root-only (0500/0200)
- *        /proc/kgsl_shadow_iso/ctl.
- *   4. Zero kCFI violations & minimal KMI surface:
- *      - Standard kretprobe only (no indirect kallsyms calls).
- *      - Inline __kuid_val(current_uid()) (avoids from_kuid_munged).
+ *   2. Fail-closed OOM isolation guarantee:
+ *      - A permanent read-only fallback_zero_page is allocated once at module
+ *        init. If per-mm page or metadata allocation ever fails under extreme
+ *        OOM, vm_insert_page() receives a pinned reference to fallback_zero_page
+ *        rather than exposing the real memstore page.
+ *   3. Airtight in-flight & unload reference-count invariant:
+ *      - Registers krp_exit_mmap BEFORE krp_vm_ins_page so no isolated mm can
+ *        ever be created before exit cleanup is active.
+ *      - krp_vm_ins_page (maxactive=512) acquires an extra get_page() under
+ *        mm_ht_lock and increments inflight_inserts before handing the page to
+ *        vm_insert_page(); ret_handler queues deferred put_page() (drained in
+ *        32-pointer batches to keep kernel stack usage <= 256B) and wakes
+ *        module_exit() once inflight_inserts reaches 0.
+ *      - On module_exit(): set unloading=true -> synchronize_rcu() -> wait for
+ *        inflight_inserts==0 -> unregister probes -> flush work -> drop module
+ *        refs (including fallback_zero_page) via put_page().
+ *   4. Zero userspace double-fetch / TOCTOU & zero kCFI violations:
+ *      - No ioctl userspace buffer re-reads; inline __kuid_val(current_uid()).
  */
 
 #include <linux/module.h>
@@ -70,7 +64,7 @@
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.2.0"
+#define MOD_VER  "1.3.0"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
@@ -111,6 +105,9 @@ MODULE_PARM_DESC(shadow_size, "KGSL device shadow size in bytes (SM8750 default:
 /* Cached /dev/kgsl-3d0 rdev (learned from kernel inode->i_rdev, never userspace) */
 static atomic_t kgsl_rdev = ATOMIC_INIT(0);
 
+/* Permanent fail-closed read-only zero page used if OOM prevents per-mm alloc */
+static struct page *fallback_zero_page;
+
 /* Unload quiesce barrier for in-flight vm_insert_page() calls */
 static bool unloading;
 static atomic_t inflight_inserts = ATOMIC_INIT(0);
@@ -134,7 +131,7 @@ static DEFINE_SPINLOCK(mm_ht_lock);
 static DEFINE_HASHTABLE(mm_shadow_ht, KGSL_MM_HT_BITS);
 static atomic_t active_mm_count = ATOMIC_INIT(0);
 
-/* Deferred release queues (drops refs outside atomic kretprobe context) */
+/* Deferred release queues (drained in 32-pointer batches to minimize stack) */
 static DEFINE_SPINLOCK(free_list_lock);
 static LIST_HEAD(pending_free_list);
 static struct page *deferred_put_pages[KGSL_DEFER_PUT_CAP];
@@ -148,9 +145,10 @@ static unsigned int pool_count;
 static struct work_struct pool_refill_work;
 
 /* Telemetry counters */
-static atomic64_t hits_vm_ins_page = ATOMIC64_INIT(0);
-static atomic64_t hits_mm_cleanup  = ATOMIC64_INIT(0);
-static atomic64_t alloc_failures   = ATOMIC64_INIT(0);
+static atomic64_t hits_vm_ins_page    = ATOMIC64_INIT(0);
+static atomic64_t hits_fallback_zero  = ATOMIC64_INIT(0);
+static atomic64_t hits_mm_cleanup     = ATOMIC64_INIT(0);
+static atomic64_t alloc_failures      = ATOMIC64_INIT(0);
 
 static struct proc_dir_entry *proc_dir;
 
@@ -159,7 +157,7 @@ static inline u32 get_current_uid_val(void)
 	return __kuid_val(current_uid());
 }
 
-/* ---------- Page Pool & Deferred Release ---------- */
+/* ---------- Page Pool & Batched Deferred Release ---------- */
 
 static void pool_refill_fn(struct work_struct *work)
 {
@@ -264,12 +262,9 @@ static void free_mm_shadow_fn(struct work_struct *work)
 	for (;;) {
 		spin_lock_irqsave(&free_list_lock, flags);
 		list_splice_init(&pending_free_list, &local_list);
-		local_cnt = min_t(unsigned int, deferred_put_count, ARRAY_SIZE(local_pages));
-		if (local_cnt) {
-			deferred_put_count -= local_cnt;
-			memcpy(local_pages, &deferred_put_pages[deferred_put_count],
-			       local_cnt * sizeof(local_pages[0]));
-		}
+		local_cnt = min_t(unsigned int, deferred_put_count, KGSL_DEFER_PUT_BATCH);
+		for (i = 0; i < local_cnt; i++)
+			local_pages[i] = deferred_put_pages[--deferred_put_count];
 		spin_unlock_irqrestore(&free_list_lock, flags);
 
 		if (list_empty(&local_list) && local_cnt == 0)
@@ -388,7 +383,7 @@ static bool is_target_shadow_vma(struct vm_area_struct *vma, unsigned long addr,
 	return true;
 }
 
-/* ---------- Per-mm Shadow Table (returns page with caller's get_page ref) ---------- */
+/* ---------- Per-mm Shadow Table (fail-closed, returns pinned page) ---------- */
 
 static struct kgsl_mm_shadow *find_mm_shadow_locked(struct mm_struct *mm)
 {
@@ -401,10 +396,21 @@ static struct kgsl_mm_shadow *find_mm_shadow_locked(struct mm_struct *mm)
 	return NULL;
 }
 
+static struct page *pin_fallback_zero_page(void)
+{
+	if (likely(fallback_zero_page)) {
+		get_page(fallback_zero_page);
+		atomic64_inc(&hits_fallback_zero);
+		return fallback_zero_page;
+	}
+	return NULL;
+}
+
 /*
  * Returns the private zeroed page for (mm, page_idx) WITH an extra get_page()
- * reference acquired atomically under mm_ht_lock. Caller MUST release this
- * reference via queue_deferred_put_page() after vm_insert_page() returns.
+ * reference acquired atomically under mm_ht_lock. On OOM or race failure,
+ * falls back (fail-closed) to the pre-allocated read-only fallback_zero_page
+ * so the real memstore page is never exposed.
  */
 static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 						  unsigned int page_idx)
@@ -416,7 +422,7 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 	unsigned long flags;
 
 	if (page_idx >= KGSL_MAX_SHADOW_PAGES || !mm)
-		return NULL;
+		return pin_fallback_zero_page();
 
 	/* Fast path: entry and page already exist; pin under lock */
 	spin_lock_irqsave(&mm_ht_lock, flags);
@@ -432,14 +438,14 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 	/* Allocate outside spinlock */
 	new_page = pool_pop_page_atomic();
 	if (!new_page)
-		return NULL;
+		return pin_fallback_zero_page();
 
 	if (!entry) {
 		new_entry = kzalloc(sizeof(*new_entry), GFP_ATOMIC);
 		if (!new_entry) {
 			put_page(new_page);
 			atomic64_inc(&alloc_failures);
-			return NULL;
+			return pin_fallback_zero_page();
 		}
 		new_entry->mm = mm;
 		new_entry->uid = get_current_uid_val();
@@ -452,7 +458,7 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 		if (!new_entry) {
 			spin_unlock_irqrestore(&mm_ht_lock, flags);
 			put_page(new_page);
-			return NULL;
+			return pin_fallback_zero_page();
 		}
 		entry = new_entry;
 		new_entry = NULL;
@@ -535,11 +541,6 @@ static int krp_vm_insert_page_ret(struct kretprobe_instance *ri,
 {
 	struct insert_page_krp_data *data = (struct insert_page_krp_data *)ri->data;
 
-	/*
-	 * vm_insert_page() has now returned (and taken its own PTE get_page()
-	 * if it succeeded). Drop our in-flight reference asynchronously and
-	 * signal unload waiter if this was the last in-flight call.
-	 */
 	if (data->held_page) {
 		queue_deferred_put_page(data->held_page);
 		data->held_page = NULL;
@@ -607,7 +608,7 @@ static struct kretprobe krp_vm_ins_page = {
 	.entry_handler  = krp_vm_insert_page_entry,
 	.handler        = krp_vm_insert_page_ret,
 	.data_size      = sizeof(struct insert_page_krp_data),
-	.maxactive      = 128,
+	.maxactive      = 512,
 };
 
 static struct kretprobe krp_exit_mmap = {
@@ -615,7 +616,7 @@ static struct kretprobe krp_exit_mmap = {
 	.entry_handler  = krp_exit_mmap_entry,
 	.handler        = krp_exit_mmap_ret,
 	.data_size      = sizeof(struct exit_mmap_krp_data),
-	.maxactive      = 32,
+	.maxactive      = 64,
 };
 
 static bool krp_vm_ins_page_ok;
@@ -659,7 +660,10 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "probes: vm_insert_page=%d exit_mmap=%d\n",
 		   krp_vm_ins_page_ok, krp_exit_mmap_ok);
 	seq_printf(m, "hits_vm_insert_page: %lld\n", atomic64_read(&hits_vm_ins_page));
+	seq_printf(m, "hits_fallback_zero: %lld\n", atomic64_read(&hits_fallback_zero));
 	seq_printf(m, "hits_mm_cleanup: %lld\n", atomic64_read(&hits_mm_cleanup));
+	seq_printf(m, "nmissed_vm_insert_page: %d\n", krp_vm_ins_page.nmissed);
+	seq_printf(m, "nmissed_exit_mmap: %d\n", krp_exit_mmap.nmissed);
 	seq_printf(m, "alloc_failures: %lld\n", atomic64_read(&alloc_failures));
 
 	spin_lock_irqsave(&uid_lock, flags);
@@ -788,13 +792,22 @@ static int __init kgsl_shadow_iso_init(void)
 	INIT_WORK(&pool_refill_work, pool_refill_fn);
 	INIT_WORK(&free_work, free_mm_shadow_fn);
 
+	/* Allocate permanent fail-closed read-only zero page */
+	fallback_zero_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!fallback_zero_page) {
+		pr_err(MOD_NAME ": failed to allocate fallback zero page\n");
+		return -ENOMEM;
+	}
+
 	pool_refill_fn(&pool_refill_work);
 
-	/* Install cleanup before the probe that can allocate shadow pages. */
+	/* Register exit_mmap cleanup probe BEFORE vm_insert_page */
 	ret = register_kretprobe(&krp_exit_mmap);
 	if (ret != 0) {
 		pr_err(MOD_NAME ": register_kretprobe(exit_mmap) failed: %d\n", ret);
 		drain_page_pool();
+		put_page(fallback_zero_page);
+		fallback_zero_page = NULL;
 		return ret;
 	}
 	krp_exit_mmap_ok = true;
@@ -805,6 +818,8 @@ static int __init kgsl_shadow_iso_init(void)
 		unregister_kretprobe(&krp_exit_mmap);
 		krp_exit_mmap_ok = false;
 		drain_page_pool();
+		put_page(fallback_zero_page);
+		fallback_zero_page = NULL;
 		return ret;
 	}
 	krp_vm_ins_page_ok = true;
@@ -832,9 +847,8 @@ static void __exit kgsl_shadow_iso_exit(void)
 		remove_proc_subtree(MOD_NAME, NULL);
 
 	/*
-	 * 1. Block new vm_insert_page substitutions and wait an RCU grace period
-	 *    so every entry_handler started prior to unloading=true has finished
-	 *    incrementing inflight_inserts (kprobe handlers run in RCU read-side).
+	 * 1. Block new substitutions and wait an RCU grace period so every
+	 *    pre-existing entry_handler finishes incrementing inflight_inserts.
 	 */
 	WRITE_ONCE(unloading, true);
 	synchronize_rcu();
@@ -846,7 +860,7 @@ static void __exit kgsl_shadow_iso_exit(void)
 	while (atomic_read(&inflight_inserts) > 0)
 		wait_for_completion_timeout(&inflight_done, msecs_to_jiffies(200));
 
-	/* 3. Now zero in-flight calls remain; safe to unregister both probes. */
+	/* 3. Now zero in-flight calls remain; unregister vm_insert_page then exit_mmap. */
 	if (krp_vm_ins_page_ok)
 		unregister_kretprobe(&krp_vm_ins_page);
 	if (krp_exit_mmap_ok)
@@ -873,9 +887,14 @@ static void __exit kgsl_shadow_iso_exit(void)
 		release_entry_pages(entry);
 	}
 
-	/* Flush any final deferred puts */
 	flush_work(&free_work);
 	drain_page_pool();
+
+	if (fallback_zero_page) {
+		put_page(fallback_zero_page);
+		fallback_zero_page = NULL;
+	}
+
 	pr_info(MOD_NAME ": v%s unloaded cleanly\n", MOD_VER);
 }
 
@@ -884,5 +903,5 @@ module_exit(kgsl_shadow_iso_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("kgsl_shadow_iso");
-MODULE_DESCRIPTION("In-flight pinned, refcount-safe KGSL private shadow page isolation on GKI 6.6");
+MODULE_DESCRIPTION("Fail-closed, refcount-safe KGSL private shadow page isolation on GKI 6.6");
 MODULE_VERSION(MOD_VER);
