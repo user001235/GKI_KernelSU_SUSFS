@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh - 零空窗安全加载：先以 enabled=0 加载，全部规则与豁免写入成功后再开启总开关
+# service.sh - 零空窗 + 失败保护（Fail-Safe）：任一规则写入失败则保持停用 enable 0
 
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
@@ -51,7 +51,7 @@ if [ ! -w "$PROC" ]; then
     exit 0
 fi
 
-# 2. 先下发所有非 enable 的规则与豁免，最后再下发 enable 开关
+# 2. 先下发所有非 enable 的规则与豁免
 FINAL_ENABLE="1"
 FAIL_CNT=0
 
@@ -88,17 +88,22 @@ if [ -f "$CONF" ]; then
                 ;;
         esac
     done < "$CONF"
-fi
-
-# 3. 全部规则就绪后，再统一开启/设置总开关
-if ! err=$(echo "enable $FINAL_ENABLE" 2>&1 > "$PROC"); then
-    FAIL_CNT=$((FAIL_CNT + 1))
-    log "ERROR: failed to set enable $FINAL_ENABLE: $err"
-fi
-
-if [ "$FAIL_CNT" -gt 0 ]; then
-    log "WARN: config applied with $FAIL_CNT error(s), enable=$FINAL_ENABLE"
 else
-    log "INFO: config applied cleanly (0 errors), enable=$FINAL_ENABLE"
+    FAIL_CNT=$((FAIL_CNT + 1))
+    log "ERROR: config file not found: $CONF"
 fi
+
+# 3. 失败保护：只要有任意规则写入失败，强制保持停用 (enable 0)，绝不启用半残配置
+if [ "$FAIL_CNT" -gt 0 ]; then
+    echo "enable 0" > "$PROC" 2>>"$LOG"
+    log "ERROR: $FAIL_CNT rule(s) failed; keeping module disabled (enable=0) for safety"
+    exit 0
+fi
+
+if ! err=$(echo "enable $FINAL_ENABLE" 2>&1 > "$PROC"); then
+    log "ERROR: failed to set enable $FINAL_ENABLE: $err"
+    exit 0
+fi
+
+log "INFO: config applied cleanly (0 errors), enable=$FINAL_ENABLE"
 exit 0

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# action.sh - 零空窗热重载：先暂停拦截，全部写入校验后再恢复总开关，不吞错、不误报成功
+# action.sh - 零空窗 + 失败保护热重载：任一规则写入失败则保持停用 (enable 0) 并返回失败
 
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
@@ -60,7 +60,16 @@ else
     FAIL_CNT=$((FAIL_CNT + 1))
 fi
 
-# 3. 全部写入完成后再恢复总开关
+# 3. 失败保护：只要有任意规则写入失败，保持停用 (enable 0) 并返回非 0，不启用不完整配置
+if [ "$FAIL_CNT" -gt 0 ]; then
+    echo "enable 0" > "$PROC" 2>/dev/null
+    echo ""
+    "$BB" cat "$PROC"
+    echo ""
+    echo "[!] 有 $FAIL_CNT 条规则写入失败，已保持停用 (enable 0) 以防半残配置生效，请修正 rules.conf 后重试！"
+    exit 1
+fi
+
 write_proc "enable $FINAL_ENABLE"
 
 echo ""
@@ -68,7 +77,7 @@ echo ""
 echo ""
 
 if [ "$FAIL_CNT" -gt 0 ]; then
-    echo "[!] 重载完成，但有 $FAIL_CNT 条规则写入失败，请检查上方报错！"
+    echo "[!] 开启总开关失败，模块仍处于停用状态！"
     exit 1
 fi
 
