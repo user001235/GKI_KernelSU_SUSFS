@@ -13,6 +13,10 @@ inputs:
     description: 'Also build the Path Shield external module with Kleaf'
     required: false
     default: 'false'
+  build_kgsl_shadow_iso:
+    description: 'Also build the KGSL Shadow Page Isolation external module with Kleaf'
+    required: false
+    default: 'false'
   allow_version_mismatch:
     description: 'Whether to force-load version-mismatched modules'
     required: false
@@ -22,6 +26,9 @@ outputs:
   path_shield_ko:
     description: 'Absolute path of the Path Shield module when built'
     value: ${{ steps.kleaf.outputs.path_shield_ko }}
+  kgsl_shadow_iso_ko:
+    description: 'Absolute path of the KGSL Shadow Page Isolation module when built'
+    value: ${{ steps.kleaf.outputs.kgsl_shadow_iso_ko }}
 runs:
   using: composite
   steps:
@@ -87,6 +94,7 @@ runs:
       working-directory: ${{ github.workspace }}/kernel
       env:
         BUILD_PATH_SHIELD: ${{ inputs.build_path_shield }}
+        BUILD_KGSL_SHADOW_ISO: ${{ inputs.build_kgsl_shadow_iso }}
       run: |
         set -euo pipefail
         # Kleaf evaluates build.config.gki.aarch64 in its own environment, so the
@@ -115,6 +123,11 @@ runs:
           cp -r "$GITHUB_WORKSPACE/modules/path-shield/src/." path_shield/
           TARGETS+=(//path_shield:path_shield_lkm)
         fi
+        if [ "$BUILD_KGSL_SHADOW_ISO" = "true" ]; then
+          mkdir -p kgsl_shadow_iso
+          cp -r "$GITHUB_WORKSPACE/modules/kgsl-shadow-iso/src/." kgsl_shadow_iso/
+          TARGETS+=(//kgsl_shadow_iso:kgsl_shadow_iso_lkm)
+        fi
         tools/bazel build \
           --config=fast \
           "${PAGE_SIZE_FLAGS[@]}" \
@@ -128,6 +141,14 @@ runs:
             exit 1
           fi
           echo "path_shield_ko=$ko" >> "$GITHUB_OUTPUT"
+        fi
+        if [ "$BUILD_KGSL_SHADOW_ISO" = "true" ]; then
+          ko="$PWD/bazel-bin/kgsl_shadow_iso/kgsl_shadow_iso_lkm/kgsl_shadow_iso.ko"
+          if [ ! -s "$ko" ]; then
+            echo "::error::Kleaf did not produce $ko"
+            exit 1
+          fi
+          echo "kgsl_shadow_iso_ko=$ko" >> "$GITHUB_OUTPUT"
         fi
     - name: 'Verify Page Size in Generated .config'
       shell: bash
