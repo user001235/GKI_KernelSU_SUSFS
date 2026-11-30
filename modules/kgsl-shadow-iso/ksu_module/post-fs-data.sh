@@ -14,7 +14,7 @@ log() {
 }
 
 : > "$LOGFILE"
-log "post-fs-data start (v1.2.0)"
+log "post-fs-data start (v1.3.0)"
 
 ENABLED=1
 MODE="all_untrusted"

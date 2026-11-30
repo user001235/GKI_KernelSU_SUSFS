@@ -1,6 +1,6 @@
 id=kgsl_shadow_iso
 name=KGSL Shadow Page Isolation (GKI 6.6)
-version=v1.2.0
-versionCode=120
+version=v1.3.0
+versionCode=130
 author=kgsl_shadow_iso
 description=Refcount-safe per-process private shadow page isolation for Qualcomm SM8750 /dev/kgsl-3d0 memstore on Linux 6.6 (kCFI + MODVERSIONS safe, zero ioctl double-fetch).
