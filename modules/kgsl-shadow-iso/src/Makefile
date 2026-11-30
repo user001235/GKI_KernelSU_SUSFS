@@ -1,21 +1,25 @@
-# Out-of-tree GKI 6.6 (android15-6.6, aarch64) LKM Makefile
-# Matches Android Clang 18.0.0 (r510928) + LLD 18.0.0, CONFIG_CFI_CLANG=y, CONFIG_MODVERSIONS=y
-# Module signing is intentionally disabled for CONFIG_MODULE_SIG_PROTECT=y compatibility.
+# Kleaf passes KERNEL_SRC, M, O, and its configured toolchain arguments.
+# Standalone builds use KDIR and the local toolchain defaults.
 
+ifneq ($(KERNEL_SRC),)
+kernel_dir := $(KERNEL_SRC)
+else
 KDIR ?= $(CURDIR)/../kernel_out
+kernel_dir := $(KDIR)
+M ?= $(CURDIR)
 ARCH ?= arm64
 LLVM ?= 1
 LLVM_IAS ?= 1
 CROSS_COMPILE ?= aarch64-linux-gnu-
 
-MAKE_ARGS := ARCH=$(ARCH) LLVM=$(LLVM) LLVM_IAS=$(LLVM_IAS) \
-             CROSS_COMPILE=$(CROSS_COMPILE) \
-             CONFIG_MODULE_SIG=n CONFIG_MODULE_SIG_ALL=n
+standalone_args := ARCH=$(ARCH) LLVM=$(LLVM) LLVM_IAS=$(LLVM_IAS) \
+                   CROSS_COMPILE=$(CROSS_COMPILE) \
+                   CONFIG_MODULE_SIG=n CONFIG_MODULE_SIG_ALL=n
+endif
 
-.PHONY: all clean
+.PHONY: all modules modules_install clean
 
-all:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) $(MAKE_ARGS) modules
+all: modules
 
-clean:
-	$(MAKE) -C $(KDIR) M=$(CURDIR) $(MAKE_ARGS) clean
+modules modules_install clean:
+	$(MAKE) -C "$(kernel_dir)" M="$(M)" $(if $(O),O="$(O)") $(standalone_args) $@
