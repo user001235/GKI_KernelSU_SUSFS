@@ -1,2 +1,2 @@
 obj-m := kgsl_shadow_iso.o
-ccflags-y := -O2 -Wall -Wextra -Wno-unused-parameter -I$(src)
+ccflags-y := -O2 -Wno-unused-parameter -I$(src)
