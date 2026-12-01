@@ -1,6 +1,6 @@
 id=kgsl_shadow_iso
-name=KGSL Shadow Page Isolation (GKI 6.6)
-version=v1.3.0
-versionCode=130
+name=KGSL 私有影子页隔离 (GKI 6.6)
+version=v1.4.0
+versionCode=140
 author=kgsl_shadow_iso
-description=Refcount-safe per-process private shadow page isolation for Qualcomm SM8750 /dev/kgsl-3d0 memstore on Linux 6.6 (kCFI + MODVERSIONS safe, zero ioctl double-fetch).
+description=基于 GKI 6.6 的高通 SM8750 (/dev/kgsl-3d0) 私有影子页隔离内核模块：为第三方应用分配独立零页并仅同步自身 GPU 上下文槽位，阻断跨进程 GPU 时间戳侧信道泄露，避免 Vulkan/Skia 帧回调堆积闪退。

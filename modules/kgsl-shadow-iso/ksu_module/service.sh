@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU service.sh: resolve package names to UIDs after boot and apply /proc/kgsl_shadow_iso/ctl rules.
+# KernelSU service.sh: 开机后解析包名 UID 并下发至 /proc/kgsl_shadow_iso/ctl
 
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
@@ -25,6 +25,8 @@ fi
 ENABLED=1
 MODE="all_untrusted"
 MIN_UID=10000
+SYNC_OWN_CTX=1
+SYNC_INTERVAL_MS=4
 SHADOW_PGOFF="0xeffff"
 SHADOW_SIZE=32768
 TARGET_PACKAGES=""
@@ -34,6 +36,8 @@ EXEMPT_PACKAGES=""
 
 "$BB" printf 'clear_uids\n' > "$CTL"
 "$BB" printf 'min_uid %s\n' "$MIN_UID" > "$CTL"
+"$BB" printf 'sync_interval_ms %s\n' "$SYNC_INTERVAL_MS" > "$CTL"
+"$BB" printf 'sync_own_ctx %s\n' "$SYNC_OWN_CTX" > "$CTL"
 "$BB" printf 'shadow %s %s\n' "${SHADOW_PGOFF#0x}" "$SHADOW_SIZE" > "$CTL"
 "$BB" printf 'mode %s\n' "$MODE" > "$CTL"
 "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL"
@@ -58,4 +62,4 @@ if [ -n "$PKG_LIST" ] && [ -r /data/system/packages.list ]; then
     done
 fi
 
-log "service.sh: applied config (mode=$MODE, rules=$ADDED)"
+log "service.sh: applied config (mode=$MODE, sync_own_ctx=$SYNC_OWN_CTX, rules=$ADDED)"

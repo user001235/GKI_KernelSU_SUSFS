@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU post-fs-data.sh: load kgsl_shadow_iso.ko early before app zygote starts.
+# KernelSU post-fs-data.sh: 早期加载 kgsl_shadow_iso.ko
 
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
@@ -14,11 +14,13 @@ log() {
 }
 
 : > "$LOGFILE"
-log "post-fs-data start (v1.3.0)"
+log "post-fs-data start (v1.4.0)"
 
 ENABLED=1
 MODE="all_untrusted"
 MIN_UID=10000
+SYNC_OWN_CTX=1
+SYNC_INTERVAL_MS=4
 SHADOW_PGOFF="0xeffff"
 SHADOW_SIZE=32768
 
@@ -44,12 +46,14 @@ OUT="$(insmod "$KO" \
     enabled="$ENABLED" \
     mode="$MODE_NUM" \
     min_uid="$MIN_UID" \
+    sync_own_ctx="$SYNC_OWN_CTX" \
+    sync_interval_ms="$SYNC_INTERVAL_MS" \
     shadow_pgoff="$SHADOW_PGOFF" \
     shadow_size="$SHADOW_SIZE" 2>&1)"
 RC=$?
 
 if [ "$RC" -eq 0 ]; then
-    log "insmod OK (enabled=$ENABLED mode=$MODE min_uid=$MIN_UID pgoff=$SHADOW_PGOFF size=$SHADOW_SIZE)"
+    log "insmod OK (enabled=$ENABLED mode=$MODE min_uid=$MIN_UID sync_own_ctx=$SYNC_OWN_CTX interval=${SYNC_INTERVAL_MS}ms pgoff=$SHADOW_PGOFF size=$SHADOW_SIZE)"
 else
     log "insmod FAILED (rc=$RC): $OUT"
 fi
