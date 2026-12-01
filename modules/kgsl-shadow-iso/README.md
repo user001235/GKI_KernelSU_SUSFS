@@ -1,27 +1,17 @@
-# KGSL Shadow Page Isolation v1.3.0 (Android GKI 6.6 LKM + KernelSU)
+# KGSL 私有影子页隔离 v1.4.0 (Android GKI 6.6 LKM + KernelSU)
 
-基于实机 `kgsl_shadow_report.txt` 与真实 `msm_kgsl.ko` 反汇编验证的**安全精简版** SM8750 `/dev/kgsl-3d0` memstore 私有影子页隔离方案。
+基于实机 `kgsl_shadow_report.txt`、真实 `msm_kgsl.ko` 反汇编与实机 tombstone 定位结果打磨的 **SM8750 `/dev/kgsl-3d0` memstore 私有影子页隔离**完整工程。
 
-## v1.3.0 隔离机制
+## v1.4.0 核心升级
 
-1. **单一已证实映射路径 + 原生引用计数安全**：
-   - 反汇编实机 `msm_kgsl.ko` 证实，SM8750 离散 memstore 缺页路径为 `kgsl_memstore_vm_fault → kgsl_paged_vmfault → vm_insert_page(vma, addr, page)`。
-   - 模块在交出影子页前持有临时页引用，插页返回后释放该引用。插页成功时页表会持有自己的引用。模块卸载会等待在途插页返回。
-   - 命中探针后，如果私有页或元数据分配失败，使用模块初始化时预分配的零页。`hits_fallback_zero` 记录零页回退次数，`nmissed_*` 显示探针漏命中计数。
-2. **彻底消除 `ioctl` 用户态二次读取（Zero TOCTOU）**：
-   - 完全移除 `vfs_ioctl` 的 `copy_from_user_nofault` 用户态缓冲区重读，普通应用无法通过并发篡改缓冲区污染 `shadow_pgoff`/`shadow_size` 或伪造上下文槽位。
-   - 几何参数仅由模块加载参数与 `0500/0200` root 独占的 `/proc/kgsl_shadow_iso/ctl` 控制。
-3. **Kleaf 构建与安装检查**
-   - `pr-356` 上的 Android 15 GKI 6.6 LTS / KernelSU / 4 KB 构建使用同一个 Kleaf 内核目标编译 KGSL 和 Path Shield。补丁版本从 LTS 内核源码的 `Makefile` 读取。
-   - CI 核对 KGSL 模块的 vermagic 和同次编译的内核镜像版本，并在 `*-KGSLShadowIso` 中上传 `kgsl_shadow_iso.ko` 和 `kgsl_shadow_iso_ksu_v1.3.0.zip`。
-   - `customize.sh` 通过 KernelSU 的 BusyBox 检查设备架构和 Linux 6.6 版本。
+1. **内核态自上下文槽位同步（根治 Skia Vulkan 帧回调堆积闪退，零 TOCTOU）**：
+   - 钩住 `msm_kgsl` 的 `kgsl_ioctl_drawctxt_create` 与 `kgsl_ioctl_drawctxt_destroy`（第 3 参数 `x2` 为驱动内核栈副本，**不重读任何用户态缓冲区**），精准记录每个隔离进程自己创建的 `drawctxt_id`。
+   - 从 `vm_insert_page` 入口记录原始 memstore 物理页，并通过轻量 4ms 定时器（仅在存在隔离进程时运行，空闲零唤醒）**只同步每个进程自己的 40 字节槽位**（支持 40B 跨 4KB 页边界拆分）到其私有影子页；系统与其他应用的槽位（如 slot 2）恒为 0。
+2. **保留全部 v1.3.0 内核并发与安全加固**：
+   - `exit_mmap` 先于 `vm_insert_page` 注册；`vm_insert_page` `kretprobe` (`maxactive=512`) 在途 `get_page()` 锁引用 + `synchronize_rcu()` 卸载等待屏障；OOM 只读 `fallback_zero_page` fail-closed 兜底；延迟释放每批 32 个指针控栈；`Kbuild` 移除 `-Wextra` 兼容 GKI `-Werror`。
+3. **全中文模块介绍与配置说明**：
+   - `ksu_module/module.prop` 与 `ksu_module/config.conf` 均提供清晰中文说明，支持默认全局第三方隔离、白名单指定包名、黑名单放行以及 `SYNC_OWN_CTX` 开关。
 
-## 实机验证
+## pr-356 构建
 
-刷入并重启后，在 MT 管理器终端以 root 运行：
-
-```sh
-sh /data/adb/modules/kgsl_shadow_iso/verify_kgsl_iso.sh
-```
-
-确认 `UID=0` 仍可读到真实 memstore 槽位、`UID=10000` 显示 `non_zero_slots=0 active_300ms=[]` 且 `/proc/kgsl_shadow_iso/status` 中 `hits_vm_insert_page` 递增即可。
+选择 Android 15 GKI 6.6 LTS、KernelSU 和 4 KB 页，Kleaf 会同时构建 Path Shield 和 KGSL。CI 核对 KGSL 的 vermagic 与当次内核版本，并将 `kgsl_shadow_iso.ko` 和 `kgsl_shadow_iso_ksu_v1.4.0.zip` 上传到 `*-KGSLShadowIso`。
