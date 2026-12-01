@@ -429,6 +429,7 @@ jobs:
           page_size: ${{ inputs.page_size }}
           build_path_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
           build_kgsl_shadow_iso: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' && inputs.page_size == '4k' }}
+          build_cpuclock_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
 
       - name: ABI gate
         # Compares Module.symvers CRCs against the stock ABI of the tree that was
@@ -536,6 +537,42 @@ jobs:
         with:
           name: ${{ steps.extract.outputs.file_name }}-KGSLShadowIso
           path: ${{ runner.temp }}/kgsl-shadow-iso/
+          if-no-files-found: error
+
+      - name: Verify and pack POSIX CPU Clock Shield
+        if: steps.kernel-build.outputs.cpuclock_shield_ko != ''
+        shell: bash
+        env:
+          CPUCLOCK_SHIELD_KO: ${{ steps.kernel-build.outputs.cpuclock_shield_ko }}
+        run: |
+          set -euo pipefail
+          expected_release="6.6.$SUBLEVEL"
+          kernel_release=$(LC_ALL=C strings AnyKernel3/Image | awk '/^Linux version / && !found {print $3; found = 1}')
+          vermagic=$(modinfo -F vermagic "$CPUCLOCK_SHIELD_KO")
+          if [[ "$kernel_release" != "$expected_release" && "$kernel_release" != "$expected_release"[-+]* ]] ||
+             [[ "${vermagic%% *}" != "$kernel_release" ]]; then
+            echo "::error::POSIX CPU Clock Shield vermagic '$vermagic' must match kernel image release '$kernel_release' for $expected_release."
+            exit 1
+          fi
+          echo "POSIX CPU Clock Shield vermagic: $vermagic"
+
+          artifact_dir="$RUNNER_TEMP/cpuclock-shield"
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          mkdir -p "$artifact_dir"
+          install -m 0644 "$CPUCLOCK_SHIELD_KO" "$artifact_dir/cpuclock_shield.ko"
+          cp -r modules/cpuclock-shield/ksu_module/. "$stage/"
+          install -Dm 0644 "$artifact_dir/cpuclock_shield.ko" "$stage/ko/cpuclock_shield.ko"
+          chmod 0755 "$stage"/*.sh
+          chmod 0644 "$stage/module.prop" "$stage/config.conf"
+          (cd "$stage" && zip -qr9 "$artifact_dir/cpuclock_shield_ksu_v1.0.5.zip" .)
+
+      - name: Upload POSIX CPU Clock Shield artifacts
+        if: steps.kernel-build.outputs.cpuclock_shield_ko != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.extract.outputs.file_name }}-CPUClockShield
+          path: ${{ runner.temp }}/cpuclock-shield/
           if-no-files-found: error
 
       - name: Write Build-verified only artifact metadata
