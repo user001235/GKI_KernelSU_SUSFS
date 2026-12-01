@@ -1,0 +1,6 @@
+id=cpuclock_shield_lkm
+name=POSIX CPU Clock Shield (LKM)
+version=v1.0.5
+versionCode=105
+author=cpuclock_shield
+description=在 Android GKI 6.6 上限制普通 App 读取其他进程的 POSIX CPU 时钟。
