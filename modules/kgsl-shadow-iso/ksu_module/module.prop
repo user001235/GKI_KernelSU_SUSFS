@@ -1,6 +1,6 @@
 id=kgsl_shadow_iso
 name=KGSL 私有影子页隔离 (GKI 6.6)
-version=v1.4.0
-versionCode=140
+version=v1.5.3
+versionCode=153
 author=kgsl_shadow_iso
-description=基于 GKI 6.6 的高通 SM8750 (/dev/kgsl-3d0) 私有影子页隔离内核模块：为第三方应用分配独立零页并仅同步自身 GPU 上下文槽位，阻断跨进程 GPU 时间戳侧信道泄露，避免 Vulkan/Skia 帧回调堆积闪退。
+description=基于 GKI 6.6 的高通 SM8750 (/dev/kgsl-3d0) 私有影子页隔离内核模块：为第三方应用分配独立零页并按需自适应同步自身 GPU 上下文槽位（空闲自动降频至 250ms 省电且不漏同步），阻断跨进程 GPU 时间戳侧信道泄露且不引起 Vulkan/Skia 闪退。
