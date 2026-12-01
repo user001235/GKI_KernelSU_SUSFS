@@ -2,32 +2,36 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.4.0 (Kernel-side own-ctx sync + fail-closed OOM zero-page fallback +
- *                 low-stack batched reclaim + exit_mmap-first probe ordering)
+ * Version: 1.5.3 (Adaptive 4ms->250ms timer_reduce sync + orig-page refcounting +
+ *                 init timer_ready gate + fail-closed OOM zero-page fallback)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
  *
- * Verified against real SM8750 msm_kgsl.ko binary & empirical probe:
- *   1. Single verified mapping path:
+ * Key guarantees:
+ *   1. Verified single mapping path on SM8750 msm_kgsl.ko:
  *        kgsl_mmap() -> kgsl_memstore_vm_ops -> kgsl_memstore_vm_fault()
  *        -> kgsl_paged_vmfault() -> vm_insert_page(vma, addr, page)
- *      (8 discontiguous 4KB System RAM pages, pgoff=0xeffff, size=32768,
- *       819 x 40B slots, VmFlags: VM_MIXEDMAP | VM_DONTCOPY, read-only).
- *   2. Kernel-side own-context selective sync (zero TOCTOU / zero double-fetch):
- *      - Hooks kgsl_ioctl_drawctxt_create() & kgsl_ioctl_drawctxt_destroy()
- *        whose 3rd arg (x2) is a kernel-stack copy created by kgsl_ioctl_helper(),
- *        never reading userspace buffers.
- *      - Copies ONLY each isolated process's own 40-byte drawctxt_id slots
- *        (handling 40B cross-4KB-page splits) from orig_shadow_pages[] into
- *        its private shadow pages so Skia Vulkan / Adreno GLES retire frames
- *        normally without Scudo OOM crashes, while all other processes' and
- *        system slots (e.g. slot 2) remain permanently 0.
- *   3. Airtight in-flight & unload safety:
- *      - Registers krp_exit_mmap BEFORE krp_vm_ins_page and drawctxt probes.
- *      - krp_vm_ins_page (maxactive=512) pins the page with get_page() under
- *        mm_ht_lock for the entire in-flight call; module_exit() quiesces via
- *        unloading=true -> synchronize_rcu() -> wait inflight_inserts==0 ->
- *        del_timer_sync() -> unregister probes -> flush work -> put_page().
+ *   2. Race-free adaptive sync (4ms active -> 250ms idle floor):
+ *      - Only copies each isolated process's own 40B drawctxt_id slots when
+ *        memcmp detects actual timestamp change (avoids dirtying cache lines).
+ *      - Backs off from sync_interval_ms (4ms) up to 250ms (4 Hz) while tracked
+ *        contexts exist so late-retiring fenced GPU jobs are never missed, and
+ *        stops completely once active_ctx_count == 0.
+ *      - Both kick_sync_timer() and sync_timer_fn() use timer_reduce(), so a
+ *        concurrent GPU submit pulling expiry to 4ms can NEVER be overwritten
+ *        back to 250ms by an overlapping timer callback.
+ *   3. Airtight lifecycle & unload safety:
+ *      - timer_ready is enabled ONLY after all probes finish registering.
+ *      - Cached orig_shadow_pages[] hold explicit get_page() refs released ONLY
+ *        after del_timer_sync() during module_exit().
+ *      - krp_vm_ins_page (maxactive=512) pins the target page under mm_ht_lock
+ *        for the full in-flight call; module_exit() quiesces via unloading=true
+ *        -> synchronize_rcu() -> wait inflight_inserts==0 -> unregister probes
+ *        -> del_timer_sync() -> flush work -> drop module refs.
+ *      - Permanent read-only fallback_zero_page guarantees fail-closed isolation
+ *        even under extreme OOM.
+ *      - Zero userspace double-fetch (kernel-stack kdata only), zero kCFI issues,
+ *        inline __kuid_val(current_uid()).
  */
 
 #include <linux/module.h>
@@ -63,7 +67,7 @@
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.4.0"
+#define MOD_VER  "1.5.3"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
@@ -75,6 +79,9 @@
 #define KGSL_POOL_TARGET          64
 #define KGSL_DEFER_PUT_CAP        256
 #define KGSL_DEFER_PUT_BATCH      32
+
+#define KGSL_IDLE_FAST_TICKS      12U  /* ~48ms fast tail after last GPU activity */
+#define KGSL_IDLE_MAX_MS          250U /* 4 Hz floor when idle: guarantees late-retiring fenced jobs sync */
 
 /* Kernel-side ioctl struct layouts verified against SM8750 msm_kgsl.ko */
 struct kgsl_drawctxt_create_k {
@@ -111,7 +118,7 @@ MODULE_PARM_DESC(sync_own_ctx, "Sync only each app's own drawctxt 40B slots (def
 
 static unsigned int sync_interval_ms = 4;
 module_param(sync_interval_ms, uint, 0644);
-MODULE_PARM_DESC(sync_interval_ms, "Own-context slot sync interval in ms (default: 4)");
+MODULE_PARM_DESC(sync_interval_ms, "Active own-context sync interval in ms (default: 4)");
 
 static unsigned long shadow_pgoff = KGSL_DEFAULT_SHADOW_PGOFF;
 module_param(shadow_pgoff, ulong, 0644);
@@ -124,19 +131,22 @@ MODULE_PARM_DESC(shadow_size, "KGSL device shadow size in bytes (SM8750 default:
 /* Cached /dev/kgsl-3d0 rdev (learned from kernel inode->i_rdev, never userspace) */
 static atomic_t kgsl_rdev = ATOMIC_INIT(0);
 
-/* References to real KGSL memstore pages, protected by mm_ht_lock. */
+/* Cached real KGSL memstore pages with explicit get_page() refs */
+static DEFINE_SPINLOCK(orig_pages_lock);
 static struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
 
 /* Permanent fail-closed read-only zero page used if OOM prevents per-mm alloc */
 static struct page *fallback_zero_page;
 
-/* Unload quiesce barrier for in-flight vm_insert_page() calls */
+/* Lifecycle & unload quiesce barriers */
+static bool timer_ready;
 static bool unloading;
 static atomic_t inflight_inserts = ATOMIC_INIT(0);
 static DECLARE_COMPLETION(inflight_done);
 
-/* Lightweight periodic sync timer (armed ONLY while active_mm_count > 0) */
+/* Adaptive demand-driven sync timer */
 static struct timer_list sync_timer;
+static atomic_t sync_idle_ticks = ATOMIC_INIT(0);
 
 /* UID rule table */
 static DEFINE_SPINLOCK(uid_lock);
@@ -156,9 +166,10 @@ struct kgsl_mm_shadow {
 
 static DEFINE_SPINLOCK(mm_ht_lock);
 static DEFINE_HASHTABLE(mm_shadow_ht, KGSL_MM_HT_BITS);
-static atomic_t active_mm_count = ATOMIC_INIT(0);
+static atomic_t active_mm_count  = ATOMIC_INIT(0);
+static atomic_t active_ctx_count = ATOMIC_INIT(0);
 
-/* Deferred release queues (drained in 32-pointer batches to minimize stack) */
+/* Deferred release queues (drained in 32-pointer batches to keep stack <= 256B) */
 static DEFINE_SPINLOCK(free_list_lock);
 static LIST_HEAD(pending_free_list);
 static struct page *deferred_put_pages[KGSL_DEFER_PUT_CAP];
@@ -171,12 +182,21 @@ static struct page *page_pool[KGSL_POOL_TARGET];
 static unsigned int pool_count;
 static struct work_struct pool_refill_work;
 
+/* Probe registration flags */
+static bool krp_vm_ins_page_ok;
+static bool krp_exit_mmap_ok;
+static bool krp_drawctxt_create_ok;
+static bool kp_drawctxt_destroy_ok;
+static bool kp_gpu_cmd_ok;
+
 /* Telemetry counters */
 static atomic64_t hits_vm_ins_page   = ATOMIC64_INIT(0);
 static atomic64_t hits_fallback_zero = ATOMIC64_INIT(0);
 static atomic64_t hits_ctx_create    = ATOMIC64_INIT(0);
 static atomic64_t hits_ctx_destroy   = ATOMIC64_INIT(0);
+static atomic64_t hits_gpu_kick      = ATOMIC64_INIT(0);
 static atomic64_t hits_timer_sync    = ATOMIC64_INIT(0);
+static atomic64_t hits_timer_idle    = ATOMIC64_INIT(0);
 static atomic64_t hits_mm_cleanup    = ATOMIC64_INIT(0);
 static atomic64_t alloc_failures     = ATOMIC64_INIT(0);
 
@@ -187,22 +207,72 @@ static inline u32 get_current_uid_val(void)
 	return __kuid_val(current_uid());
 }
 
-static inline unsigned long sync_delay_jiffies(void)
+static inline unsigned long ms_to_delay_jiffies(unsigned int ms)
 {
-	unsigned int ms = READ_ONCE(sync_interval_ms);
-
 	if (ms < 1)
 		ms = 1;
-	else if (ms > 100)
-		ms = 100;
+	else if (ms > KGSL_IDLE_MAX_MS)
+		ms = KGSL_IDLE_MAX_MS;
 	return max_t(unsigned long, 1UL, msecs_to_jiffies(ms));
 }
 
-static void arm_sync_timer_if_needed(void)
+static void kick_sync_timer(void)
 {
-	if (!READ_ONCE(unloading) && READ_ONCE(sync_own_ctx) &&
-	    atomic_read(&active_mm_count) > 0 && !timer_pending(&sync_timer))
-		mod_timer(&sync_timer, jiffies + sync_delay_jiffies());
+	unsigned int base_ms;
+
+	if (!READ_ONCE(timer_ready) || READ_ONCE(unloading) ||
+	    !READ_ONCE(sync_own_ctx))
+		return;
+
+	if (atomic_read(&active_ctx_count) <= 0)
+		return;
+
+	atomic_set(&sync_idle_ticks, 0);
+	base_ms = READ_ONCE(sync_interval_ms);
+	if (base_ms < 1)
+		base_ms = 1;
+	else if (base_ms > 100)
+		base_ms = 100;
+
+	/* Pull forward any backed-off timer to base_ms immediately without delaying earlier expiries */
+	timer_reduce(&sync_timer, jiffies + ms_to_delay_jiffies(base_ms));
+}
+
+static void cache_orig_shadow_page(unsigned int page_idx, struct page *orig_page)
+{
+	unsigned long flags;
+
+	if (!orig_page || page_idx >= KGSL_MAX_SHADOW_PAGES)
+		return;
+
+	if (likely(READ_ONCE(orig_shadow_pages[page_idx]) != NULL))
+		return;
+
+	spin_lock_irqsave(&orig_pages_lock, flags);
+	if (!orig_shadow_pages[page_idx] && !READ_ONCE(unloading)) {
+		get_page(orig_page);
+		WRITE_ONCE(orig_shadow_pages[page_idx], orig_page);
+	}
+	spin_unlock_irqrestore(&orig_pages_lock, flags);
+}
+
+static void release_orig_shadow_pages(void)
+{
+	struct page *to_put[KGSL_MAX_SHADOW_PAGES];
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&orig_pages_lock, flags);
+	for (i = 0; i < KGSL_MAX_SHADOW_PAGES; i++) {
+		to_put[i] = orig_shadow_pages[i];
+		WRITE_ONCE(orig_shadow_pages[i], NULL);
+	}
+	spin_unlock_irqrestore(&orig_pages_lock, flags);
+
+	for (i = 0; i < KGSL_MAX_SHADOW_PAGES; i++) {
+		if (to_put[i])
+			put_page(to_put[i]);
+	}
 }
 
 /* ---------- Page Pool & Batched Deferred Release ---------- */
@@ -328,17 +398,18 @@ static void free_mm_shadow_fn(struct work_struct *work)
 	}
 }
 
-/* ---------- Own-Context 40B Slot Sync (handles cross-4KB-page splits) ---------- */
+/* ---------- Own-Context 40B Slot Sync (dirty-check + cross-page split) ---------- */
 
-static void sync_single_slot_locked(struct kgsl_mm_shadow *entry, u32 ctx_id,
+static bool sync_single_slot_locked(struct kgsl_mm_shadow *entry, u32 ctx_id,
 				    bool zero_out)
 {
 	unsigned long byte_off = (unsigned long)ctx_id * KGSL_MEMSTORE_SLOT_SIZE;
 	unsigned long max_sz = READ_ONCE(shadow_size);
 	unsigned int remaining = KGSL_MEMSTORE_SLOT_SIZE;
+	bool changed = false;
 
 	if (byte_off + KGSL_MEMSTORE_SLOT_SIZE > max_sz)
-		return;
+		return false;
 
 	while (remaining > 0) {
 		unsigned int p_idx = (unsigned int)(byte_off >> PAGE_SHIFT);
@@ -355,13 +426,17 @@ static void sync_single_slot_locked(struct kgsl_mm_shadow *entry, u32 ctx_id,
 			dst_va = (u8 *)page_address(dst_page) + p_off;
 			if (zero_out) {
 				memset(dst_va, 0, chunk);
+				changed = true;
 			} else {
 				struct page *src_page = READ_ONCE(orig_shadow_pages[p_idx]);
 
 				if (src_page) {
 					const u8 *src_va =
 						(const u8 *)page_address(src_page) + p_off;
-					memcpy(dst_va, src_va, chunk);
+					if (memcmp(dst_va, src_va, chunk) != 0) {
+						memcpy(dst_va, src_va, chunk);
+						changed = true;
+					}
 				}
 			}
 		}
@@ -369,44 +444,71 @@ static void sync_single_slot_locked(struct kgsl_mm_shadow *entry, u32 ctx_id,
 		byte_off += chunk;
 		remaining -= chunk;
 	}
+
+	return changed;
 }
 
-static void sync_entry_all_owned_locked(struct kgsl_mm_shadow *entry)
+static bool sync_entry_all_owned_locked(struct kgsl_mm_shadow *entry)
 {
 	unsigned int i;
+	bool changed = false;
 
 	if (!READ_ONCE(sync_own_ctx))
-		return;
+		return false;
 
-	for (i = 0; i < entry->owned_ctx_count; i++)
-		sync_single_slot_locked(entry, entry->owned_ctx[i], false);
+	for (i = 0; i < entry->owned_ctx_count; i++) {
+		if (sync_single_slot_locked(entry, entry->owned_ctx[i], false))
+			changed = true;
+	}
+	return changed;
 }
 
 static void sync_timer_fn(struct timer_list *t)
 {
 	struct kgsl_mm_shadow *entry;
 	unsigned long flags;
-	unsigned int bkt;
-	bool any_ctx = false;
+	unsigned int bkt, idle_cnt, next_ms, base_ms;
+	bool any_changed = false;
 
-	if (READ_ONCE(unloading) || !READ_ONCE(sync_own_ctx))
+	if (!READ_ONCE(timer_ready) || READ_ONCE(unloading) ||
+	    !READ_ONCE(sync_own_ctx) || atomic_read(&active_ctx_count) <= 0)
 		return;
 
 	spin_lock_irqsave(&mm_ht_lock, flags);
 	hash_for_each(mm_shadow_ht, bkt, entry, node) {
 		if (entry->owned_ctx_count > 0) {
-			sync_entry_all_owned_locked(entry);
-			any_ctx = true;
+			if (sync_entry_all_owned_locked(entry))
+				any_changed = true;
 		}
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 
-	if (any_ctx)
-		atomic64_inc(&hits_timer_sync);
+	base_ms = READ_ONCE(sync_interval_ms);
+	if (base_ms < 1)
+		base_ms = 1;
+	else if (base_ms > 100)
+		base_ms = 100;
 
-	if (!READ_ONCE(unloading) && READ_ONCE(sync_own_ctx) &&
-	    atomic_read(&active_mm_count) > 0)
-		mod_timer(&sync_timer, jiffies + sync_delay_jiffies());
+	if (any_changed) {
+		atomic64_inc(&hits_timer_sync);
+		atomic_set(&sync_idle_ticks, 0);
+		next_ms = base_ms;
+	} else {
+		idle_cnt = (unsigned int)atomic_inc_return(&sync_idle_ticks);
+		if (idle_cnt <= KGSL_IDLE_FAST_TICKS) {
+			next_ms = base_ms;
+		} else {
+			unsigned int shift = min_t(unsigned int,
+						   idle_cnt - KGSL_IDLE_FAST_TICKS, 6U);
+			next_ms = min_t(unsigned int, base_ms << shift, KGSL_IDLE_MAX_MS);
+			if (next_ms >= KGSL_IDLE_MAX_MS)
+				atomic64_inc(&hits_timer_idle);
+		}
+	}
+
+	if (READ_ONCE(timer_ready) && !READ_ONCE(unloading) &&
+	    READ_ONCE(sync_own_ctx) && atomic_read(&active_ctx_count) > 0)
+		timer_reduce(&sync_timer, jiffies + ms_to_delay_jiffies(next_ms));
 }
 
 /* ---------- UID & VMA Matching ---------- */
@@ -551,18 +653,19 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 			if (entry->owned_ctx[i] == ctx_id)
 				goto do_sync;
 		}
-		if (entry->owned_ctx_count < KGSL_MAX_OWNED_CTX)
+		if (entry->owned_ctx_count < KGSL_MAX_OWNED_CTX) {
 			entry->owned_ctx[entry->owned_ctx_count++] = ctx_id;
+			atomic_inc(&active_ctx_count);
+		}
 do_sync:
 		if (READ_ONCE(sync_own_ctx))
 			sync_single_slot_locked(entry, ctx_id, false);
 		spin_unlock_irqrestore(&mm_ht_lock, flags);
-		arm_sync_timer_if_needed();
+		kick_sync_timer();
 		return;
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 
-	/* App created drawctxt before first memstore fault: pre-create mm record */
 	new_entry = kzalloc(sizeof(*new_entry), GFP_ATOMIC);
 	if (!new_entry) {
 		atomic64_inc(&alloc_failures);
@@ -579,6 +682,7 @@ do_sync:
 	if (!entry) {
 		hash_add(mm_shadow_ht, &new_entry->node, (unsigned long)mm);
 		atomic_inc(&active_mm_count);
+		atomic_inc(&active_ctx_count);
 		new_entry = NULL;
 	} else {
 		bool found = false;
@@ -589,15 +693,17 @@ do_sync:
 				break;
 			}
 		}
-		if (!found && entry->owned_ctx_count < KGSL_MAX_OWNED_CTX)
+		if (!found && entry->owned_ctx_count < KGSL_MAX_OWNED_CTX) {
 			entry->owned_ctx[entry->owned_ctx_count++] = ctx_id;
+			atomic_inc(&active_ctx_count);
+		}
 		if (READ_ONCE(sync_own_ctx))
 			sync_single_slot_locked(entry, ctx_id, false);
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 
 	kfree(new_entry);
-	arm_sync_timer_if_needed();
+	kick_sync_timer();
 }
 
 static void mm_del_owned_ctx(struct mm_struct *mm, u32 ctx_id)
@@ -617,6 +723,7 @@ static void mm_del_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 				sync_single_slot_locked(entry, ctx_id, true);
 				entry->owned_ctx[i] =
 					entry->owned_ctx[--entry->owned_ctx_count];
+				atomic_dec(&active_ctx_count);
 				break;
 			}
 		}
@@ -643,7 +750,7 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 		sync_entry_all_owned_locked(entry);
 		get_page(ret_page);
 		spin_unlock_irqrestore(&mm_ht_lock, flags);
-		arm_sync_timer_if_needed();
+		kick_sync_timer();
 		return ret_page;
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
@@ -690,7 +797,7 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 	if (new_page)
 		put_page(new_page);
 	kfree(new_entry);
-	arm_sync_timer_if_needed();
+	kick_sync_timer();
 	return ret_page;
 }
 
@@ -707,7 +814,6 @@ static int krp_vm_insert_page_entry(struct kretprobe_instance *ri,
 	struct vm_area_struct *vma = (struct vm_area_struct *)regs->regs[0];
 	unsigned long addr = regs->regs[1];
 	struct page *orig_page = (struct page *)regs->regs[2];
-	unsigned long flags;
 	unsigned int page_idx = 0;
 	struct page *priv_page;
 
@@ -719,15 +825,8 @@ static int krp_vm_insert_page_entry(struct kretprobe_instance *ri,
 	if (!is_target_shadow_vma(vma, addr, &page_idx))
 		return 1;
 
-	/* Keep the original page alive for the periodic sync callback. */
-	if (orig_page && !READ_ONCE(orig_shadow_pages[page_idx])) {
-		spin_lock_irqsave(&mm_ht_lock, flags);
-		if (!orig_shadow_pages[page_idx]) {
-			get_page(orig_page);
-			WRITE_ONCE(orig_shadow_pages[page_idx], orig_page);
-		}
-		spin_unlock_irqrestore(&mm_ht_lock, flags);
-	}
+	/* Cache real memstore page with explicit get_page() ref */
+	cache_orig_shadow_page(page_idx, orig_page);
 
 	if (!should_isolate_uid(get_current_uid_val()))
 		return 1;
@@ -769,7 +868,7 @@ static int krp_vm_insert_page_ret(struct kretprobe_instance *ri,
 	return 0;
 }
 
-/* ---------- Kernel-Side Drawctxt Probes (zero userspace double-fetch) ---------- */
+/* ---------- Kernel-Side Drawctxt & GPU Command Kick Probes ---------- */
 
 struct drawctxt_create_krp_data {
 	struct kgsl_drawctxt_create_k *kdata;
@@ -788,7 +887,6 @@ static int krp_drawctxt_create_entry(struct kretprobe_instance *ri,
 	if (!should_isolate_uid(get_current_uid_val()))
 		return 1;
 
-	/* x2 is kernel-stack copy created by kgsl_ioctl_helper(), not userspace */
 	data->kdata = (struct kgsl_drawctxt_create_k *)regs->regs[2];
 	return data->kdata ? 0 : 1;
 }
@@ -822,6 +920,31 @@ static int kp_drawctxt_destroy_pre(struct kprobe *p, struct pt_regs *regs)
 
 	mm_del_owned_ctx(current->mm, READ_ONCE(kdata->drawctxt_id));
 	atomic64_inc(&hits_ctx_destroy);
+	return 0;
+}
+
+/*
+ * Ultra-lightweight demand-wakeup hook on kgsl_ioctl_gpu_command():
+ * When an isolated app submits GPU work after idle sleep, wake sync_timer
+ * immediately at 4ms without touching any userspace buffers or locks.
+ */
+static int kp_gpu_cmd_pre(struct kprobe *p, struct pt_regs *regs)
+{
+	if (!READ_ONCE(timer_ready) || READ_ONCE(unloading) ||
+	    !READ_ONCE(sync_own_ctx) || atomic_read(&active_ctx_count) <= 0)
+		return 0;
+
+	if (get_current_uid_val() < READ_ONCE(min_uid) &&
+	    READ_ONCE(mode) != MODE_WHITELIST)
+		return 0;
+
+	/* On any idle tick (> 0) or non-pending timer, always timer_reduce() to base_ms
+	 * so even a submit racing with the first 4ms->8ms backoff tick stays at base_ms.
+	 */
+	if (!timer_pending(&sync_timer) || atomic_read(&sync_idle_ticks) > 0) {
+		atomic64_inc(&hits_gpu_kick);
+		kick_sync_timer();
+	}
 	return 0;
 }
 
@@ -863,6 +986,8 @@ static int krp_exit_mmap_ret(struct kretprobe_instance *ri, struct pt_regs *regs
 	if (entry) {
 		hash_del(&entry->node);
 		atomic_dec(&active_mm_count);
+		if (entry->owned_ctx_count > 0)
+			atomic_sub((int)entry->owned_ctx_count, &active_ctx_count);
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 
@@ -905,10 +1030,10 @@ static struct kprobe kp_drawctxt_destroy = {
 	.pre_handler = kp_drawctxt_destroy_pre,
 };
 
-static bool krp_vm_ins_page_ok;
-static bool krp_exit_mmap_ok;
-static bool krp_drawctxt_create_ok;
-static bool kp_drawctxt_destroy_ok;
+static struct kprobe kp_gpu_cmd = {
+	.symbol_name = "kgsl_ioctl_gpu_command",
+	.pre_handler = kp_gpu_cmd_pre,
+};
 
 /* ---------- Root-Only /proc/kgsl_shadow_iso Interface ---------- */
 
@@ -937,24 +1062,28 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "enabled: %d\n", READ_ONCE(enabled) ? 1 : 0);
 	seq_printf(m, "mode: %s (%u)\n", mode_to_str(READ_ONCE(mode)), READ_ONCE(mode));
 	seq_printf(m, "min_uid: %u\n", READ_ONCE(min_uid));
-	seq_printf(m, "sync_own_ctx: %d (interval_ms=%u)\n",
-		   READ_ONCE(sync_own_ctx) ? 1 : 0, READ_ONCE(sync_interval_ms));
+	seq_printf(m, "sync_own_ctx: %d (interval_ms=%u, timer_active=%d)\n",
+		   READ_ONCE(sync_own_ctx) ? 1 : 0, READ_ONCE(sync_interval_ms),
+		   timer_pending(&sync_timer) ? 1 : 0);
 	seq_printf(m, "shadow_pgoff: 0x%lx\n", READ_ONCE(shadow_pgoff));
 	seq_printf(m, "shadow_size: %lu\n", READ_ONCE(shadow_size));
 	seq_printf(m, "kgsl_rdev: %u:%u\n",
 		   MAJOR((dev_t)atomic_read(&kgsl_rdev)),
 		   MINOR((dev_t)atomic_read(&kgsl_rdev)));
-	seq_printf(m, "active_isolated_mms: %d\n", atomic_read(&active_mm_count));
+	seq_printf(m, "active_isolated_mms: %d (owned_ctxs=%d)\n",
+		   atomic_read(&active_mm_count), atomic_read(&active_ctx_count));
 	seq_printf(m, "inflight_inserts: %d\n", atomic_read(&inflight_inserts));
 	seq_printf(m, "page_pool_free: %u/%u\n", cur_pool, KGSL_POOL_TARGET);
-	seq_printf(m, "probes: vm_insert_page=%d exit_mmap=%d ctx_create=%d ctx_destroy=%d\n",
+	seq_printf(m, "probes: vm_insert_page=%d exit_mmap=%d ctx_create=%d ctx_destroy=%d gpu_cmd=%d\n",
 		   krp_vm_ins_page_ok, krp_exit_mmap_ok,
-		   krp_drawctxt_create_ok, kp_drawctxt_destroy_ok);
+		   krp_drawctxt_create_ok, kp_drawctxt_destroy_ok, kp_gpu_cmd_ok);
 	seq_printf(m, "hits_vm_insert_page: %lld\n", atomic64_read(&hits_vm_ins_page));
 	seq_printf(m, "hits_fallback_zero: %lld\n", atomic64_read(&hits_fallback_zero));
 	seq_printf(m, "hits_ctx_create: %lld\n", atomic64_read(&hits_ctx_create));
 	seq_printf(m, "hits_ctx_destroy: %lld\n", atomic64_read(&hits_ctx_destroy));
-	seq_printf(m, "hits_timer_sync: %lld\n", atomic64_read(&hits_timer_sync));
+	seq_printf(m, "hits_gpu_kick: %lld\n", atomic64_read(&hits_gpu_kick));
+	seq_printf(m, "hits_timer_sync: %lld (idle_250ms_ticks=%lld)\n",
+		   atomic64_read(&hits_timer_sync), atomic64_read(&hits_timer_idle));
 	seq_printf(m, "hits_mm_cleanup: %lld\n", atomic64_read(&hits_mm_cleanup));
 	seq_printf(m, "nmissed_vm_insert_page: %d\n", krp_vm_ins_page.nmissed);
 	seq_printf(m, "nmissed_exit_mmap: %d\n", krp_exit_mmap.nmissed);
@@ -1011,7 +1140,7 @@ static ssize_t ctl_write(struct file *file, const char __user *ubuf,
 		if (sscanf(kbuf, "%*s %lu", &v1) == 1) {
 			WRITE_ONCE(sync_own_ctx, v1 != 0);
 			if (v1)
-				arm_sync_timer_if_needed();
+				kick_sync_timer();
 		}
 	} else if (strcmp(cmd, "sync_interval_ms") == 0) {
 		if (sscanf(kbuf, "%*s %lu", &v1) == 1 && v1 >= 1 && v1 <= 100)
@@ -1089,10 +1218,35 @@ static void drain_page_pool(void)
 	spin_unlock_irqrestore(&pool_lock, flags);
 }
 
+static void cleanup_remaining_entries(void)
+{
+	LIST_HEAD(remaining);
+	struct kgsl_mm_shadow *entry, *tmp;
+	struct hlist_node *htmp;
+	unsigned long flags;
+	unsigned int bkt;
+
+	spin_lock_irqsave(&mm_ht_lock, flags);
+	hash_for_each_safe(mm_shadow_ht, bkt, htmp, entry, node) {
+		hash_del(&entry->node);
+		list_add_tail(&entry->free_list, &remaining);
+		atomic_dec(&active_mm_count);
+		if (entry->owned_ctx_count > 0)
+			atomic_sub((int)entry->owned_ctx_count, &active_ctx_count);
+	}
+	spin_unlock_irqrestore(&mm_ht_lock, flags);
+
+	list_for_each_entry_safe(entry, tmp, &remaining, free_list) {
+		list_del(&entry->free_list);
+		release_entry_pages(entry);
+	}
+}
+
 static int __init kgsl_shadow_iso_init(void)
 {
 	int ret;
 
+	WRITE_ONCE(timer_ready, false);
 	WRITE_ONCE(unloading, false);
 	INIT_WORK(&pool_refill_work, pool_refill_fn);
 	INIT_WORK(&free_work, free_mm_shadow_fn);
@@ -1106,54 +1260,42 @@ static int __init kgsl_shadow_iso_init(void)
 
 	pool_refill_fn(&pool_refill_work);
 
-	/* Keep callbacks inactive until the required probes are registered. */
-	WRITE_ONCE(unloading, true);
-
 	/* 1. Register exit_mmap cleanup probe FIRST */
 	ret = register_kretprobe(&krp_exit_mmap);
 	if (ret != 0) {
 		pr_err(MOD_NAME ": register_kretprobe(exit_mmap) failed: %d\n", ret);
-		drain_page_pool();
-		put_page(fallback_zero_page);
-		fallback_zero_page = NULL;
-		return ret;
+		goto err_pool;
 	}
 	krp_exit_mmap_ok = true;
 
-	/* 2. Register optional kernel-side drawctxt probes for own-ctx sync */
-	ret = register_kretprobe(&krp_drawctxt_create);
-	if (ret == 0)
+	/* 2. Register optional kernel-side drawctxt & gpu_command kick probes */
+	if (register_kretprobe(&krp_drawctxt_create) == 0)
 		krp_drawctxt_create_ok = true;
 	else
-		pr_warn(MOD_NAME ": register_kretprobe(kgsl_ioctl_drawctxt_create) failed: %d\n", ret);
+		pr_warn(MOD_NAME ": kgsl_ioctl_drawctxt_create probe skipped\n");
 
-	ret = register_kprobe(&kp_drawctxt_destroy);
-	if (ret == 0)
+	if (register_kprobe(&kp_drawctxt_destroy) == 0)
 		kp_drawctxt_destroy_ok = true;
 	else
-		pr_warn(MOD_NAME ": register_kprobe(kgsl_ioctl_drawctxt_destroy) failed: %d\n", ret);
+		pr_warn(MOD_NAME ": kgsl_ioctl_drawctxt_destroy probe skipped\n");
+
+	if (register_kprobe(&kp_gpu_cmd) == 0)
+		kp_gpu_cmd_ok = true;
+	else
+		pr_warn(MOD_NAME ": kgsl_ioctl_gpu_command kick probe skipped\n");
 
 	/* 3. Register vm_insert_page interception probe */
 	ret = register_kretprobe(&krp_vm_ins_page);
 	if (ret != 0) {
 		pr_err(MOD_NAME ": register_kretprobe(vm_insert_page) failed: %d\n", ret);
-		if (kp_drawctxt_destroy_ok) {
-			unregister_kprobe(&kp_drawctxt_destroy);
-			kp_drawctxt_destroy_ok = false;
-		}
-		if (krp_drawctxt_create_ok) {
-			unregister_kretprobe(&krp_drawctxt_create);
-			krp_drawctxt_create_ok = false;
-		}
-		unregister_kretprobe(&krp_exit_mmap);
-		krp_exit_mmap_ok = false;
-		drain_page_pool();
-		put_page(fallback_zero_page);
-		fallback_zero_page = NULL;
-		return ret;
+		goto err_probes;
 	}
 	krp_vm_ins_page_ok = true;
-	WRITE_ONCE(unloading, false);
+
+	/* 4. Enable sync_timer ONLY after all probes have succeeded */
+	smp_wmb();
+	WRITE_ONCE(timer_ready, true);
+	kick_sync_timer();
 
 	proc_dir = proc_mkdir_mode(MOD_NAME, 0500, NULL);
 	if (proc_dir) {
@@ -1164,20 +1306,45 @@ static int __init kgsl_shadow_iso_init(void)
 	pr_info(MOD_NAME ": v%s loaded (enabled=%d min_uid=%u sync_own_ctx=%d pgoff=0x%lx size=%lu)\n",
 		MOD_VER, enabled, min_uid, sync_own_ctx, shadow_pgoff, shadow_size);
 	return 0;
+
+err_probes:
+	WRITE_ONCE(unloading, true);
+	synchronize_rcu();
+	if (kp_gpu_cmd_ok) {
+		unregister_kprobe(&kp_gpu_cmd);
+		kp_gpu_cmd_ok = false;
+	}
+	if (kp_drawctxt_destroy_ok) {
+		unregister_kprobe(&kp_drawctxt_destroy);
+		kp_drawctxt_destroy_ok = false;
+	}
+	if (krp_drawctxt_create_ok) {
+		unregister_kretprobe(&krp_drawctxt_create);
+		krp_drawctxt_create_ok = false;
+	}
+	if (krp_exit_mmap_ok) {
+		unregister_kretprobe(&krp_exit_mmap);
+		krp_exit_mmap_ok = false;
+	}
+	del_timer_sync(&sync_timer);
+	cancel_work_sync(&pool_refill_work);
+	cleanup_remaining_entries();
+	flush_work(&free_work);
+	release_orig_shadow_pages();
+err_pool:
+	drain_page_pool();
+	put_page(fallback_zero_page);
+	fallback_zero_page = NULL;
+	return ret;
 }
 
 static void __exit kgsl_shadow_iso_exit(void)
 {
-	LIST_HEAD(remaining);
-	struct kgsl_mm_shadow *entry, *tmp;
-	struct hlist_node *htmp;
-	unsigned long flags;
-	unsigned int bkt, i;
-
 	if (proc_dir)
 		remove_proc_subtree(MOD_NAME, NULL);
 
 	/* 1. Stop new activity & quiesce pre-existing entry_handlers */
+	WRITE_ONCE(timer_ready, false);
 	WRITE_ONCE(unloading, true);
 	synchronize_rcu();
 
@@ -1185,9 +1352,11 @@ static void __exit kgsl_shadow_iso_exit(void)
 	while (atomic_read(&inflight_inserts) > 0)
 		wait_for_completion_timeout(&inflight_done, msecs_to_jiffies(200));
 
-	/* 3. Unregister probes in reverse order so no callback can re-arm timer */
+	/* 3. Unregister all probes in reverse order */
 	if (krp_vm_ins_page_ok)
 		unregister_kretprobe(&krp_vm_ins_page);
+	if (kp_gpu_cmd_ok)
+		unregister_kprobe(&kp_gpu_cmd);
 	if (kp_drawctxt_destroy_ok)
 		unregister_kprobe(&kp_drawctxt_destroy);
 	if (krp_drawctxt_create_ok)
@@ -1195,32 +1364,16 @@ static void __exit kgsl_shadow_iso_exit(void)
 	if (krp_exit_mmap_ok)
 		unregister_kretprobe(&krp_exit_mmap);
 
-	/* 4. Quiesce periodic sync timer after all probes are gone */
+	/* 4. Quiesce sync timer BEFORE releasing cached orig_shadow_pages[] */
 	del_timer_sync(&sync_timer);
-
-	for (i = 0; i < ARRAY_SIZE(orig_shadow_pages); i++) {
-		if (orig_shadow_pages[i])
-			put_page(orig_shadow_pages[i]);
-	}
 
 	cancel_work_sync(&pool_refill_work);
 	flush_work(&free_work);
 
-	/* 5. Drop module's single ref on remaining entries */
-	spin_lock_irqsave(&mm_ht_lock, flags);
-	hash_for_each_safe(mm_shadow_ht, bkt, htmp, entry, node) {
-		hash_del(&entry->node);
-		list_add_tail(&entry->free_list, &remaining);
-		atomic_dec(&active_mm_count);
-	}
-	spin_unlock_irqrestore(&mm_ht_lock, flags);
-
-	list_for_each_entry_safe(entry, tmp, &remaining, free_list) {
-		list_del(&entry->free_list);
-		release_entry_pages(entry);
-	}
-
+	/* 5. Drop module's refs on per-mm pages, orig_shadow_pages[], and pool */
+	cleanup_remaining_entries();
 	flush_work(&free_work);
+	release_orig_shadow_pages();
 	drain_page_pool();
 
 	if (fallback_zero_page) {
@@ -1236,5 +1389,5 @@ module_exit(kgsl_shadow_iso_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("kgsl_shadow_iso");
-MODULE_DESCRIPTION("Fail-closed, kernel-side own-ctx synced KGSL shadow page isolation on GKI 6.6");
+MODULE_DESCRIPTION("Demand-driven, fail-closed KGSL private shadow page isolation on GKI 6.6");
 MODULE_VERSION(MOD_VER);
