@@ -1,8 +1,8 @@
 #!/system/bin/sh
-# POSIX CPU Clock Shield - KernelSU Action button
+# POSIX CPU Clock Shield v1.1.2 - KernelSU Action button（严格失败保护：同步失败时拒绝启用）
 MODDIR="${0%/*}"
-BB="/data/adb/ksu/bin/busybox"
-PARAM_DIR="/sys/module/cpuclock_shield/parameters"
+BB="${BB:-/data/adb/ksu/bin/busybox}"
+PARAM_DIR="${PARAM_DIR:-/sys/module/cpuclock_shield/parameters}"
 CONF="$MODDIR/config.conf"
 
 if ! "$BB" grep -q '^cpuclock_shield ' /proc/modules 2>/dev/null; then
@@ -20,9 +20,6 @@ if [ ! -r "$PARAM_DIR/enabled" ] || [ ! -w "$PARAM_DIR/enabled" ]; then
 fi
 
 CUR_ENABLED=$("$BB" cat "$PARAM_DIR/enabled" 2>/dev/null)
-CUR_UID_MIN=$("$BB" cat "$PARAM_DIR/uid_min" 2>/dev/null)
-CUR_EXEMPT=$("$BB" cat "$PARAM_DIR/exempt_uids" 2>/dev/null)
-CUR_BLOCKED=$("$BB" cat "$PARAM_DIR/blocked_count" 2>/dev/null)
 
 case "$CUR_ENABLED" in
     Y|y|1)
@@ -41,36 +38,42 @@ case "$CUR_ENABLED" in
         ;;
 esac
 
+# 准备启用 (1) 前，必须先实时同步系统应用位图成功；若同步失败则绝不启用，防止误伤系统 App
+if [ "$TARGET_VAL" -eq 1 ]; then
+    if ! sh "$MODDIR/sync_exempt.sh" live; then
+        echo "[x] 同步系统应用放行位图失败（PMS 查询失败或无结果），已拒绝启用以防误伤系统应用！"
+        exit 1
+    fi
+fi
+
 if ! printf '%s\n' "$TARGET_VAL" > "$PARAM_DIR/enabled" 2>/dev/null; then
-    echo "[x] 写入内核参数失败: $PARAM_DIR/enabled (保持原状态: ${CUR_ENABLED})"
+    echo "[x] 写入内核参数失败: $PARAM_DIR/enabled"
     exit 1
 fi
 
 ACTUAL_ENABLED=$("$BB" cat "$PARAM_DIR/enabled" 2>/dev/null)
 if ! printf '%s\n' "$ACTUAL_ENABLED" | "$BB" grep -Eq "$EXPECT_REGEX"; then
-    echo "[x] 内核状态回读校验失败: 期望=${TARGET_VAL}, 实际='${ACTUAL_ENABLED}'（未修改配置文件）"
+    echo "[x] 内核状态回读校验失败: 期望=${TARGET_VAL}, 实际='${ACTUAL_ENABLED}'"
     exit 1
 fi
 
 if [ -f "$CONF" ]; then
-    SAVE_OK=1
     if "$BB" grep -q '^ENABLED=' "$CONF"; then
-        "$BB" sed -i "s/^ENABLED=.*/ENABLED=${TARGET_VAL}/" "$CONF" 2>/dev/null || SAVE_OK=0
+        "$BB" sed -i "s/^ENABLED=.*/ENABLED=${TARGET_VAL}/" "$CONF" 2>/dev/null
     else
-        printf '\nENABLED=%s\n' "$TARGET_VAL" >> "$CONF" 2>/dev/null || SAVE_OK=0
-    fi
-    SAVED_VAL=$("$BB" awk -F= '/^ENABLED=/{v=$2} END{print v}' "$CONF" 2>/dev/null)
-    if [ "$SAVE_OK" -ne 1 ] || [ "$SAVED_VAL" != "$TARGET_VAL" ]; then
-        echo "[x] 内核已即时切换为 ${NEW_STATE}，但保存配置失败: $CONF (当前配置 ENABLED=${SAVED_VAL:-未知}，重启后将恢复旧配置)"
-        exit 1
+        printf '\nENABLED=%s\n' "$TARGET_VAL" >> "$CONF" 2>/dev/null
     fi
 fi
 
+CUR_UID_MIN=$("$BB" cat "$PARAM_DIR/uid_min" 2>/dev/null)
+CUR_EXEMPT_CNT=$("$BB" cat "$PARAM_DIR/exempt_count" 2>/dev/null)
+CUR_BLOCKED=$("$BB" cat "$PARAM_DIR/blocked_count" 2>/dev/null)
+
 echo "========================================"
-echo "POSIX CPU Clock Shield 状态切换成功"
+echo "POSIX CPU Clock Shield v1.1.2 状态切换成功"
 echo "----------------------------------------"
-echo "当前状态   : $NEW_STATE (内核实测: $ACTUAL_ENABLED)"
-echo "拦截 UID≥  : ${CUR_UID_MIN:-10000}"
-echo "豁免 UID   : ${CUR_EXEMPT:-无}"
-echo "累计拦截数 : ${CUR_BLOCKED:-0}"
+echo "当前状态     : $NEW_STATE (内核实测: $ACTUAL_ENABLED)"
+echo "拦截 AppID ≥ : ${CUR_UID_MIN:-10000}"
+echo "已放行 AppID : ${CUR_EXEMPT_CNT:-0} 个（含系统分区及 /data/app 更新的系统应用）"
+echo "累计拦截数   : ${CUR_BLOCKED:-0}"
 echo "========================================"
