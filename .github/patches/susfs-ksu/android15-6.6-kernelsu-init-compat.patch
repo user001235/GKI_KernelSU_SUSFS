@@ -1,0 +1,44 @@
+--- a/10_enable_susfs_for_ksu.patch
++++ b/10_enable_susfs_for_ksu.patch
+@@ -192,3 +192,3 @@
+  #include "policy/app_profile.h"
+-@@ -13,8 +14,6 @@
++@@ -13,9 +14,6 @@
+  #include "klog.h" // IWYU pragma: keep
+@@ -196,2 +196,3 @@
+  #include "manager/throne_tracker.h"
++-#include "hook/syscall_event_bridge.h"
+ -#include "hook/syscall_hook_manager.h"
+@@ -201,3 +202,3 @@
+  #include "feature/sulog.h"
+-@@ -22,21 +21,15 @@
++@@ -23,21 +21,15 @@
+  #include "ksu.h"
+@@ -225,3 +226,3 @@
+  // Some third-party kernel (e.g. linegaeOS) uses wrong toolchain, which supports
+-@@ -74,7 +67,6 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
++@@ -75,7 +67,6 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
+  #endif
+@@ -233,3 +234,3 @@
+  bool allow_shell = true;
+-@@ -86,38 +78,11 @@ module_param(allow_shell, bool, 0);
++@@ -87,38 +78,11 @@ module_param(allow_shell, bool, 0);
+  bool ksu_no_custom_rc = false;
+@@ -272,3 +273,3 @@
+      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
+-@@ -127,6 +92,7 @@ int __init kernelsu_init(void)
++@@ -128,6 +92,7 @@ int __init kernelsu_init(void)
+      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
+@@ -280,3 +281,3 @@
+      }
+-@@ -147,85 +113,48 @@ int __init kernelsu_init(void)
++@@ -148,86 +113,48 @@ int __init kernelsu_init(void)
+          return ret;
+@@ -320,1 +321,2 @@
++-        ksu_stop_ksud_execve_hook();
+ -        ksu_syscall_hook_manager_init();
+@@ -383,3 +385,3 @@
+      synchronize_rcu();
+-@@ -238,11 +167,15 @@ void __exit kernelsu_exit(void)
++@@ -240,11 +167,15 @@ void __exit kernelsu_exit(void)
+      ksu_allowlist_exit();
