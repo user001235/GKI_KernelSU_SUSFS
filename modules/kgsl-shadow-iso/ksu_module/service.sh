@@ -1,10 +1,10 @@
 #!/system/bin/sh
-# KernelSU service.sh: 开机后解析包名 UID 并下发至 /proc/kgsl_shadow_iso/ctl
-
+# KernelSU service.sh (v1.6.0): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/config.conf"
 CTL="/proc/kgsl_shadow_iso/ctl"
+PIDFILE="$MODDIR/logs/watcher.pid"
 LOGFILE="$MODDIR/logs/boot.log"
 
 log() {
@@ -12,10 +12,11 @@ log() {
 }
 
 i=0
-while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 90 ]; do
+while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 120 ]; do
     "$BB" sleep 1
     i=$((i + 1))
 done
+"$BB" sleep 3
 
 if [ ! -w "$CTL" ]; then
     log "service.sh: $CTL unavailable (module not loaded?)"
@@ -24,42 +25,23 @@ fi
 
 ENABLED=1
 MODE="all_untrusted"
-MIN_UID=10000
-SYNC_OWN_CTX=1
-SYNC_INTERVAL_MS=4
-SHADOW_PGOFF="0xeffff"
-SHADOW_SIZE=32768
-TARGET_PACKAGES=""
-EXEMPT_PACKAGES=""
-
+EXEMPT_SYSTEM_APPS=1
 [ -f "$CONF" ] && . "$CONF"
 
-"$BB" printf 'clear_uids\n' > "$CTL"
-"$BB" printf 'min_uid %s\n' "$MIN_UID" > "$CTL"
-"$BB" printf 'sync_interval_ms %s\n' "$SYNC_INTERVAL_MS" > "$CTL"
-"$BB" printf 'sync_own_ctx %s\n' "$SYNC_OWN_CTX" > "$CTL"
-"$BB" printf 'shadow %s %s\n' "${SHADOW_PGOFF#0x}" "$SHADOW_SIZE" > "$CTL"
-"$BB" printf 'mode %s\n' "$MODE" > "$CTL"
-"$BB" printf 'enable %s\n' "$ENABLED" > "$CTL"
-
-if [ "$MODE" = "whitelist" ]; then
-    PKG_LIST="$TARGET_PACKAGES"
+if sh "$MODDIR/sync_exempt.sh" live; then
+    "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || true
+    log "service.sh: live sync applied, enable=$ENABLED"
 else
-    PKG_LIST="$EXEMPT_PACKAGES"
+    "$BB" printf 'enable 0\n' > "$CTL" 2>/dev/null || true
+    log "service.sh: ERROR live sync failed, keeping enable=0"
+    exit 0
 fi
 
-ADDED=0
-if [ -n "$PKG_LIST" ] && [ -r /data/system/packages.list ]; then
-    for pkg in $PKG_LIST; do
-        uid="$("$BB" awk -v p="$pkg" '$1 == p { print $2; exit }' /data/system/packages.list)"
-        if [ -n "$uid" ]; then
-            "$BB" printf 'add_uid %s\n' "$uid" > "$CTL"
-            ADDED=$((ADDED + 1))
-            log "service.sh: rule $MODE -> $pkg (uid=$uid)"
-        else
-            log "service.sh: package not found in packages.list: $pkg"
-        fi
-    done
+# 启动事件驱动 inotifyd 监听 /data/system:wy（仅响应 packages.list 变更）
+if [ -r "$PIDFILE" ]; then
+    OLD_PID=$("$BB" cat "$PIDFILE" 2>/dev/null)
+    [ -n "$OLD_PID" ] && "$BB" kill "$OLD_PID" 2>/dev/null || true
 fi
-
-log "service.sh: applied config (mode=$MODE, sync_own_ctx=$SYNC_OWN_CTX, rules=$ADDED)"
+"$BB" inotifyd "$MODDIR/watcher_cb.sh" /data/system:wy >/dev/null 2>&1 &
+echo "$!" > "$PIDFILE"
+log "service.sh: started inotifyd watcher on /data/system (pid=$!)"

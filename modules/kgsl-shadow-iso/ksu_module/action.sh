@@ -1,16 +1,27 @@
 #!/system/bin/sh
-# KernelSU Manager Action button: reload config.conf & print live isolation status.
-
+# KernelSU Manager Action button (v1.6.2): 热刷新系统应用位图与配置并打印运行状态
 MODDIR="${0%/*}"
-BB="/data/adb/ksu/bin/busybox"
-STATUS="/proc/kgsl_shadow_iso/status"
+BB="${BB:-/data/adb/ksu/bin/busybox}"
+STATUS="${STATUS:-/proc/kgsl_shadow_iso/status}"
+CTL="${CTL:-/proc/kgsl_shadow_iso/ctl}"
+CONF="$MODDIR/config.conf"
 
-echo "=== KGSL Shadow Page Isolation ==="
+echo "=== KGSL Shadow Page Isolation (v1.6.2) ==="
 if [ ! -r "$STATUS" ]; then
     echo "Status: NOT LOADED"
     [ -f "$MODDIR/logs/boot.log" ] && "$BB" cat "$MODDIR/logs/boot.log"
     exit 1
 fi
 
-"$BB" sh "$MODDIR/service.sh"
+ENABLED=1
+[ -f "$CONF" ] && . "$CONF"
+
+if sh "$MODDIR/sync_exempt.sh" live; then
+    "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || true
+    echo "[+] 已热刷新配置与系统应用放行位图"
+else
+    echo "[!] 同步失败，已保持停用 (enable 0) 以防误伤系统应用"
+    "$BB" printf 'enable 0\n' > "$CTL" 2>/dev/null || true
+    exit 1
+fi
 "$BB" cat "$STATUS"
