@@ -25,10 +25,10 @@
 +@@ -87,38 +78,11 @@ module_param(allow_shell, bool, 0);
   bool ksu_no_custom_rc = false;
 @@ -272,3 +273,3 @@
-      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
+      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
 -@@ -127,6 +92,7 @@ int __init kernelsu_init(void)
 +@@ -128,6 +92,7 @@ int __init kernelsu_init(void)
-      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
+      pr_alert("**     NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE NOTICE    **");
 @@ -280,3 +281,3 @@
       }
 -@@ -147,85 +113,48 @@ int __init kernelsu_init(void)
