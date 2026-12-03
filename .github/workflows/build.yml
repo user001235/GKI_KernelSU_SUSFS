@@ -529,7 +529,7 @@ jobs:
           install -m 0644 "$artifact_dir/kgsl_shadow_iso.ko" "$stage/kgsl_shadow_iso.ko"
           chmod 0755 "$stage"/*.sh
           chmod 0644 "$stage/module.prop" "$stage/config.conf"
-          (cd "$stage" && zip -qr9 "$artifact_dir/kgsl_shadow_iso_ksu_v1.5.3.zip" .)
+          (cd "$stage" && zip -qr9 "$artifact_dir/kgsl_shadow_iso_ksu_v1.6.2.zip" .)
 
       - name: Upload KGSL Shadow Page Isolation artifacts
         if: steps.kernel-build.outputs.kgsl_shadow_iso_ko != ''
@@ -565,7 +565,7 @@ jobs:
           install -Dm 0644 "$artifact_dir/cpuclock_shield.ko" "$stage/ko/cpuclock_shield.ko"
           chmod 0755 "$stage"/*.sh
           chmod 0644 "$stage/module.prop" "$stage/config.conf"
-          (cd "$stage" && zip -qr9 "$artifact_dir/cpuclock_shield_ksu_v1.0.5.zip" .)
+          (cd "$stage" && zip -qr9 "$artifact_dir/cpuclock_shield_ksu_v1.1.2.zip" .)
 
       - name: Upload POSIX CPU Clock Shield artifacts
         if: steps.kernel-build.outputs.cpuclock_shield_ko != ''
