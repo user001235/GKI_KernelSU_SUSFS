@@ -4,33 +4,20 @@
  *
  * Target: Android GKI 6.6 (arm64, CONFIG_KPROBES=y, CONFIG_CFI_CLANG=y, CONFIG_MODVERSIONS=y)
  *
- * Design:
- *   Hooks all dynamic POSIX CPU clock entry points via plain kprobe
- *   pre_handlers (no kretprobes, no control-flow hijacking, no user-memory
- *   access, no internal struct-offset dereferences, no sleeping):
- *     1. posix_cpu_clock_get(const clockid_t clock, struct timespec64 *tp)
- *     2. posix_cpu_clock_getres(const clockid_t which_clock, struct timespec64 *tp)
- *     3. posix_cpu_clock_set(const clockid_t clock, const struct timespec64 *tp)
- *     4. posix_cpu_nsleep(const clockid_t which_clock, int flags, const struct timespec64 *rqtp)
- *     5. __arm64_sys_timer_create(const struct pt_regs *regs)
- *     6. __arm64_compat_sys_timer_create(const struct pt_regs *regs) [optional]
- *
- *   Only ARM64 AAPCS64 register x0 (or pt_regs->regs[0] at offset 0 for
- *   timer_create syscalls) is inspected/rewritten, and all PID/TGID lookups
- *   go through exported kernel helpers (__task_pid_nr_ns, find_vpid, pid_task),
- *   avoiding any internal struct layout dependency across 6.6.x kernels.
- *
- *   When a non-exempt third-party app (uid >= uid_min) passes a dynamic CPU
- *   clock (clock < 0) referring to any PID outside its own thread group
- *   (including external processes and forked child processes), the pre_handler
- *   rewrites the clockid_t argument to BOGUS_CPUCLOCK (an impossible PID +
- *   CPUCLOCK_MAX). The kernel's own validation path then immediately returns
- *   -EINVAL (which Android Bionic translates to ESRCH for clock_getcpuclockid),
- *   preventing external PID enumeration and cross-process CPU usage probing
- *   with zero crash risk.
+ * v1.1.0 Upgrades:
+ *   - Replaced 16-entry exempt_uids array with a 10,000-bit RCU double-buffered
+ *     Android AppID bitmap (AppID 10000..19999, 1.25 KB per table).
+ *   - Supports O(1) lock-free lookup for hundreds of system apps (including
+ *     system apps updated in /data/app) and automatically covers multi-user /
+ *     dual-app instances via app_id = uid % 100000.
+ *   - Added atomic multi-chunk staging protocol ("begin" / "+u1,u2,..." / "commit")
+ *     on /sys/module/cpuclock_shield/parameters/exempt_uids so large lists sync
+ *     with zero unexempted window and no PAGE_SIZE truncation.
  */
 
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
+#include <linux/bitops.h>
 #include <linux/cred.h>
 #include <linux/ctype.h>
 #include <linux/kernel.h>
@@ -43,11 +30,15 @@
 #include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
-#define MODULE_TAG "cpuclock_shield"
-#define MAX_EXEMPT_UIDS 16
+#define MODULE_TAG        "cpuclock_shield"
+#define AID_USER_OFFSET   100000U
+#define AID_APP_START     10000U
+#define AID_APP_END       19999U
+#define APPID_BITMAP_BITS (AID_APP_END - AID_APP_START + 1U) /* 10000 bits = 1250 bytes */
 
 /*
  * Guaranteed-invalid dynamic CPU clock:
@@ -61,86 +52,147 @@ static bool enabled = true;
 module_param(enabled, bool, 0600);
 MODULE_PARM_DESC(enabled, "Enable or disable POSIX CPU clock shielding (default: 1)");
 
-static unsigned int uid_min = 10000;
+static unsigned int uid_min = AID_APP_START;
 module_param(uid_min, uint, 0600);
-MODULE_PARM_DESC(uid_min, "Minimum app UID to shield (default: 10000 / AID_APP_START)");
+MODULE_PARM_DESC(uid_min, "Minimum Android AppID (uid % 100000) to shield (default: 10000)");
 
 /*
- * Double-buffered RCU-swapped exempt UID table:
- *   - Zero dynamic allocation, zero transient empty-list window during updates.
- *   - Readers always see either the complete old table or the complete new table.
+ * Double-buffered RCU-swapped exempt AppID bitmap + staging buffer:
+ *   - Zero dynamic allocation on hot path, O(1) test_bit() lookup.
+ *   - Readers always see either the complete old bitmap or the complete new bitmap.
  */
-struct exempt_table {
-	int count;
-	unsigned int uids[MAX_EXEMPT_UIDS];
+struct exempt_bitmap {
+	DECLARE_BITMAP(bits, APPID_BITMAP_BITS);
+	u32 count;
 };
 
-static struct exempt_table exempt_tables[2];
-static struct exempt_table __rcu *active_exempt = &exempt_tables[0];
+static struct exempt_bitmap exempt_tables[2];
+static struct exempt_bitmap staging_table;
+static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
 static DEFINE_MUTEX(exempt_write_lock);
 
-/*
- * Custom param handler for exempt_uids:
- *   - Rejects overlong input with -E2BIG instead of silently truncating.
- *   - Writing an empty string / newline cleanly clears the exempt list to 0.
- *   - Publishes updates atomically via RCU double-buffer swap + synchronize_rcu().
- */
-static int exempt_uids_set(const char *val, const struct kernel_param *kp)
+static int parse_csv_into_bitmap(const char *csv, struct exempt_bitmap *dst)
 {
-	unsigned int tmp[MAX_EXEMPT_UIDS];
-	int n = 0;
-	char buf[256];
-	char *s, *tok;
-	struct exempt_table *cur, *next;
+	char *kbuf, *s, *tok;
+	int err = 0;
 
-	if (val) {
-		if (strscpy(buf, val, sizeof(buf)) < 0)
-			return -E2BIG;
+	kbuf = kstrdup(csv, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
 
-		s = strim(buf);
-		if (*s) {
-			while ((tok = strsep(&s, ",")) != NULL) {
-				unsigned int uid_val;
-				int err;
+	s = strim(kbuf);
+	while ((tok = strsep(&s, ", \t\n\r")) != NULL) {
+		unsigned int raw_uid;
+		u32 app_id;
 
-				tok = strim(tok);
-				if (!*tok)
-					continue;
-				if (n >= MAX_EXEMPT_UIDS)
-					return -ENOSPC;
-				err = kstrtouint(tok, 10, &uid_val);
-				if (err)
-					return err;
-				tmp[n++] = uid_val;
+		if (!*tok)
+			continue;
+		err = kstrtouint(tok, 10, &raw_uid);
+		if (err)
+			break;
+
+		app_id = raw_uid % AID_USER_OFFSET;
+		if (app_id >= AID_APP_START && app_id <= AID_APP_END) {
+			u32 idx = app_id - AID_APP_START;
+
+			if (!test_bit(idx, dst->bits)) {
+				__set_bit(idx, dst->bits);
+				dst->count++;
 			}
 		}
 	}
 
-	mutex_lock(&exempt_write_lock);
+	kfree(kbuf);
+	return err;
+}
+
+static void publish_staging_locked(void)
+{
+	struct exempt_bitmap *cur, *next;
+
 	cur = rcu_dereference_protected(active_exempt,
 					lockdep_is_held(&exempt_write_lock));
 	next = (cur == &exempt_tables[0]) ? &exempt_tables[1] : &exempt_tables[0];
 
-	if (n > 0)
-		memcpy(next->uids, tmp, n * sizeof(tmp[0]));
-	next->count = n;
+	bitmap_copy(next->bits, staging_table.bits, APPID_BITMAP_BITS);
+	next->count = staging_table.count;
 
 	rcu_assign_pointer(active_exempt, next);
 	synchronize_rcu();
+}
+
+/*
+ * Custom param handler for exempt_uids:
+ *   - "begin"        : clear staging bitmap (active bitmap untouched)
+ *   - "+u1,u2,..."   : append AppIDs into staging bitmap (active bitmap untouched)
+ *   - "commit"       : atomically swap staging bitmap into active_exempt via RCU
+ *   - "" / "clear"   : atomically clear active_exempt to 0
+ *   - "u1,u2,..."    : single-shot atomic replace (backward-compatible)
+ */
+static int exempt_uids_set(const char *val, const struct kernel_param *kp)
+{
+	char *kbuf, *s;
+	int err = 0;
+
+	mutex_lock(&exempt_write_lock);
+
+	if (!val) {
+		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
+		staging_table.count = 0;
+		publish_staging_locked();
+		mutex_unlock(&exempt_write_lock);
+		return 0;
+	}
+
+	kbuf = kstrdup(val, GFP_KERNEL);
+	if (!kbuf) {
+		mutex_unlock(&exempt_write_lock);
+		return -ENOMEM;
+	}
+
+	s = strim(kbuf);
+	if (!*s || strcmp(s, "clear") == 0) {
+		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
+		staging_table.count = 0;
+		publish_staging_locked();
+	} else if (strcmp(s, "begin") == 0) {
+		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
+		staging_table.count = 0;
+	} else if (strcmp(s, "commit") == 0) {
+		publish_staging_locked();
+	} else if (s[0] == '+') {
+		err = parse_csv_into_bitmap(s + 1, &staging_table);
+	} else {
+		/* Single-shot atomic replace */
+		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
+		staging_table.count = 0;
+		err = parse_csv_into_bitmap(s, &staging_table);
+		if (!err)
+			publish_staging_locked();
+	}
+
+	kfree(kbuf);
 	mutex_unlock(&exempt_write_lock);
-	return 0;
+	return err;
 }
 
 static int exempt_uids_get(char *buffer, const struct kernel_param *kp)
 {
-	struct exempt_table *tbl;
-	int i, len = 0;
+	struct exempt_bitmap *bm;
+	unsigned long bit;
+	int len = 0;
+	bool first = true;
 
 	rcu_read_lock();
-	tbl = rcu_dereference(active_exempt);
-	for (i = 0; i < tbl->count; i++) {
-		len += scnprintf(buffer + len, PAGE_SIZE - len, "%s%u",
-				 i ? "," : "", tbl->uids[i]);
+	bm = rcu_dereference(active_exempt);
+	for_each_set_bit(bit, bm->bits, APPID_BITMAP_BITS) {
+		if (len >= PAGE_SIZE - 16) {
+			len += scnprintf(buffer + len, PAGE_SIZE - len, ",...");
+			break;
+		}
+		len += scnprintf(buffer + len, PAGE_SIZE - len, "%s%lu",
+				 first ? "" : ",", bit + AID_APP_START);
+		first = false;
 	}
 	rcu_read_unlock();
 
@@ -153,7 +205,26 @@ static const struct kernel_param_ops exempt_uids_ops = {
 	.get = exempt_uids_get,
 };
 module_param_cb(exempt_uids, &exempt_uids_ops, NULL, 0600);
-MODULE_PARM_DESC(exempt_uids, "Comma-separated list of up to 16 exempt app UIDs (empty clears list)");
+MODULE_PARM_DESC(exempt_uids, "Exempt AppID bitmap (CSV replace, or begin / +CSV / commit)");
+
+static int exempt_count_get(char *buffer, const struct kernel_param *kp)
+{
+	struct exempt_bitmap *bm;
+	u32 cnt;
+
+	rcu_read_lock();
+	bm = rcu_dereference(active_exempt);
+	cnt = bm->count;
+	rcu_read_unlock();
+
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", cnt);
+}
+
+static const struct kernel_param_ops exempt_count_ops = {
+	.get = exempt_count_get,
+};
+module_param_cb(exempt_count, &exempt_count_ops, NULL, 0400);
+MODULE_PARM_DESC(exempt_count, "Number of active exempt AppIDs in the bitmap");
 
 static atomic64_t blocked_total = ATOMIC64_INIT(0);
 
@@ -169,33 +240,29 @@ static const struct kernel_param_ops blocked_count_ops = {
 module_param_cb(blocked_count, &blocked_count_ops, NULL, 0400);
 MODULE_PARM_DESC(blocked_count, "Total number of blocked external POSIX CPU clock queries");
 
-static __always_inline bool is_uid_exempt(u32 uid)
+static __always_inline bool is_appid_exempt(u32 app_id)
 {
-	struct exempt_table *tbl;
-	int i;
+	struct exempt_bitmap *bm;
+	bool exempt = false;
+
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
+		return false;
 
 	rcu_read_lock();
-	tbl = rcu_dereference(active_exempt);
-	for (i = 0; i < tbl->count; i++) {
-		if (tbl->uids[i] == uid) {
-			rcu_read_unlock();
-			return true;
-		}
-	}
+	bm = rcu_dereference(active_exempt);
+	if (bm->count > 0)
+		exempt = test_bit(app_id - AID_APP_START, bm->bits);
 	rcu_read_unlock();
-	return false;
+	return exempt;
 }
 
 /*
  * Returns true if the caller is a non-exempt third-party app attempting to
  * access a POSIX CPU clock belonging to any task outside its own thread group.
- *
- * Executed in atomic kprobe context: strictly lock-free (RCU read-side only),
- * no allocations, no user-memory access, no sleeping.
  */
 static bool should_block_clock(clockid_t clk)
 {
-	u32 uid;
+	u32 uid, app_id;
 	pid_t target_pid;
 	pid_t self_tgid;
 	pid_t self_pid;
@@ -209,30 +276,26 @@ static bool should_block_clock(clockid_t clk)
 	if (unlikely(!current || !in_task()))
 		return false;
 
-	/* Only dynamic POSIX CPU clocks (negative clockid_t) carry a PID. */
 	if (clk >= 0)
 		return false;
 
-	/*
-	 * PID == 0 means current process / current thread (e.g. PROCESS_CLOCK,
-	 * THREAD_CLOCK, or clock_getcpuclockid(0, ...)). Always allow.
-	 */
 	target_pid = CPUCLOCK_PID(clk);
 	if (target_pid <= 0)
 		return false;
 
 	/*
-	 * Use inline __kuid_val(current_uid()) to avoid extra symbol
-	 * dependencies (e.g. from_kuid_munged) and keep KMI compatibility.
+	 * Normalize to Android AppID (uid % 100000):
+	 *   - app_id < uid_min (default 10000) -> root/system/shell across all users -> allow
+	 *   - app_id in exempt bitmap (system apps incl. /data/app updates + user exemptions) -> allow
 	 */
 	uid = __kuid_val(current_uid());
-	if (uid < READ_ONCE(uid_min))
+	app_id = uid % AID_USER_OFFSET;
+	if (app_id < READ_ONCE(uid_min))
 		return false;
 
-	if (unlikely(is_uid_exempt(uid)))
+	if (unlikely(is_appid_exempt(app_id)))
 		return false;
 
-	/* Fast path: self TGID or self TID (via exported __task_pid_nr_ns). */
 	self_tgid = task_tgid_vnr(current);
 	if (target_pid == self_tgid)
 		return false;
@@ -241,15 +304,6 @@ static bool should_block_clock(clockid_t clk)
 	if (target_pid == self_pid)
 		return false;
 
-	/*
-	 * Allow both process-wide and per-thread CPU clock queries targeting
-	 * any sibling thread in the SAME thread group (TGID). Any external
-	 * process — including forked child processes or non-existent PIDs —
-	 * has t == NULL or task_tgid_vnr(t) != self_tgid and is blocked.
-	 *
-	 * Uses task_tgid_vnr(t) (__task_pid_nr_ns) instead of reading
-	 * t->signal directly, avoiding task_struct offset dependencies.
-	 */
 	rcu_read_lock();
 	p = find_vpid(target_pid);
 	t = p ? pid_task(p, PIDTYPE_PID) : NULL;
@@ -259,35 +313,17 @@ static bool should_block_clock(clockid_t clk)
 	return !same_group;
 }
 
-/*
- * Pre-handler for functions whose 1st argument (arm64 x0) is clockid_t:
- *   - posix_cpu_clock_get
- *   - posix_cpu_clock_getres
- *   - posix_cpu_clock_set
- *   - posix_cpu_nsleep
- */
 static int __kprobes clk_arg0_pre_handler(struct kprobe *kp, struct pt_regs *regs)
 {
 	clockid_t clk = (clockid_t)(s32)regs->regs[0];
 
 	if (unlikely(should_block_clock(clk))) {
-		/* Sign-extend 32-bit bogus clockid_t into arm64 x0 register */
 		regs->regs[0] = (u64)(s64)(s32)BOGUS_CPUCLOCK;
 		atomic64_inc(&blocked_total);
 	}
 	return 0;
 }
 
-/*
- * Pre-handler for arm64 timer_create syscall wrappers:
- *   - __arm64_sys_timer_create(const struct pt_regs *regs)
- *   - __arm64_compat_sys_timer_create(const struct pt_regs *regs)
- *
- * Avoids dereferencing struct k_itimer (whose internal layout can vary across
- * 6.6.x configs). Instead reads/rewrites u_regs->regs[0] (which_clock), which
- * is always at offset 0 of struct pt_regs on arm64 and is overwritten by the
- * syscall return value (-EINVAL) on return anyway.
- */
 static int __kprobes sys_timer_create_pre_handler(struct kprobe *kp, struct pt_regs *regs)
 {
 	struct pt_regs *u_regs = (struct pt_regs *)regs->regs[0];
@@ -376,7 +412,7 @@ static int __init cpuclock_shield_init(void)
 		active++;
 	}
 
-	pr_info(MODULE_TAG ": loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
+	pr_info(MODULE_TAG ": v1.1.2 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
 		active, ARRAY_SIZE(probes), uid_min, enabled);
 	return 0;
 
@@ -409,5 +445,5 @@ module_exit(cpuclock_shield_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("cpuclock_shield");
-MODULE_DESCRIPTION("Minimal POSIX CPU clock side-channel shield for Android GKI 6.6");
-MODULE_VERSION("1.0.5");
+MODULE_DESCRIPTION("Minimal POSIX CPU clock side-channel shield with O(1) system-app AppID bitmap for Android GKI 6.6");
+MODULE_VERSION("1.1.2");
