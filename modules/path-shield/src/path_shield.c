@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * path_shield.c (v3.3.1 Final - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT 版)
+ * path_shield.c (v3.4.2 Final - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT + O(1) AppID 位图版)
  * Target: Android GKI 6.6 (arm64, Clang/LLVM, kCFI, 无受保护符号依赖)
  *
  * 设计理念：
@@ -30,12 +30,18 @@
 #include <linux/atomic.h>
 #include <linux/string.h>
 #include <linux/errno.h>
+#include <linux/bitmap.h>
+#include <linux/bitops.h>
 
 #define MODULE_TAG          "path_shield"
 #define PROC_ENTRY_NAME     "path_shield"
 #define MAX_PATH_CHECK      256
 #define MAX_RULES_COUNT     128
-#define MAX_EXEMPT_UIDS     128
+#define AID_USER_OFFSET     100000U
+#define AID_APP_START       10000U
+#define AID_APP_END         19999U
+#define APPID_BITMAP_BITS   (AID_APP_END - AID_APP_START + 1U) /* 10000 bits = 1250 bytes */
+#define PROC_WRITE_MAX_LEN  4096
 #define KRETPROBE_MAXACT_HI 512
 #define KRETPROBE_MAXACT_LO 128
 
@@ -90,18 +96,18 @@ struct path_rule {
 	char prefix[MAX_PATH_CHECK];
 };
 
-struct uid_exempt_node {
-	struct list_head list;
-	struct rcu_head rcu;
-	u32 uid;
+struct exempt_bitmap {
+	DECLARE_BITMAP(bits, APPID_BITMAP_BITS);
+	u32 count;
 };
 
 static LIST_HEAD(hide_list);
-static LIST_HEAD(exempt_uid_list);
+static struct exempt_bitmap exempt_tables[2];
+static struct exempt_bitmap exempt_staging;
+static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
 static DEFINE_MUTEX(cfg_mutex);
 
-static int hide_count   = 0;
-static int exempt_count = 0;
+static int hide_count = 0;
 
 /* ---------------- 动态符号探测（register_kprobe 技巧） ---------------- */
 
@@ -173,21 +179,19 @@ static size_t normalize_path_inplace(const char *src, char *dst, size_t dst_size
 
 /* ---------------- UID 过滤与豁免判断 ---------------- */
 
-static bool is_uid_exempt_rcu(u32 uid)
+static __always_inline bool is_uid_exempt_rcu(u32 uid)
 {
-	struct uid_exempt_node *node;
+	u32 app_id = uid % AID_USER_OFFSET;
+	struct exempt_bitmap *bm;
 	bool found = false;
 
-	if (READ_ONCE(exempt_count) <= 0)
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
 		return false;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(node, &exempt_uid_list, list) {
-		if (node->uid == uid) {
-			found = true;
-			break;
-		}
-	}
+	bm = rcu_dereference(active_exempt);
+	if (bm && bm->count > 0)
+		found = test_bit(app_id - AID_APP_START, bm->bits);
 	rcu_read_unlock();
 
 	return found;
@@ -492,52 +496,111 @@ static void clear_hide_rules_locked(void)
 	WRITE_ONCE(hide_count, 0);
 }
 
-static int add_exempt_uid_locked(u32 uid)
+static void publish_exempt_staging_locked(void)
 {
-	struct uid_exempt_node *node, *new_node;
+	struct exempt_bitmap *cur, *next;
 
-	if (exempt_count >= MAX_EXEMPT_UIDS)
-		return -ENOSPC;
+	cur = rcu_dereference_protected(active_exempt, lockdep_is_held(&cfg_mutex));
+	next = (cur == &exempt_tables[0]) ? &exempt_tables[1] : &exempt_tables[0];
 
-	list_for_each_entry(node, &exempt_uid_list, list) {
-		if (node->uid == uid)
-			return -EEXIST;
-	}
+	bitmap_copy(next->bits, exempt_staging.bits, APPID_BITMAP_BITS);
+	next->count = exempt_staging.count;
 
-	new_node = kzalloc(sizeof(*new_node), GFP_KERNEL);
-	if (!new_node)
+	rcu_assign_pointer(active_exempt, next);
+	synchronize_rcu();
+}
+
+static void exempt_begin_locked(void)
+{
+	bitmap_zero(exempt_staging.bits, APPID_BITMAP_BITS);
+	exempt_staging.count = 0;
+}
+
+static int exempt_stage_csv_locked(const char *csv)
+{
+	char *kbuf, *s, *tok;
+	int err = 0;
+
+	if (!csv)
+		return 0;
+
+	kbuf = kstrdup(csv, GFP_KERNEL);
+	if (!kbuf)
 		return -ENOMEM;
 
-	new_node->uid = uid;
-	list_add_tail_rcu(&new_node->list, &exempt_uid_list);
-	WRITE_ONCE(exempt_count, exempt_count + 1);
+	s = strim(kbuf);
+	while ((tok = strsep(&s, ", \t\n\r")) != NULL) {
+		unsigned int raw_uid;
+		u32 app_id;
+
+		if (!*tok)
+			continue;
+		err = kstrtouint(tok, 10, &raw_uid);
+		if (err)
+			break;
+
+		app_id = raw_uid % AID_USER_OFFSET;
+		if (app_id >= AID_APP_START && app_id <= AID_APP_END) {
+			u32 idx = app_id - AID_APP_START;
+
+			if (!test_bit(idx, exempt_staging.bits)) {
+				__set_bit(idx, exempt_staging.bits);
+				exempt_staging.count++;
+			}
+		}
+	}
+
+	kfree(kbuf);
+	return err;
+}
+
+static int add_exempt_uid_locked(u32 uid)
+{
+	u32 app_id = uid % AID_USER_OFFSET;
+	struct exempt_bitmap *cur;
+
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
+		return 0;
+
+	cur = rcu_dereference_protected(active_exempt, lockdep_is_held(&cfg_mutex));
+	bitmap_copy(exempt_staging.bits, cur->bits, APPID_BITMAP_BITS);
+	exempt_staging.count = cur->count;
+
+	if (test_bit(app_id - AID_APP_START, exempt_staging.bits))
+		return -EEXIST;
+
+	__set_bit(app_id - AID_APP_START, exempt_staging.bits);
+	exempt_staging.count++;
+	publish_exempt_staging_locked();
 	return 0;
 }
 
 static int del_exempt_uid_locked(u32 uid)
 {
-	struct uid_exempt_node *node;
+	u32 app_id = uid % AID_USER_OFFSET;
+	struct exempt_bitmap *cur;
 
-	list_for_each_entry(node, &exempt_uid_list, list) {
-		if (node->uid == uid) {
-			list_del_rcu(&node->list);
-			WRITE_ONCE(exempt_count, exempt_count - 1);
-			kfree_rcu(node, rcu);
-			return 0;
-		}
-	}
-	return -ENOENT;
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
+		return -ENOENT;
+
+	cur = rcu_dereference_protected(active_exempt, lockdep_is_held(&cfg_mutex));
+	bitmap_copy(exempt_staging.bits, cur->bits, APPID_BITMAP_BITS);
+	exempt_staging.count = cur->count;
+
+	if (!test_bit(app_id - AID_APP_START, exempt_staging.bits))
+		return -ENOENT;
+
+	__clear_bit(app_id - AID_APP_START, exempt_staging.bits);
+	exempt_staging.count--;
+	publish_exempt_staging_locked();
+	return 0;
 }
 
 static void clear_exempt_uids_locked(void)
 {
-	struct uid_exempt_node *node, *tmp;
-
-	list_for_each_entry_safe(node, tmp, &exempt_uid_list, list) {
-		list_del_rcu(&node->list);
-		kfree_rcu(node, rcu);
-	}
-	WRITE_ONCE(exempt_count, 0);
+	bitmap_zero(exempt_staging.bits, APPID_BITMAP_BITS);
+	exempt_staging.count = 0;
+	publish_exempt_staging_locked();
 }
 
 /* ---------------- /proc/path_shield 控制接口 ---------------- */
@@ -547,10 +610,12 @@ static struct proc_dir_entry *proc_entry = NULL;
 static int path_shield_proc_show(struct seq_file *m, void *v)
 {
 	struct path_rule *r;
-	struct uid_exempt_node *u;
+	struct exempt_bitmap *bm;
+	unsigned long bit;
+	u32 shown = 0, total_ex = 0;
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v3.3.1 Final (VFS/LSM + ENOTDIR) ===\n");
+	seq_puts(m, "=== path_shield LKM v3.4.2 Final (VFS/LSM + ENOTDIR + AppID Bitmap) ===\n");
 	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled) ? 1 : 0);
 	seq_printf(m, "global_eacces:   %d\n", READ_ONCE(global_eacces) ? 1 : 0);
 	seq_printf(m, "include_eperm:   %d\n", READ_ONCE(include_eperm) ? 1 : 0);
@@ -591,17 +656,31 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 		seq_printf(m, "  %s\n", r->prefix);
 	rcu_read_unlock();
 
-	seq_printf(m, "\n[exempt_uids (%d)]\n", READ_ONCE(exempt_count));
 	rcu_read_lock();
-	list_for_each_entry_rcu(u, &exempt_uid_list, list)
-		seq_printf(m, "  %u\n", u->uid);
+	bm = rcu_dereference(active_exempt);
+	total_ex = bm ? bm->count : 0;
+	seq_printf(m, "\n[exempt_appids (%u)]\n  ", total_ex);
+	if (bm && total_ex > 0) {
+		for_each_set_bit(bit, bm->bits, APPID_BITMAP_BITS) {
+			if (shown >= 64) {
+				seq_printf(m, "... (+%u more)", total_ex - shown);
+				break;
+			}
+			seq_printf(m, "%s%lu", shown ? "," : "", bit + AID_APP_START);
+			shown++;
+		}
+	} else {
+		seq_puts(m, "(none)");
+	}
 	rcu_read_unlock();
+	seq_putc(m, '\n');
 
 	seq_puts(m, "\n[commands]\n"
-		    "  enable <0|1>         global_eacces <0|1>   include_eperm <0|1>\n"
-		    "  include_enotdir <0|1> uid_mode <0|1|2>     uid_range <min> <max>\n"
-		    "  add </path/prefix>   del </path/prefix>    clear\n"
-		    "  exempt <uid>         unexempt <uid>        clear_exempt\n"
+		    "  enable <0|1>          global_eacces <0|1>   include_eperm <0|1>\n"
+		    "  include_enotdir <0|1> uid_mode <0|1|2>      uid_range <min> <max>\n"
+		    "  add </path/prefix>    del </path/prefix>    clear\n"
+		    "  exempt <uid>          unexempt <uid>        clear_exempt\n"
+		    "  exempt_begin          exempt_add_csv <csv>  exempt_commit\n"
 		    "  reset_stats\n");
 	return 0;
 }
@@ -614,7 +693,7 @@ static int path_shield_proc_open(struct inode *inode, struct file *file)
 static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf,
 				      size_t count, loff_t *ppos)
 {
-	char kbuf[MAX_PATH_CHECK + 32];
+	char *kbuf;
 	char *cmd, *arg;
 	size_t len;
 	long val;
@@ -627,14 +706,25 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 	if (count == 0)
 		return 0;
 
-	len = min(count, sizeof(kbuf) - 1);
-	if (copy_from_user(kbuf, ubuf, len))
+	if (count > PROC_WRITE_MAX_LEN)
+		return -E2BIG;
+
+	len = count;
+	kbuf = kmalloc(len + 1, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	if (copy_from_user(kbuf, ubuf, len)) {
+		kfree(kbuf);
 		return -EFAULT;
+	}
 	kbuf[len] = '\0';
 
 	cmd = strim(kbuf);
-	if (cmd[0] == '\0' || cmd[0] == '#')
+	if (cmd[0] == '\0' || cmd[0] == '#') {
+		kfree(kbuf);
 		return count;
+	}
 
 	arg = strchr(cmd, ' ');
 	if (arg) {
@@ -643,77 +733,103 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 	}
 
 	if (strcmp(cmd, "enable") == 0 && arg) {
-		if (kstrtol(arg, 10, &val))
-			return -EINVAL;
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		WRITE_ONCE(enabled, val != 0);
 	} else if (strcmp(cmd, "global_eacces") == 0 && arg) {
-		if (kstrtol(arg, 10, &val))
-			return -EINVAL;
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		WRITE_ONCE(global_eacces, val != 0);
 	} else if (strcmp(cmd, "include_eperm") == 0 && arg) {
-		if (kstrtol(arg, 10, &val))
-			return -EINVAL;
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		WRITE_ONCE(include_eperm, val != 0);
 	} else if (strcmp(cmd, "include_enotdir") == 0 && arg) {
-		if (kstrtol(arg, 10, &val))
-			return -EINVAL;
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		WRITE_ONCE(include_enotdir, val != 0);
 	} else if (strcmp(cmd, "uid_mode") == 0 && arg) {
-		if (kstrtol(arg, 10, &val) || val < 0 || val > 2)
-			return -EINVAL;
+		if (kstrtol(arg, 10, &val) || val < 0 || val > 2) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		WRITE_ONCE(uid_mode, (int)val);
 	} else if (strcmp(cmd, "uid_range") == 0 && arg) {
 		unsigned int lo = 0, hi = 0;
 
-		if (sscanf(arg, "%u %u", &lo, &hi) != 2)
-			return -EINVAL;
+		if (sscanf(arg, "%u %u", &lo, &hi) != 2) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		WRITE_ONCE(min_uid, lo);
 		WRITE_ONCE(max_uid, hi);
 	} else if (strcmp(cmd, "add") == 0 && arg) {
 		mutex_lock(&cfg_mutex);
 		ret = add_hide_rule_locked(arg);
 		mutex_unlock(&cfg_mutex);
-		if (ret < 0 && ret != -EEXIST)
-			return ret;
+		if (ret == -EEXIST)
+			ret = 0;
 	} else if (strcmp(cmd, "del") == 0 && arg) {
 		mutex_lock(&cfg_mutex);
 		ret = del_hide_rule_locked(arg);
 		mutex_unlock(&cfg_mutex);
-		if (ret < 0)
-			return ret;
 	} else if (strcmp(cmd, "clear") == 0) {
 		mutex_lock(&cfg_mutex);
 		clear_hide_rules_locked();
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "exempt") == 0 && arg) {
-		if (kstrtouint(arg, 10, &uid_val))
-			return -EINVAL;
+		if (kstrtouint(arg, 10, &uid_val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		mutex_lock(&cfg_mutex);
 		ret = add_exempt_uid_locked(uid_val);
 		mutex_unlock(&cfg_mutex);
-		if (ret < 0 && ret != -EEXIST)
-			return ret;
+		if (ret == -EEXIST)
+			ret = 0;
 	} else if (strcmp(cmd, "unexempt") == 0 && arg) {
-		if (kstrtouint(arg, 10, &uid_val))
-			return -EINVAL;
+		if (kstrtouint(arg, 10, &uid_val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		mutex_lock(&cfg_mutex);
 		ret = del_exempt_uid_locked(uid_val);
 		mutex_unlock(&cfg_mutex);
-		if (ret < 0)
-			return ret;
 	} else if (strcmp(cmd, "clear_exempt") == 0) {
 		mutex_lock(&cfg_mutex);
 		clear_exempt_uids_locked();
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "exempt_begin") == 0) {
+		mutex_lock(&cfg_mutex);
+		exempt_begin_locked();
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "exempt_add_csv") == 0 && arg) {
+		mutex_lock(&cfg_mutex);
+		ret = exempt_stage_csv_locked(arg);
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "exempt_commit") == 0) {
+		mutex_lock(&cfg_mutex);
+		publish_exempt_staging_locked();
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "reset_stats") == 0) {
 		atomic64_set(&stat_eacces_rewritten, 0);
 		atomic64_set(&stat_enotdir_rewritten, 0);
 		atomic64_set(&stat_getname_masked, 0);
 	} else {
-		return -EINVAL;
+		ret = -EINVAL;
 	}
 
-	return count;
+out_free:
+	kfree(kbuf);
+	return ret < 0 ? ret : count;
 }
 
 static const struct proc_ops path_shield_proc_ops = {
@@ -791,7 +907,7 @@ static int __init path_shield_init(void)
 		goto err_unwind;
 	}
 
-	pr_info(MODULE_TAG ": v3.3.1 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
+	pr_info(MODULE_TAG ": v3.4.2 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
 		active_cnt, ARRAY_SIZE(probes),
 		enabled ? 1 : 0, global_eacces ? 1 : 0, include_enotdir ? 1 : 0, uid_mode);
 	return 0;
@@ -833,7 +949,7 @@ static void __exit path_shield_exit(void)
 
 	synchronize_rcu();
 
-	pr_info(MODULE_TAG ": v3.3.1 unloaded cleanly\n");
+	pr_info(MODULE_TAG ": v3.4.2 unloaded cleanly\n");
 }
 
 module_init(path_shield_init);
@@ -841,5 +957,5 @@ module_exit(path_shield_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
-MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.3 Full");
-MODULE_VERSION("3.3.1");
+MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.4 AppID Bitmap");
+MODULE_VERSION("3.4.2");
