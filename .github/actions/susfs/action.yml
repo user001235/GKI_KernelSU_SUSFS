@@ -101,6 +101,20 @@ runs:
         if [ -f "$VENDORED" ] && patch -p1 --dry-run --forward -f < "$VENDORED" >/dev/null 2>&1; then
           PATCH="$VENDORED"
           echo "[*] using the vendored SUSFS enable patch (applies clean to this KernelSU)"
+        elif [ "${{ inputs.version }}" = "android15-6.6" ] &&
+             ! patch -p1 --dry-run --forward -f < "$UPSTREAM" >/dev/null 2>&1; then
+          # Temporary compatibility for tiann/KernelSU #4048. That change adds
+          # lines to the late-load path this SUSFS patch already replaces.
+          OVERLAY="${{ github.workspace }}/.github/patches/susfs-ksu/android15-6.6-kernelsu-init-compat.patch"
+          ADAPTED_PATCH="$(mktemp)"
+          trap 'rm -f -- "$ADAPTED_PATCH"' EXIT
+          if patch --batch --forward --fuzz=0 --reject-file=- --output="$ADAPTED_PATCH" "$UPSTREAM" "$OVERLAY" &&
+             patch -p1 --dry-run --forward -f --fuzz=0 < "$ADAPTED_PATCH"; then
+            PATCH="$ADAPTED_PATCH"
+            echo "[*] using the temporary Android 15 GKI 6.6 SUSFS compatibility patch"
+          else
+            echo "[*] temporary SUSFS compatibility patch does not fit; applying upstream to collect rejects"
+          fi
         else
           echo "[*] vendored enable patch does not fit; using the family's own copy"
         fi
