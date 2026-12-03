@@ -1,13 +1,18 @@
 #!/system/bin/sh
-# uninstall.sh - 卸载前先停用拦截，再重试安全 rmmod，不静默吞错
-
+# uninstall.sh (v3.4.2) - 停止 inotifyd 监听、停用拦截并安全卸载模块
+MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 PROC="/proc/path_shield"
+PIDFILE="$MODDIR/logs/watcher.pid"
 
-# 1. 立即关闭拦截开关，确保即使 rmmod 暂时受阻也不会继续拦截
+if [ -r "$PIDFILE" ]; then
+    OLD_PID=$("$BB" cat "$PIDFILE" 2>/dev/null)
+    [ -n "$OLD_PID" ] && "$BB" kill "$OLD_PID" 2>/dev/null || true
+    "$BB" rm -f "$PIDFILE"
+fi
+
 [ -w "$PROC" ] && echo "enable 0" > "$PROC" 2>/dev/null
 
-# 2. 最多重试 3 次卸载内核模块，并保留真实错误输出
 if "$BB" grep -q '^path_shield ' /proc/modules 2>/dev/null; then
     TRY=1
     while [ "$TRY" -le 3 ]; do

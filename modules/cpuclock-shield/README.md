@@ -1,6 +1,6 @@
-# POSIX CPU Clock Shield v1.0.5
+# POSIX CPU Clock Shield v1.1.2
 
-该模块限制普通 App 通过 POSIX CPU 时钟查询其他进程的 CPU 时间。默认从 UID 10000 开始应用规则，当前进程、同线程组以及豁免 UID 的请求交由内核原有逻辑处理。
+该模块限制普通 App 通过 POSIX CPU 时钟查询其他进程的 CPU 时间。默认从 AppID 10000 开始应用规则。系统应用（包括更新到 /data/app 的系统应用）、手动豁免应用和同线程组的请求交由内核原有逻辑处理。
 
 ## 构建与安装
 

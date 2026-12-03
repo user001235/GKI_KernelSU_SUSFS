@@ -1,6 +1,6 @@
 id=path_shield_lkm
 name=Path Shield LKM (GKI 6.6)
-version=v3.3.2
-versionCode=332
+version=v3.4.2
+versionCode=342
 author=User
-description=Android GKI 6.6 arm64 全量防扫盘最终版：17 个 VFS/LSM 权限闸门 + 31 个路径调用 ENOTDIR 闸门，零空窗加载/热重载，规则写入失败自动保持停用保护。
+description=Android GKI 6.6 arm64 全量防扫盘最终版：17 个 VFS/LSM 权限闸门 + 31 个路径调用 ENOTDIR 闸门，升级 O(1) RCU AppID 位图与 inotifyd 监听，精准放行系统分区应用（含 /data/app 更新的系统应用）。

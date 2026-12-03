@@ -2,7 +2,7 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.5.3 (Adaptive 4ms->250ms timer_reduce sync + orig-page refcounting +
+ * Version: 1.6.2 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
  *                 init timer_ready gate + fail-closed OOM zero-page fallback)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
@@ -61,20 +61,27 @@
 #include <linux/kdev_t.h>
 #include <linux/string.h>
 #include <linux/list.h>
+#include <linux/bitmap.h>
+#include <linux/bitops.h>
+#include <linux/mutex.h>
 
 #if !defined(CONFIG_ARM64)
 #error "kgsl_shadow_iso targets ARM64 GKI 6.6 kernels only"
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.5.3"
+#define MOD_VER  "1.6.2"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
 #define KGSL_MEMSTORE_SLOT_SIZE   40U
 #define KGSL_MAX_SHADOW_PAGES     16U
 #define KGSL_MM_HT_BITS           7
-#define KGSL_MAX_UID_RULES        128
+#define KGSL_AID_USER_OFFSET      100000U
+#define KGSL_AID_APP_START        10000U
+#define KGSL_AID_APP_END          19999U
+#define KGSL_APPID_BITMAP_BITS    (KGSL_AID_APP_END - KGSL_AID_APP_START + 1U)
+#define KGSL_CTL_MAX_LEN          4096
 #define KGSL_MAX_OWNED_CTX        32
 #define KGSL_POOL_TARGET          64
 #define KGSL_DEFER_PUT_CAP        256
@@ -148,10 +155,16 @@ static DECLARE_COMPLETION(inflight_done);
 static struct timer_list sync_timer;
 static atomic_t sync_idle_ticks = ATOMIC_INIT(0);
 
-/* UID rule table */
-static DEFINE_SPINLOCK(uid_lock);
-static u32 uid_rules[KGSL_MAX_UID_RULES];
-static unsigned int uid_rule_count;
+/* Double-buffered RCU AppID bitmap (10000..19999, 1.25KB/table, O(1) lock-free lookup) */
+struct kgsl_appid_bitmap {
+	DECLARE_BITMAP(bits, KGSL_APPID_BITMAP_BITS);
+	u32 count;
+};
+
+static struct kgsl_appid_bitmap uid_tables[2];
+static struct kgsl_appid_bitmap uid_staging;
+static struct kgsl_appid_bitmap __rcu *active_uid_bm = &uid_tables[0];
+static DEFINE_MUTEX(uid_write_mutex);
 
 /* Per-mm private zeroed shadow page set + owned drawctxt IDs */
 struct kgsl_mm_shadow {
@@ -513,41 +526,93 @@ static void sync_timer_fn(struct timer_list *t)
 
 /* ---------- UID & VMA Matching ---------- */
 
-static bool uid_in_rules_locked(u32 uid)
+static __always_inline bool appid_in_bitmap_rcu(u32 app_id)
 {
-	unsigned int i;
+	struct kgsl_appid_bitmap *bm;
+	bool hit = false;
 
-	for (i = 0; i < uid_rule_count; i++) {
-		if (uid_rules[i] == uid)
-			return true;
+	if (app_id < KGSL_AID_APP_START || app_id > KGSL_AID_APP_END)
+		return false;
+
+	rcu_read_lock();
+	bm = rcu_dereference(active_uid_bm);
+	if (bm && bm->count > 0)
+		hit = test_bit(app_id - KGSL_AID_APP_START, bm->bits);
+	rcu_read_unlock();
+	return hit;
+}
+
+static void publish_uid_staging_locked(void)
+{
+	struct kgsl_appid_bitmap *cur, *next;
+
+	cur = rcu_dereference_protected(active_uid_bm,
+					lockdep_is_held(&uid_write_mutex));
+	next = (cur == &uid_tables[0]) ? &uid_tables[1] : &uid_tables[0];
+
+	bitmap_copy(next->bits, uid_staging.bits, KGSL_APPID_BITMAP_BITS);
+	next->count = uid_staging.count;
+
+	rcu_assign_pointer(active_uid_bm, next);
+	synchronize_rcu();
+}
+
+static int stage_uids_csv_locked(const char *csv)
+{
+	char *kbuf, *s, *tok;
+	int err = 0;
+
+	if (!csv)
+		return 0;
+
+	kbuf = kstrdup(csv, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	s = strim(kbuf);
+	while ((tok = strsep(&s, ", \t\n\r")) != NULL) {
+		unsigned int raw_uid;
+		u32 app_id;
+
+		if (!*tok)
+			continue;
+		err = kstrtouint(tok, 10, &raw_uid);
+		if (err)
+			break;
+
+		app_id = raw_uid % KGSL_AID_USER_OFFSET;
+		if (app_id >= KGSL_AID_APP_START && app_id <= KGSL_AID_APP_END) {
+			u32 idx = app_id - KGSL_AID_APP_START;
+
+			if (!test_bit(idx, uid_staging.bits)) {
+				__set_bit(idx, uid_staging.bits);
+				uid_staging.count++;
+			}
+		}
 	}
-	return false;
+
+	kfree(kbuf);
+	return err;
 }
 
 static bool should_isolate_uid(u32 uid)
 {
-	unsigned long flags;
 	unsigned int cur_mode;
-	bool in_list;
+	u32 app_id;
 
 	if (!READ_ONCE(enabled))
 		return false;
 
+	app_id = uid % KGSL_AID_USER_OFFSET;
 	cur_mode = READ_ONCE(mode);
-	if (cur_mode == MODE_WHITELIST) {
-		spin_lock_irqsave(&uid_lock, flags);
-		in_list = uid_in_rules_locked(uid);
-		spin_unlock_irqrestore(&uid_lock, flags);
-		return in_list;
-	}
 
-	if (uid < READ_ONCE(min_uid))
+	if (cur_mode == MODE_WHITELIST)
+		return appid_in_bitmap_rcu(app_id);
+
+	if (app_id < READ_ONCE(min_uid))
 		return false;
 
-	spin_lock_irqsave(&uid_lock, flags);
-	in_list = uid_in_rules_locked(uid);
-	spin_unlock_irqrestore(&uid_lock, flags);
-	return !in_list;
+	return !appid_in_bitmap_rcu(app_id);
 }
 
 static bool is_kgsl_file(struct file *file)
@@ -934,8 +999,7 @@ static int kp_gpu_cmd_pre(struct kprobe *p, struct pt_regs *regs)
 	    !READ_ONCE(sync_own_ctx) || atomic_read(&active_ctx_count) <= 0)
 		return 0;
 
-	if (get_current_uid_val() < READ_ONCE(min_uid) &&
-	    READ_ONCE(mode) != MODE_WHITELIST)
+	if (!should_isolate_uid(get_current_uid_val()))
 		return 0;
 
 	/* On any idle tick (> 0) or non-pending timer, always timer_reduce() to base_ms
@@ -1052,7 +1116,10 @@ static const char *mode_to_str(unsigned int m)
 static int status_show(struct seq_file *m, void *v)
 {
 	unsigned long flags;
-	unsigned int i, cur_pool;
+	unsigned int cur_pool;
+	struct kgsl_appid_bitmap *bm;
+	unsigned long bit;
+	u32 shown = 0, total_rules = 0;
 
 	spin_lock_irqsave(&pool_lock, flags);
 	cur_pool = pool_count;
@@ -1089,12 +1156,22 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "nmissed_exit_mmap: %d\n", krp_exit_mmap.nmissed);
 	seq_printf(m, "alloc_failures: %lld\n", atomic64_read(&alloc_failures));
 
-	spin_lock_irqsave(&uid_lock, flags);
-	seq_printf(m, "uid_rules (%u):", uid_rule_count);
-	for (i = 0; i < uid_rule_count; i++)
-		seq_printf(m, " %u", uid_rules[i]);
+	rcu_read_lock();
+	bm = rcu_dereference(active_uid_bm);
+	total_rules = bm ? bm->count : 0;
+	seq_printf(m, "uid_rules (%u):", total_rules);
+	if (bm && total_rules > 0) {
+		for_each_set_bit(bit, bm->bits, KGSL_APPID_BITMAP_BITS) {
+			if (shown >= 64) {
+				seq_printf(m, " ...(+%u)", total_rules - shown);
+				break;
+			}
+			seq_printf(m, " %lu", bit + KGSL_AID_APP_START);
+			shown++;
+		}
+	}
 	seq_putc(m, '\n');
-	spin_unlock_irqrestore(&uid_lock, flags);
+	rcu_read_unlock();
 
 	return 0;
 }
@@ -1114,88 +1191,143 @@ static const struct proc_ops status_proc_ops = {
 static ssize_t ctl_write(struct file *file, const char __user *ubuf,
 			 size_t count, loff_t *ppos)
 {
-	char kbuf[128];
-	char cmd[32];
+	char *kbuf, *cmd, *arg;
 	unsigned long v1 = 0, v2 = 0;
-	unsigned long flags;
-	unsigned int i;
+	int ret = 0;
 
-	if (count == 0 || count >= sizeof(kbuf))
+	if (count == 0 || count > KGSL_CTL_MAX_LEN)
 		return -EINVAL;
 
-	if (copy_from_user(kbuf, ubuf, count))
+	kbuf = kmalloc(count + 1, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	if (copy_from_user(kbuf, ubuf, count)) {
+		kfree(kbuf);
 		return -EFAULT;
+	}
 	kbuf[count] = '\0';
 
-	if (sscanf(kbuf, "%31s", cmd) != 1)
-		return -EINVAL;
+	cmd = strim(kbuf);
+	if (!*cmd || cmd[0] == '#')
+		goto out_free;
 
-	if (strcmp(cmd, "enable") == 0) {
-		if (sscanf(kbuf, "%*s %lu", &v1) == 1)
+	arg = strchr(cmd, ' ');
+	if (arg) {
+		*arg = '\0';
+		arg = skip_spaces(arg + 1);
+	}
+
+	if (strcmp(cmd, "enable") == 0 && arg) {
+		if (sscanf(arg, "%lu", &v1) == 1)
 			WRITE_ONCE(enabled, v1 != 0);
-	} else if (strcmp(cmd, "min_uid") == 0) {
-		if (sscanf(kbuf, "%*s %lu", &v1) == 1)
+		else
+			ret = -EINVAL;
+	} else if (strcmp(cmd, "min_uid") == 0 && arg) {
+		if (sscanf(arg, "%lu", &v1) == 1)
 			WRITE_ONCE(min_uid, (unsigned int)v1);
-	} else if (strcmp(cmd, "sync_own_ctx") == 0) {
-		if (sscanf(kbuf, "%*s %lu", &v1) == 1) {
+		else
+			ret = -EINVAL;
+	} else if (strcmp(cmd, "sync_own_ctx") == 0 && arg) {
+		if (sscanf(arg, "%lu", &v1) == 1) {
 			WRITE_ONCE(sync_own_ctx, v1 != 0);
 			if (v1)
 				kick_sync_timer();
+		} else {
+			ret = -EINVAL;
 		}
-	} else if (strcmp(cmd, "sync_interval_ms") == 0) {
-		if (sscanf(kbuf, "%*s %lu", &v1) == 1 && v1 >= 1 && v1 <= 100)
+	} else if (strcmp(cmd, "sync_interval_ms") == 0 && arg) {
+		if (sscanf(arg, "%lu", &v1) == 1 && v1 >= 1 && v1 <= 100)
 			WRITE_ONCE(sync_interval_ms, (unsigned int)v1);
 		else
-			return -EINVAL;
-	} else if (strcmp(cmd, "mode") == 0) {
-		char mstr[32];
+			ret = -EINVAL;
+	} else if (strcmp(cmd, "mode") == 0 && arg) {
+		if (strcmp(arg, "whitelist") == 0)
+			WRITE_ONCE(mode, MODE_WHITELIST);
+		else if (strcmp(arg, "blacklist") == 0)
+			WRITE_ONCE(mode, MODE_BLACKLIST);
+		else if (strcmp(arg, "all_untrusted") == 0)
+			WRITE_ONCE(mode, MODE_ALL_UNTRUSTED);
+		else
+			ret = -EINVAL;
+	} else if (strcmp(cmd, "add_uid") == 0 && arg) {
+		if (sscanf(arg, "%lu", &v1) == 1) {
+			u32 app_id = ((u32)v1) % KGSL_AID_USER_OFFSET;
 
-		if (sscanf(kbuf, "%*s %31s", mstr) == 1) {
-			if (strcmp(mstr, "whitelist") == 0)
-				WRITE_ONCE(mode, MODE_WHITELIST);
-			else if (strcmp(mstr, "blacklist") == 0)
-				WRITE_ONCE(mode, MODE_BLACKLIST);
-			else if (strcmp(mstr, "all_untrusted") == 0)
-				WRITE_ONCE(mode, MODE_ALL_UNTRUSTED);
-			else
-				return -EINVAL;
-		}
-	} else if (strcmp(cmd, "add_uid") == 0) {
-		if (sscanf(kbuf, "%*s %lu", &v1) == 1) {
-			spin_lock_irqsave(&uid_lock, flags);
-			if (!uid_in_rules_locked((u32)v1) &&
-			    uid_rule_count < KGSL_MAX_UID_RULES)
-				uid_rules[uid_rule_count++] = (u32)v1;
-			spin_unlock_irqrestore(&uid_lock, flags);
-		}
-	} else if (strcmp(cmd, "del_uid") == 0) {
-		if (sscanf(kbuf, "%*s %lu", &v1) == 1) {
-			spin_lock_irqsave(&uid_lock, flags);
-			for (i = 0; i < uid_rule_count; i++) {
-				if (uid_rules[i] == (u32)v1) {
-					uid_rules[i] = uid_rules[--uid_rule_count];
-					break;
+			if (app_id >= KGSL_AID_APP_START && app_id <= KGSL_AID_APP_END) {
+				struct kgsl_appid_bitmap *cur;
+
+				mutex_lock(&uid_write_mutex);
+				cur = rcu_dereference_protected(active_uid_bm,
+								lockdep_is_held(&uid_write_mutex));
+				bitmap_copy(uid_staging.bits, cur->bits, KGSL_APPID_BITMAP_BITS);
+				uid_staging.count = cur->count;
+				if (!test_bit(app_id - KGSL_AID_APP_START, uid_staging.bits)) {
+					__set_bit(app_id - KGSL_AID_APP_START, uid_staging.bits);
+					uid_staging.count++;
+					publish_uid_staging_locked();
 				}
+				mutex_unlock(&uid_write_mutex);
 			}
-			spin_unlock_irqrestore(&uid_lock, flags);
+		} else {
+			ret = -EINVAL;
+		}
+	} else if (strcmp(cmd, "del_uid") == 0 && arg) {
+		if (sscanf(arg, "%lu", &v1) == 1) {
+			u32 app_id = ((u32)v1) % KGSL_AID_USER_OFFSET;
+
+			if (app_id >= KGSL_AID_APP_START && app_id <= KGSL_AID_APP_END) {
+				struct kgsl_appid_bitmap *cur;
+
+				mutex_lock(&uid_write_mutex);
+				cur = rcu_dereference_protected(active_uid_bm,
+								lockdep_is_held(&uid_write_mutex));
+				bitmap_copy(uid_staging.bits, cur->bits, KGSL_APPID_BITMAP_BITS);
+				uid_staging.count = cur->count;
+				if (test_bit(app_id - KGSL_AID_APP_START, uid_staging.bits)) {
+					__clear_bit(app_id - KGSL_AID_APP_START, uid_staging.bits);
+					uid_staging.count--;
+					publish_uid_staging_locked();
+				}
+				mutex_unlock(&uid_write_mutex);
+			}
+		} else {
+			ret = -EINVAL;
 		}
 	} else if (strcmp(cmd, "clear_uids") == 0) {
-		spin_lock_irqsave(&uid_lock, flags);
-		uid_rule_count = 0;
-		spin_unlock_irqrestore(&uid_lock, flags);
-	} else if (strcmp(cmd, "shadow") == 0) {
-		if (sscanf(kbuf, "%*s %lx %lu", &v1, &v2) == 2 &&
+		mutex_lock(&uid_write_mutex);
+		bitmap_zero(uid_staging.bits, KGSL_APPID_BITMAP_BITS);
+		uid_staging.count = 0;
+		publish_uid_staging_locked();
+		mutex_unlock(&uid_write_mutex);
+	} else if (strcmp(cmd, "uids_begin") == 0) {
+		mutex_lock(&uid_write_mutex);
+		bitmap_zero(uid_staging.bits, KGSL_APPID_BITMAP_BITS);
+		uid_staging.count = 0;
+		mutex_unlock(&uid_write_mutex);
+	} else if (strcmp(cmd, "uids_add_csv") == 0 && arg) {
+		mutex_lock(&uid_write_mutex);
+		ret = stage_uids_csv_locked(arg);
+		mutex_unlock(&uid_write_mutex);
+	} else if (strcmp(cmd, "uids_commit") == 0) {
+		mutex_lock(&uid_write_mutex);
+		publish_uid_staging_locked();
+		mutex_unlock(&uid_write_mutex);
+	} else if (strcmp(cmd, "shadow") == 0 && arg) {
+		if (sscanf(arg, "%lx %lu", &v1, &v2) == 2 &&
 		    v1 != 0 && v2 > 0 && v2 <= (KGSL_MAX_SHADOW_PAGES << PAGE_SHIFT)) {
 			WRITE_ONCE(shadow_pgoff, v1);
 			WRITE_ONCE(shadow_size, v2);
 		} else {
-			return -EINVAL;
+			ret = -EINVAL;
 		}
 	} else {
-		return -EINVAL;
+		ret = -EINVAL;
 	}
 
-	return count;
+out_free:
+	kfree(kbuf);
+	return ret < 0 ? ret : count;
 }
 
 static const struct proc_ops ctl_proc_ops = {
