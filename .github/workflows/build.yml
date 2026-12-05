@@ -27,6 +27,10 @@ on:
       feature_set:
         required: true
         type: string
+      kernelpatch_label:
+        description: "Resolved KernelPatch version label (empty = disabled)"
+        type: string
+        default: ""
       ksu_branch:
         required: false
         type: string
@@ -164,6 +168,7 @@ jobs:
           os_patch_level: ${{ inputs.os_patch_level }}
           variant: ${{ inputs.variant }}
           page_size: ${{ inputs.page_size }}
+          kernelpatch_label: ${{ inputs.kernelpatch_label }}
 
       - name: Kernel Fixes
         uses: ./.github/actions/kernel-fixes
@@ -444,6 +449,46 @@ jobs:
         uses: ./.github/actions/extract-the-built-config
       - name: Verify the fragment landed in .config
         uses: ./.github/actions/verify-fragment
+
+      - name: Download selected KernelPatch tools
+        if: inputs.kernelpatch_label != ''
+        uses: actions/download-artifact@v7
+        with:
+          name: kernelpatch-tools
+          path: ${{ runner.temp }}/kernelpatch
+
+      - name: Apply KernelPatch to the AnyKernel3 Image
+        if: inputs.kernelpatch_label != ''
+        shell: bash
+        env:
+          KERNELPATCH_LABEL: ${{ inputs.kernelpatch_label }}
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/kernelpatch/kptools-linux"
+          payload="$RUNNER_TEMP/kernelpatch/kpimg-android"
+          chmod +x "$tools"
+          image=AnyKernel3/Image
+          stage=$(mktemp -d AnyKernel3/.kernelpatch.XXXXXX)
+          trap 'rm -rf "$stage"' EXIT
+
+          original_info=$("$tools" -l -i "$image")
+          if ! grep -qx 'patched=false' <<< "$original_info"; then
+            echo '::error::Expected an unpatched kernel Image from the GKI build.'
+            exit 1
+          fi
+
+          # Use upstream Android manager authentication without a preset SuperKey.
+          "$tools" -p -i "$image" -k "$payload" -o "$stage/Image"
+          patched_info=$("$tools" -l -i "$stage/Image")
+          if ! grep -qx 'patched=true' <<< "$patched_info" ||
+             ! grep -qx 'arch=arm64' <<< "$patched_info"; then
+            echo '::error::KernelPatch could not verify the patched arm64 Image.'
+            exit 1
+          fi
+
+          mv "$stage/Image" "$image"
+          echo "Applied KernelPatch $KERNELPATCH_LABEL to $image"
+          echo "**KernelPatch:** $KERNELPATCH_LABEL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Consolidated Build Summary
         id: build-summary

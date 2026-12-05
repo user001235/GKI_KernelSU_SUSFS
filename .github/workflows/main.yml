@@ -61,6 +61,14 @@ on:
           - latest
           - verified
         default: verified
+      kernelpatch:
+        description: "KernelPatch (stable = latest official release, latest = upstream main)"
+        type: choice
+        options:
+          - disabled
+          - stable
+          - latest
+        default: disabled
       root_flavor:
         description: "Root Flavor"
         type: choice
@@ -173,6 +181,7 @@ jobs:
       droidspaces_commit: ${{ steps.resolve.outputs.droidspaces_commit }}
       feature_set: ${{ steps.features.outputs.feature_set }}
       manager_list: ${{ steps.manager.outputs.manager_list }}
+      kernelpatch_label: ${{ steps.kernelpatch.outputs.label }}
     steps:
       - uses: actions/checkout@v7
 
@@ -586,6 +595,22 @@ jobs:
           [ "$(git -C sources/nomount rev-parse HEAD)" = "${{ steps.resolve.outputs.nomount_commit }}" ] || \
             { echo "NoMount clone HEAD mismatch" >&2; exit 1; }
 
+      - name: Prepare selected KernelPatch version
+        id: kernelpatch
+        if: github.event_name == 'workflow_dispatch' && !inputs.test_release_notes && (inputs.kernelpatch == 'stable' || inputs.kernelpatch == 'latest')
+        shell: bash
+        env:
+          KERNELPATCH_MODE: ${{ inputs.kernelpatch }}
+        run: bash .github/scripts/prepare-kernelpatch.sh "$KERNELPATCH_MODE" "$RUNNER_TEMP/kernelpatch"
+
+      - name: Share KernelPatch tools with kernel builds
+        if: steps.kernelpatch.outputs.label != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernelpatch-tools
+          path: ${{ runner.temp }}/kernelpatch/
+          if-no-files-found: error
+
   list-manager-apks:
     needs: resolve-sources
     if: "github.event_name == 'workflow_dispatch' && !inputs.test_release_notes && needs.resolve-sources.outputs.manager_list != ''"
@@ -689,6 +714,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android12-5.10.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android12_5_10_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android12_5_10_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android12_5_10) }}
@@ -719,6 +745,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android13-5.10.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android13_5_10_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android13_5_10_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android13_5_10) }}
@@ -749,6 +776,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android13-5.15.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android13_5_15_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android13_5_15_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android13_5_15) }}
@@ -779,6 +807,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android14-5.15.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android14_5_15_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android14_5_15_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android14_5_15) }}
@@ -809,6 +838,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android14-6.1.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android14_6_1_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android14_6_1_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android14_6_1) }}
@@ -839,6 +869,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android15-6.6.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android15_6_6_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android15_6_6_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android15_6_6) }}
@@ -869,6 +900,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android16-6.12.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       susfs_commit: ${{ matrix.root.root_flavor == 'bakasu' && needs.resolve-sources.outputs.susfs_commit_android16_6_12_bakasu || (matrix.root.root_flavor == 'sukisu-ultra' && needs.resolve-sources.outputs.susfs_commit_android16_6_12_sukisu_ultra || needs.resolve-sources.outputs.susfs_commit_android16_6_12) }}
@@ -899,6 +931,7 @@ jobs:
         root: ${{ fromJson(needs.resolve-sources.outputs.root_matrix) }}
     uses: ./.github/workflows/prepare.yml
     with:
+      kernelpatch_label: ${{ needs.resolve-sources.outputs.kernelpatch_label }}
       config_file: .github/config/android17-6.18.json
       feature_set: ${{ needs.resolve-sources.outputs.feature_set }}
       # simonpunk/susfs4ksu has no gki-android17-6.18 branch (19 branches, newest

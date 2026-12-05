@@ -11,6 +11,10 @@ on:
         description: "Feature Set"
         required: false
         type: string
+      kernelpatch_label:
+        description: "Resolved KernelPatch version label (empty = disabled)"
+        type: string
+        default: ""
       ksu_branch:
         description: "KernelSU branch or commit (empty = latest dev)"
         required: false
@@ -327,6 +331,7 @@ jobs:
       os_patch_level: ${{ matrix.os_patch_level }}
       variant: ${{ matrix.variant }}
       feature_set: ${{ inputs.feature_set }}
+      kernelpatch_label: ${{ inputs.kernelpatch_label }}
       ksu_branch: ${{ inputs.ksu_branch }}
       susfs_commit: ${{ inputs.susfs_commit }}
       root_flavor: ${{ inputs.root_flavor }}
