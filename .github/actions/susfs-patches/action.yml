@@ -270,3 +270,31 @@ runs:
         #    sed -i 's/getname_flags(filename, lookup_flags, NULL)/getname_flags(filename, lookup_flags)/g' fs/open.c
         #  fi
         #fi
+
+    - name: Fix the Android 15 SUSFS kallsyms iterator
+      if: inputs.version == 'android15-6.6'
+      shell: bash
+      working-directory: ${{ github.workspace }}/kernel/common
+      run: |
+        # SUSFS 58c8f258 introduced the loop without declaring its iterator.
+        # The host compiler parses it even if symbol filtering is disabled.
+        python3 - <<'PY'
+        import re
+        from pathlib import Path
+
+        path = Path('scripts/kallsyms.c')
+        source = path.read_text()
+        function = re.search(r'(?ms)^static bool is_ignored_symbol\([^\n]*\)\n\{\n.*?^\}', source)
+        if function is None:
+            raise SystemExit(0)
+
+        loop = '\n\t\tfor (p = ksu_susfs_prefixes; *p; p++)\n'
+        before, found, after = function[0].partition(loop)
+        declaration = r'(?m)^[ \t]*(?:const[ \t]+)?char[ \t]*(?:\*[ \t]*|const\b[ \t]*)+p\b'
+        if not found or re.search(declaration, before):
+            raise SystemExit(0)
+
+        fixed_loop = found.replace('for (p', 'for (const char * const *p', 1)
+        path.write_text(source[:function.start()] + before + fixed_loop + after + source[function.end():])
+        print('Declared the SUSFS kallsyms iterator')
+        PY
