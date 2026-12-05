@@ -20,6 +20,9 @@ inputs:
     required: false
     type: string
     default: '4k'
+  kernelpatch_label:
+    required: false
+    default: ''
 outputs:
   file_name:
     value: ${{ steps.extract.outputs.file_name }}
@@ -33,6 +36,7 @@ runs:
       shell: bash
       env:
         INPUT_OS_PATCH_LEVEL: ${{ inputs.os_patch_level }}
+        KERNELPATCH_LABEL: ${{ inputs.kernelpatch_label }}
       run: |
         set -euo pipefail
 
@@ -65,6 +69,9 @@ runs:
         # Only non-default page sizes are tagged, so 4k artifact names stay as-is.
         if [ "${{ inputs.page_size }}" = "16k" ]; then
           FILE_NAME="${FILE_NAME}-16k"
+        fi
+        if [ -n "$KERNELPATCH_LABEL" ]; then
+          FILE_NAME="${FILE_NAME}-KernelPatch-${KERNELPATCH_LABEL}"
         fi
 
         echo "SUBLEVEL=$SUBLEVEL" >> "$GITHUB_ENV"
