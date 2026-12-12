@@ -1,0 +1,12 @@
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+kernel_module(
+    name = "cpuclock_shield_lkm",
+    srcs = [
+        "Kbuild",
+        "Makefile",
+        "cpuclock_shield.c",
+    ],
+    outs = ["cpuclock_shield.ko"],
+    kernel_build = "//common:kernel_aarch64",
+)

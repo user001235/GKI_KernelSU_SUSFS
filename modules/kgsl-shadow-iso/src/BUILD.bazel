@@ -1,0 +1,12 @@
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+kernel_module(
+    name = "kgsl_shadow_iso_lkm",
+    srcs = [
+        "Kbuild",
+        "Makefile",
+        "kgsl_shadow_iso.c",
+    ],
+    outs = ["kgsl_shadow_iso.ko"],
+    kernel_build = "//common:kernel_aarch64",
+)

@@ -1,0 +1,201 @@
+#!/system/bin/sh
+# sync_exempt.sh (v1.1.2) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
+MODDIR="${0%/*}"
+BB="${BB:-/data/adb/ksu/bin/busybox}"
+CONF="$MODDIR/config.conf"
+CACHE="$MODDIR/logs/sys_appids.cache"
+PARAM_DIR="${PARAM_DIR:-/sys/module/cpuclock_shield/parameters}"
+PKG_LIST="${PKG_LIST:-/data/system/packages.list}"
+LOG_TAG="cpuclock_shield"
+
+TMP_IDS="$MODDIR/logs/.appids.tmp.$$"
+SORTED="$MODDIR/logs/.appids.sorted.$$"
+CHUNKS="$MODDIR/logs/.appids.chunks.$$"
+PARSED="$MODDIR/logs/.appids.parsed.$$"
+SYS_TMP="$CACHE.new.$$"
+
+log_i() {
+    log -t "$LOG_TAG" "$1" 2>/dev/null || true
+}
+
+[ -d "$PARAM_DIR" ] || exit 1
+"$BB" mkdir -p "$MODDIR/logs"
+
+LOCKDIR="$MODDIR/logs/.tx.lock"
+LOCK_HELD=0
+cleanup_tx() {
+    "$BB" rm -f "$TMP_IDS" "$SORTED" "$CHUNKS" "$PARSED" "$SYS_TMP" 2>/dev/null || true
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        LOCK_HELD=0
+        "$BB" rm -rf "$LOCKDIR" 2>/dev/null || true
+    fi
+}
+on_tx_signal() {
+    cleanup_tx
+    exit 143
+}
+acquire_tx_lock() {
+    local waited=0
+    while ! "$BB" mkdir "$LOCKDIR" 2>/dev/null; do
+        if [ -r "$LOCKDIR/pid" ]; then
+            local lpid=$("$BB" cat "$LOCKDIR/pid" 2>/dev/null)
+            if [ -n "$lpid" ] && ! kill -0 "$lpid" 2>/dev/null; then
+                "$BB" rm -rf "$LOCKDIR" 2>/dev/null || true
+                continue
+            fi
+        fi
+        waited=$((waited + 1))
+        [ "$waited" -ge 150 ] && return 1
+        "$BB" sleep 0.1 2>/dev/null || "$BB" sleep 1
+    done
+    LOCK_HELD=1
+    echo "$$" > "$LOCKDIR/pid"
+    trap 'cleanup_tx' EXIT
+    trap 'on_tx_signal' INT TERM HUP
+    return 0
+}
+
+acquire_tx_lock || {
+    log_i "sync failed: lock timeout"
+    exit 1
+}
+
+ENABLED=1
+UID_MIN=10000
+EXEMPT_SYSTEM_APPS=1
+EXEMPT_PKGS=""
+EXEMPT_UIDS=""
+[ -f "$CONF" ] && . "$CONF"
+
+MODE="${1:-live}"
+: > "$TMP_IDS" || exit 1
+
+if [ "$EXEMPT_SYSTEM_APPS" = "1" ]; then
+    if [ "$MODE" = "live" ]; then
+        SYS_OK=0
+        TRY=1
+        while [ "$TRY" -le 3 ]; do
+            SYS_RAW=$(cmd package list packages -s -u -U 2>/dev/null)
+            CMD_RC=$?
+            if [ "$CMD_RC" -eq 0 ] && [ -n "$SYS_RAW" ]; then
+                if printf '%s\n' "$SYS_RAW" | "$BB" awk '
+                    {
+                        for (i = 1; i <= NF; i++) {
+                            if (substr($i, 1, 4) == "uid:") {
+                                u = substr($i, 5)
+                                n = split(u, arr, ",")
+                                for (j = 1; j <= n; j++) {
+                                    if (arr[j] ~ /^[0-9]+$/) {
+                                        aid = arr[j] % 100000
+                                        if (aid >= 10000 && aid <= 19999) print aid
+                                    }
+                                }
+                            }
+                        }
+                    }' > "$PARSED" &&
+                   "$BB" sort -nu "$PARSED" > "$SYS_TMP" && [ -s "$SYS_TMP" ]; then
+                    "$BB" mv -f "$SYS_TMP" "$CACHE" || exit 1
+                    SYS_OK=1
+                    break
+                fi
+                "$BB" rm -f "$SYS_TMP"
+            fi
+            TRY=$((TRY + 1))
+            [ "$TRY" -le 3 ] && "$BB" sleep 1
+        done
+
+        if [ "$SYS_OK" -ne 1 ]; then
+            log_i "ERROR: cmd package list packages -s -u -U failed; aborting sync"
+            exit 1
+        fi
+        "$BB" cat "$CACHE" >> "$TMP_IDS" || exit 1
+    else
+        if [ ! -s "$CACHE" ]; then
+            log_i "WARN: sys_appids.cache missing/empty in cache mode; aborting sync"
+            exit 1
+        fi
+        "$BB" cat "$CACHE" >> "$TMP_IDS" || exit 1
+    fi
+fi
+
+if [ -n "$EXEMPT_PKGS" ] && [ -r "$PKG_LIST" ]; then
+    for pkg in $EXEMPT_PKGS; do
+        uid=$("$BB" awk -v p="$pkg" '$1 == p { print $2; exit }' "$PKG_LIST" 2>/dev/null)
+        if [ -n "$uid" ]; then
+            aid=$((uid % 100000))
+            [ "$aid" -ge 10000 ] && [ "$aid" -le 19999 ] && printf '%s\n' "$aid" >> "$TMP_IDS"
+        fi
+    done
+fi
+
+if [ -n "$EXEMPT_UIDS" ]; then
+    printf '%s\n' "$EXEMPT_UIDS" | "$BB" tr ', ' '\n\n' | "$BB" awk '
+        /^[0-9]+$/ {
+            aid = $1 % 100000
+            if (aid >= 10000 && aid <= 19999) print aid
+        }' >> "$TMP_IDS" || exit 1
+fi
+
+"$BB" sort -nu "$TMP_IDS" > "$SORTED" || exit 1
+TOTAL=$("$BB" wc -l < "$SORTED") || exit 1
+
+if [ "$EXEMPT_SYSTEM_APPS" = "1" ] && [ "$TOTAL" -eq 0 ]; then
+    log_i "ERROR: computed 0 exempt AppIDs while EXEMPT_SYSTEM_APPS=1; aborting"
+    exit 1
+fi
+
+# 在触碰内核节点之前先完成分批文件生成并严格校验返回码与非空性
+if [ "$TOTAL" -gt 0 ]; then
+    if ! "$BB" awk '
+        {
+            buf = (buf == "" ? $1 : buf "," $1)
+            cnt++
+            if (cnt == 200) {
+                print "+" buf
+                buf = ""
+                cnt = 0
+            }
+        }
+        END {
+            if (buf != "") print "+" buf
+        }' "$SORTED" > "$CHUNKS" || [ ! -s "$CHUNKS" ]; then
+        log_i "ERROR: failed to build chunked AppID payload; aborting before touching kernel"
+        exit 1
+    fi
+fi
+
+SYNC_OK=1
+printf '%s\n' "$UID_MIN" > "$PARAM_DIR/uid_min" 2>/dev/null || SYNC_OK=0
+
+if [ "$SYNC_OK" -eq 1 ]; then
+    if [ "$TOTAL" -eq 0 ]; then
+        printf 'clear\n' > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
+    else
+        printf 'begin\n' > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
+        CHUNKS_WRITTEN=0
+        if [ "$SYNC_OK" -eq 1 ]; then
+            while IFS= read -r chunk; do
+                [ -z "$chunk" ] && continue
+                if ! printf '%s\n' "$chunk" > "$PARAM_DIR/exempt_uids" 2>/dev/null; then
+                    SYNC_OK=0
+                    break
+                fi
+                CHUNKS_WRITTEN=$((CHUNKS_WRITTEN + 1))
+            done < "$CHUNKS"
+        fi
+        if [ "$SYNC_OK" -eq 1 ] && [ "$CHUNKS_WRITTEN" -gt 0 ]; then
+            printf 'commit\n' > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
+        else
+            SYNC_OK=0
+        fi
+    fi
+fi
+
+if [ "$SYNC_OK" -eq 1 ]; then
+    ACTUAL_CNT=$("$BB" cat "$PARAM_DIR/exempt_count" 2>/dev/null || echo "?")
+    log_i "sync($MODE) ok: exempt_count=$ACTUAL_CNT uid_min=$UID_MIN"
+    exit 0
+else
+    log_i "sync($MODE) failed!"
+    exit 1
+fi

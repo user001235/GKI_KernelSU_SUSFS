@@ -1,0 +1,961 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * path_shield.c (v3.4.2 Final - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT + O(1) AppID 位图版)
+ * Target: Android GKI 6.6 (arm64, Clang/LLVM, kCFI, 无受保护符号依赖)
+ *
+ * 设计理念：
+ * 1. 17 个 VFS/LSM 文件系统权限总闸门：统一将命中 UID 范围进程的 -EACCES（可选 -EPERM）
+ *    改写为 -ENOENT，覆盖全部文件系统操作且不误伤网络/内存/Binder。
+ * 2. 8 个核心路径系统调用 ENOTDIR 闸门（默认开启，可在 rules.conf 通过 include_enotdir 开关）：
+ *    当 App 往目标路径后拼 "/x" 触发 -ENOTDIR 时，统一改写为 -ENOENT，堵死“文件/目录类型反推”。
+ * 3. 可选 getname_flags 前置隐藏：仅在配置了自定义 add 前缀时启用，零 fd 泄露。
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/kprobes.h>
+#include <linux/ptrace.h>
+#include <linux/sched.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/uaccess.h>
+#include <linux/fs.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+#include <linux/slab.h>
+#include <linux/list.h>
+#include <linux/rculist.h>
+#include <linux/mutex.h>
+#include <linux/atomic.h>
+#include <linux/string.h>
+#include <linux/errno.h>
+#include <linux/bitmap.h>
+#include <linux/bitops.h>
+
+#define MODULE_TAG          "path_shield"
+#define PROC_ENTRY_NAME     "path_shield"
+#define MAX_PATH_CHECK      256
+#define MAX_RULES_COUNT     128
+#define AID_USER_OFFSET     100000U
+#define AID_APP_START       10000U
+#define AID_APP_END         19999U
+#define APPID_BITMAP_BITS   (AID_APP_END - AID_APP_START + 1U) /* 10000 bits = 1250 bytes */
+#define PROC_WRITE_MAX_LEN  4096
+#define KRETPROBE_MAXACT_HI 512
+#define KRETPROBE_MAXACT_LO 128
+
+/* ---------------- 模块启动参数 ---------------- */
+
+static bool enabled = true;
+module_param(enabled, bool, 0644);
+MODULE_PARM_DESC(enabled, "Master switch (1=enabled, 0=disabled)");
+
+static bool global_eacces = true;
+module_param(global_eacces, bool, 0644);
+MODULE_PARM_DESC(global_eacces, "Convert all VFS/LSM -EACCES to -ENOENT for target UIDs");
+
+static bool include_eperm = false;
+module_param(include_eperm, bool, 0644);
+MODULE_PARM_DESC(include_eperm, "Also convert VFS/LSM -EPERM to -ENOENT (default: 0)");
+
+static bool include_enotdir = true;
+module_param(include_enotdir, bool, 0644);
+MODULE_PARM_DESC(include_enotdir, "Also convert path syscall -ENOTDIR to -ENOENT (default: 1)");
+
+/*
+ * uid_mode:
+ *   0 = 仅普通 Android 应用 (uid % 100000 >= 10000，含多用户与双开，默认最安全)
+ *   1 = 自定义 UID 范围 [min_uid, max_uid] (max_uid==0 表示无上限)
+ *   2 = 所有非 root 进程 (uid != 0，仅建议调试用)
+ */
+static int uid_mode = 0;
+module_param(uid_mode, int, 0644);
+MODULE_PARM_DESC(uid_mode, "UID filter mode: 0=Android apps(>=10000), 1=range, 2=all non-root");
+
+static unsigned int min_uid = 10000;
+module_param(min_uid, uint, 0644);
+MODULE_PARM_DESC(min_uid, "Minimum UID when uid_mode=1");
+
+static unsigned int max_uid = 0;
+module_param(max_uid, uint, 0644);
+MODULE_PARM_DESC(max_uid, "Maximum UID when uid_mode=1 (0=unlimited)");
+
+/* ---------------- 统计计数器 ---------------- */
+
+static atomic64_t stat_eacces_rewritten  = ATOMIC64_INIT(0);
+static atomic64_t stat_enotdir_rewritten = ATOMIC64_INIT(0);
+static atomic64_t stat_getname_masked    = ATOMIC64_INIT(0);
+
+/* ---------------- RCU 保护的规则表（自定义强制隐藏前缀 / 豁免 UID） ---------------- */
+
+struct path_rule {
+	struct list_head list;
+	struct rcu_head rcu;
+	size_t len;
+	char prefix[MAX_PATH_CHECK];
+};
+
+struct exempt_bitmap {
+	DECLARE_BITMAP(bits, APPID_BITMAP_BITS);
+	u32 count;
+};
+
+static LIST_HEAD(hide_list);
+static struct exempt_bitmap exempt_tables[2];
+static struct exempt_bitmap exempt_staging;
+static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
+static DEFINE_MUTEX(cfg_mutex);
+
+static int hide_count = 0;
+
+/* ---------------- 动态符号探测（register_kprobe 技巧） ---------------- */
+
+typedef unsigned long (*kallsyms_lookup_name_t)(const char *name);
+static kallsyms_lookup_name_t ksym_lookup = NULL;
+
+static int resolve_kallsyms_lookup_name(void)
+{
+	struct kprobe kp = {
+		.symbol_name = "kallsyms_lookup_name",
+	};
+	int ret;
+
+	ret = register_kprobe(&kp);
+	if (ret < 0)
+		return ret;
+
+	ksym_lookup = (kallsyms_lookup_name_t)kp.addr;
+	unregister_kprobe(&kp);
+	return ksym_lookup ? 0 : -ENOENT;
+}
+
+static bool symbol_exists(const char *name)
+{
+	if (!ksym_lookup)
+		return true;
+	return ksym_lookup(name) != 0;
+}
+
+/* ---------------- 路径规范化（仅用于可选自定义前缀隐藏，无堆分配） ---------------- */
+
+static size_t normalize_path_inplace(const char *src, char *dst, size_t dst_size)
+{
+	size_t si = 0, di = 0;
+
+	if (!src || !dst || dst_size < 2)
+		return 0;
+
+	while (src[si] != '\0' && di < dst_size - 1) {
+		char c = src[si];
+
+		if (c == '/') {
+			while (src[si + 1] == '/')
+				si++;
+
+			if (src[si + 1] == '.' &&
+			    (src[si + 2] == '/' || src[si + 2] == '\0')) {
+				si += 2;
+				if (di == 0)
+					dst[di++] = '/';
+				continue;
+			}
+
+			if (di == 0 || dst[di - 1] != '/')
+				dst[di++] = '/';
+			si++;
+		} else {
+			dst[di++] = c;
+			si++;
+		}
+	}
+
+	while (di > 1 && dst[di - 1] == '/')
+		di--;
+
+	dst[di] = '\0';
+	return di;
+}
+
+/* ---------------- UID 过滤与豁免判断 ---------------- */
+
+static __always_inline bool is_uid_exempt_rcu(u32 uid)
+{
+	u32 app_id = uid % AID_USER_OFFSET;
+	struct exempt_bitmap *bm;
+	bool found = false;
+
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
+		return false;
+
+	rcu_read_lock();
+	bm = rcu_dereference(active_exempt);
+	if (bm && bm->count > 0)
+		found = test_bit(app_id - AID_APP_START, bm->bits);
+	rcu_read_unlock();
+
+	return found;
+}
+
+static __always_inline bool is_target_process(void)
+{
+	u32 uid;
+	u32 app_id;
+
+	if (!READ_ONCE(enabled))
+		return false;
+
+	if (unlikely(current->flags & PF_KTHREAD))
+		return false;
+
+	uid = __kuid_val(current_uid());
+
+	/* 永远放行 root (uid == 0) */
+	if (uid == 0)
+		return false;
+
+	if (unlikely(is_uid_exempt_rcu(uid)))
+		return false;
+
+	switch (READ_ONCE(uid_mode)) {
+	case 0:
+		app_id = uid % 100000;
+		return app_id >= 10000;
+	case 1: {
+		u32 lo = READ_ONCE(min_uid);
+		u32 hi = READ_ONCE(max_uid);
+
+		if (uid < lo)
+			return false;
+		if (hi != 0 && uid > hi)
+			return false;
+		return true;
+	}
+	case 2:
+		return true;
+	default:
+		return (uid % 100000) >= 10000;
+	}
+}
+
+static bool match_hide_prefix_rcu(const char *norm_path)
+{
+	struct path_rule *r;
+	bool matched = false;
+
+	if (!norm_path || norm_path[0] == '\0')
+		return false;
+
+	rcu_read_lock();
+	list_for_each_entry_rcu(r, &hide_list, list) {
+		if (strncmp(norm_path, r->prefix, r->len) == 0) {
+			char next = norm_path[r->len];
+
+			if (next == '\0' || next == '/') {
+				matched = true;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+
+	return matched;
+}
+
+/* ---------------- arm64 返回值寄存器读写 ---------------- */
+
+static __always_inline long get_arm64_ret(struct pt_regs *regs)
+{
+#if defined(CONFIG_ARM64)
+	return (long)regs->regs[0];
+#else
+	return (long)regs_return_value(regs);
+#endif
+}
+
+static __always_inline void set_arm64_ret(struct pt_regs *regs, long val)
+{
+#if defined(CONFIG_ARM64)
+	regs->regs[0] = (u64)val;
+#else
+	regs_set_return_value(regs, (unsigned long)val);
+#endif
+}
+
+/* ---------------- 1. VFS / LSM 权限总闸门回调（EACCES / 可选 EPERM -> ENOENT） ---------------- */
+
+static int vfs_gate_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	if (!READ_ONCE(global_eacces) || !is_target_process())
+		return 1;
+	return 0;
+}
+
+static int vfs_gate_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	/* arm64 上 VFS/LSM 函数返回 32 位 int (w0)，必须截断为 32 位有符号 int 比较 */
+	int ret = (int)get_arm64_ret(regs);
+
+	if (ret == -EACCES || (READ_ONCE(include_eperm) && ret == -EPERM)) {
+		set_arm64_ret(regs, -ENOENT);
+		atomic64_inc(&stat_eacces_rewritten);
+	}
+	return 0;
+}
+
+/* ---------------- 2. 核心路径系统调用回调（ENOTDIR -> ENOENT） ---------------- */
+
+static int enotdir_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	if (!READ_ONCE(include_enotdir) || !is_target_process())
+		return 1;
+	return 0;
+}
+
+static int enotdir_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	long ret = get_arm64_ret(regs);
+
+	if (ret == -ENOTDIR) {
+		set_arm64_ret(regs, -ENOENT);
+		atomic64_inc(&stat_enotdir_rewritten);
+	}
+	return 0;
+}
+
+/* ---------------- 3. 可选：getname_flags 自定义路径前缀强制隐藏 ---------------- */
+
+static int getname_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	if (READ_ONCE(hide_count) <= 0 || !is_target_process())
+		return 1;
+	return 0;
+}
+
+static int getname_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct filename *fname = (struct filename *)get_arm64_ret(regs);
+	char norm_buf[MAX_PATH_CHECK];
+
+	if (IS_ERR_OR_NULL(fname) || !fname->name)
+		return 0;
+
+	normalize_path_inplace(fname->name, norm_buf, sizeof(norm_buf));
+	if (match_hide_prefix_rcu(norm_buf)) {
+		char *writable = (char *)fname->name;
+
+		if (writable[0] != '\0' && writable[1] != '\0') {
+			writable[0] = '/';
+			writable[1] = 0x7f;
+			writable[2] = '\0';
+			atomic64_inc(&stat_getname_masked);
+		}
+	}
+	return 0;
+}
+
+/* ---------------- 探针表 ---------------- */
+
+enum probe_kind {
+	PROBE_VFS_EACCES = 0,
+	PROBE_SYS_ENOTDIR,
+	PROBE_VFS_GETNAME,
+};
+
+struct managed_probe {
+	const char *sym;
+	enum probe_kind kind;
+	bool required;
+	bool high_freq;
+	bool registered;
+	struct kretprobe rp;
+};
+
+static struct managed_probe probes[] = {
+	/* 1. 核心 VFS/LSM 文件系统权限总闸门（EACCES -> ENOENT） */
+	{ .sym = "inode_permission",           .kind = PROBE_VFS_EACCES, .required = true, .high_freq = true },
+	{ .sym = "security_inode_getattr",     .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_file_open",         .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_readlink",    .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_follow_link", .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_getxattr",    .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_listxattr",   .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_sb_statfs",         .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_setattr",     .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_setxattr",    .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_removexattr", .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_unlink",      .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_rmdir",       .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_rename",      .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_link",        .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_mkdir",       .kind = PROBE_VFS_EACCES  },
+	{ .sym = "security_inode_symlink",     .kind = PROBE_VFS_EACCES  },
+
+	/* 2. 全量 31 个 arm64 路径系统调用 ENOTDIR 闸门（ENOTDIR -> ENOENT，不被 ThinLTO 内联） */
+	{ .sym = "__arm64_sys_openat",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_openat2",           .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_newfstatat",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_statx",             .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_faccessat",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_faccessat2",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_readlinkat",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_chdir",             .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_statfs",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_inotify_add_watch", .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_truncate",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_mkdirat",           .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_unlinkat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_renameat2",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_linkat",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_symlinkat",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_fchmodat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_fchmodat2",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_fchownat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_utimensat",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_mknodat",           .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_execve",            .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_execveat",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_getxattr",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_lgetxattr",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_listxattr",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_llistxattr",        .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_setxattr",          .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_lsetxattr",         .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_removexattr",       .kind = PROBE_SYS_ENOTDIR },
+	{ .sym = "__arm64_sys_lremovexattr",      .kind = PROBE_SYS_ENOTDIR },
+
+	/* 3. 可选：自定义前缀强制隐藏（零 fd 泄露） */
+	{ .sym = "getname_flags",              .kind = PROBE_VFS_GETNAME },
+};
+
+/* ---------------- 规则管理辅助函数 ---------------- */
+
+static int add_hide_rule_locked(const char *raw_prefix)
+{
+	struct path_rule *r, *new_rule;
+	char norm[MAX_PATH_CHECK];
+	size_t len;
+
+	if (!raw_prefix || raw_prefix[0] != '/')
+		return -EINVAL;
+
+	len = normalize_path_inplace(raw_prefix, norm, sizeof(norm));
+	if (len == 0 || len >= MAX_PATH_CHECK)
+		return -ENAMETOOLONG;
+	if (len == 1 && norm[0] == '/')
+		return -EINVAL;
+
+	if (hide_count >= MAX_RULES_COUNT)
+		return -ENOSPC;
+
+	list_for_each_entry(r, &hide_list, list) {
+		if (r->len == len && strncmp(r->prefix, norm, len) == 0)
+			return -EEXIST;
+	}
+
+	new_rule = kzalloc(sizeof(*new_rule), GFP_KERNEL);
+	if (!new_rule)
+		return -ENOMEM;
+
+	memcpy(new_rule->prefix, norm, len + 1);
+	new_rule->len = len;
+	list_add_tail_rcu(&new_rule->list, &hide_list);
+	WRITE_ONCE(hide_count, hide_count + 1);
+	return 0;
+}
+
+static int del_hide_rule_locked(const char *raw_prefix)
+{
+	struct path_rule *r;
+	char norm[MAX_PATH_CHECK];
+	size_t len;
+
+	if (!raw_prefix)
+		return -EINVAL;
+
+	len = normalize_path_inplace(raw_prefix, norm, sizeof(norm));
+	list_for_each_entry(r, &hide_list, list) {
+		if (r->len == len && strncmp(r->prefix, norm, len) == 0) {
+			list_del_rcu(&r->list);
+			WRITE_ONCE(hide_count, hide_count - 1);
+			kfree_rcu(r, rcu);
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+static void clear_hide_rules_locked(void)
+{
+	struct path_rule *r, *tmp;
+
+	list_for_each_entry_safe(r, tmp, &hide_list, list) {
+		list_del_rcu(&r->list);
+		kfree_rcu(r, rcu);
+	}
+	WRITE_ONCE(hide_count, 0);
+}
+
+static void publish_exempt_staging_locked(void)
+{
+	struct exempt_bitmap *cur, *next;
+
+	cur = rcu_dereference_protected(active_exempt, lockdep_is_held(&cfg_mutex));
+	next = (cur == &exempt_tables[0]) ? &exempt_tables[1] : &exempt_tables[0];
+
+	bitmap_copy(next->bits, exempt_staging.bits, APPID_BITMAP_BITS);
+	next->count = exempt_staging.count;
+
+	rcu_assign_pointer(active_exempt, next);
+	synchronize_rcu();
+}
+
+static void exempt_begin_locked(void)
+{
+	bitmap_zero(exempt_staging.bits, APPID_BITMAP_BITS);
+	exempt_staging.count = 0;
+}
+
+static int exempt_stage_csv_locked(const char *csv)
+{
+	char *kbuf, *s, *tok;
+	int err = 0;
+
+	if (!csv)
+		return 0;
+
+	kbuf = kstrdup(csv, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	s = strim(kbuf);
+	while ((tok = strsep(&s, ", \t\n\r")) != NULL) {
+		unsigned int raw_uid;
+		u32 app_id;
+
+		if (!*tok)
+			continue;
+		err = kstrtouint(tok, 10, &raw_uid);
+		if (err)
+			break;
+
+		app_id = raw_uid % AID_USER_OFFSET;
+		if (app_id >= AID_APP_START && app_id <= AID_APP_END) {
+			u32 idx = app_id - AID_APP_START;
+
+			if (!test_bit(idx, exempt_staging.bits)) {
+				__set_bit(idx, exempt_staging.bits);
+				exempt_staging.count++;
+			}
+		}
+	}
+
+	kfree(kbuf);
+	return err;
+}
+
+static int add_exempt_uid_locked(u32 uid)
+{
+	u32 app_id = uid % AID_USER_OFFSET;
+	struct exempt_bitmap *cur;
+
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
+		return 0;
+
+	cur = rcu_dereference_protected(active_exempt, lockdep_is_held(&cfg_mutex));
+	bitmap_copy(exempt_staging.bits, cur->bits, APPID_BITMAP_BITS);
+	exempt_staging.count = cur->count;
+
+	if (test_bit(app_id - AID_APP_START, exempt_staging.bits))
+		return -EEXIST;
+
+	__set_bit(app_id - AID_APP_START, exempt_staging.bits);
+	exempt_staging.count++;
+	publish_exempt_staging_locked();
+	return 0;
+}
+
+static int del_exempt_uid_locked(u32 uid)
+{
+	u32 app_id = uid % AID_USER_OFFSET;
+	struct exempt_bitmap *cur;
+
+	if (app_id < AID_APP_START || app_id > AID_APP_END)
+		return -ENOENT;
+
+	cur = rcu_dereference_protected(active_exempt, lockdep_is_held(&cfg_mutex));
+	bitmap_copy(exempt_staging.bits, cur->bits, APPID_BITMAP_BITS);
+	exempt_staging.count = cur->count;
+
+	if (!test_bit(app_id - AID_APP_START, exempt_staging.bits))
+		return -ENOENT;
+
+	__clear_bit(app_id - AID_APP_START, exempt_staging.bits);
+	exempt_staging.count--;
+	publish_exempt_staging_locked();
+	return 0;
+}
+
+static void clear_exempt_uids_locked(void)
+{
+	bitmap_zero(exempt_staging.bits, APPID_BITMAP_BITS);
+	exempt_staging.count = 0;
+	publish_exempt_staging_locked();
+}
+
+/* ---------------- /proc/path_shield 控制接口 ---------------- */
+
+static struct proc_dir_entry *proc_entry = NULL;
+
+static int path_shield_proc_show(struct seq_file *m, void *v)
+{
+	struct path_rule *r;
+	struct exempt_bitmap *bm;
+	unsigned long bit;
+	u32 shown = 0, total_ex = 0;
+	int i;
+
+	seq_puts(m, "=== path_shield LKM v3.4.2 Final (VFS/LSM + ENOTDIR + AppID Bitmap) ===\n");
+	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled) ? 1 : 0);
+	seq_printf(m, "global_eacces:   %d\n", READ_ONCE(global_eacces) ? 1 : 0);
+	seq_printf(m, "include_eperm:   %d\n", READ_ONCE(include_eperm) ? 1 : 0);
+	seq_printf(m, "include_enotdir: %d\n", READ_ONCE(include_enotdir) ? 1 : 0);
+	seq_printf(m, "uid_mode:        %d (0=apps>=10000, 1=range, 2=non-root)\n",
+		   READ_ONCE(uid_mode));
+	seq_printf(m, "uid_range:       %u..%u (0=unlimited)\n",
+		   READ_ONCE(min_uid), READ_ONCE(max_uid));
+	{
+		int act = 0;
+		long long missed_sum = 0;
+
+		for (i = 0; i < ARRAY_SIZE(probes); i++) {
+			if (probes[i].registered) {
+				act++;
+				missed_sum += probes[i].rp.nmissed;
+			}
+		}
+		seq_printf(m, "coverage:        %d/%zu active, total_nmissed=%lld\n",
+			   act, ARRAY_SIZE(probes), missed_sum);
+	}
+	seq_printf(m, "stats:           eacces->enoent=%lld, enotdir->enoent=%lld, getname_masked=%lld\n",
+		   (long long)atomic64_read(&stat_eacces_rewritten),
+		   (long long)atomic64_read(&stat_enotdir_rewritten),
+		   (long long)atomic64_read(&stat_getname_masked));
+
+	seq_puts(m, "\n[active_gates]\n");
+	for (i = 0; i < ARRAY_SIZE(probes); i++) {
+		seq_printf(m, "  %-28s : %s (nmissed=%d)\n",
+			   probes[i].sym,
+			   probes[i].registered ? "ACTIVE" : "SKIPPED",
+			   probes[i].registered ? probes[i].rp.nmissed : 0);
+	}
+
+	seq_printf(m, "\n[hide_prefixes (%d)]\n", READ_ONCE(hide_count));
+	rcu_read_lock();
+	list_for_each_entry_rcu(r, &hide_list, list)
+		seq_printf(m, "  %s\n", r->prefix);
+	rcu_read_unlock();
+
+	rcu_read_lock();
+	bm = rcu_dereference(active_exempt);
+	total_ex = bm ? bm->count : 0;
+	seq_printf(m, "\n[exempt_appids (%u)]\n  ", total_ex);
+	if (bm && total_ex > 0) {
+		for_each_set_bit(bit, bm->bits, APPID_BITMAP_BITS) {
+			if (shown >= 64) {
+				seq_printf(m, "... (+%u more)", total_ex - shown);
+				break;
+			}
+			seq_printf(m, "%s%lu", shown ? "," : "", bit + AID_APP_START);
+			shown++;
+		}
+	} else {
+		seq_puts(m, "(none)");
+	}
+	rcu_read_unlock();
+	seq_putc(m, '\n');
+
+	seq_puts(m, "\n[commands]\n"
+		    "  enable <0|1>          global_eacces <0|1>   include_eperm <0|1>\n"
+		    "  include_enotdir <0|1> uid_mode <0|1|2>      uid_range <min> <max>\n"
+		    "  add </path/prefix>    del </path/prefix>    clear\n"
+		    "  exempt <uid>          unexempt <uid>        clear_exempt\n"
+		    "  exempt_begin          exempt_add_csv <csv>  exempt_commit\n"
+		    "  reset_stats\n");
+	return 0;
+}
+
+static int path_shield_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, path_shield_proc_show, NULL);
+}
+
+static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	char *kbuf;
+	char *cmd, *arg;
+	size_t len;
+	long val;
+	unsigned int uid_val;
+	int ret = 0;
+
+	if (__kuid_val(current_euid()) != 0)
+		return -EPERM;
+
+	if (count == 0)
+		return 0;
+
+	if (count > PROC_WRITE_MAX_LEN)
+		return -E2BIG;
+
+	len = count;
+	kbuf = kmalloc(len + 1, GFP_KERNEL);
+	if (!kbuf)
+		return -ENOMEM;
+
+	if (copy_from_user(kbuf, ubuf, len)) {
+		kfree(kbuf);
+		return -EFAULT;
+	}
+	kbuf[len] = '\0';
+
+	cmd = strim(kbuf);
+	if (cmd[0] == '\0' || cmd[0] == '#') {
+		kfree(kbuf);
+		return count;
+	}
+
+	arg = strchr(cmd, ' ');
+	if (arg) {
+		*arg = '\0';
+		arg = skip_spaces(arg + 1);
+	}
+
+	if (strcmp(cmd, "enable") == 0 && arg) {
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		WRITE_ONCE(enabled, val != 0);
+	} else if (strcmp(cmd, "global_eacces") == 0 && arg) {
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		WRITE_ONCE(global_eacces, val != 0);
+	} else if (strcmp(cmd, "include_eperm") == 0 && arg) {
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		WRITE_ONCE(include_eperm, val != 0);
+	} else if (strcmp(cmd, "include_enotdir") == 0 && arg) {
+		if (kstrtol(arg, 10, &val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		WRITE_ONCE(include_enotdir, val != 0);
+	} else if (strcmp(cmd, "uid_mode") == 0 && arg) {
+		if (kstrtol(arg, 10, &val) || val < 0 || val > 2) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		WRITE_ONCE(uid_mode, (int)val);
+	} else if (strcmp(cmd, "uid_range") == 0 && arg) {
+		unsigned int lo = 0, hi = 0;
+
+		if (sscanf(arg, "%u %u", &lo, &hi) != 2) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		WRITE_ONCE(min_uid, lo);
+		WRITE_ONCE(max_uid, hi);
+	} else if (strcmp(cmd, "add") == 0 && arg) {
+		mutex_lock(&cfg_mutex);
+		ret = add_hide_rule_locked(arg);
+		mutex_unlock(&cfg_mutex);
+		if (ret == -EEXIST)
+			ret = 0;
+	} else if (strcmp(cmd, "del") == 0 && arg) {
+		mutex_lock(&cfg_mutex);
+		ret = del_hide_rule_locked(arg);
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "clear") == 0) {
+		mutex_lock(&cfg_mutex);
+		clear_hide_rules_locked();
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "exempt") == 0 && arg) {
+		if (kstrtouint(arg, 10, &uid_val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		mutex_lock(&cfg_mutex);
+		ret = add_exempt_uid_locked(uid_val);
+		mutex_unlock(&cfg_mutex);
+		if (ret == -EEXIST)
+			ret = 0;
+	} else if (strcmp(cmd, "unexempt") == 0 && arg) {
+		if (kstrtouint(arg, 10, &uid_val)) {
+			ret = -EINVAL;
+			goto out_free;
+		}
+		mutex_lock(&cfg_mutex);
+		ret = del_exempt_uid_locked(uid_val);
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "clear_exempt") == 0) {
+		mutex_lock(&cfg_mutex);
+		clear_exempt_uids_locked();
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "exempt_begin") == 0) {
+		mutex_lock(&cfg_mutex);
+		exempt_begin_locked();
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "exempt_add_csv") == 0 && arg) {
+		mutex_lock(&cfg_mutex);
+		ret = exempt_stage_csv_locked(arg);
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "exempt_commit") == 0) {
+		mutex_lock(&cfg_mutex);
+		publish_exempt_staging_locked();
+		mutex_unlock(&cfg_mutex);
+	} else if (strcmp(cmd, "reset_stats") == 0) {
+		atomic64_set(&stat_eacces_rewritten, 0);
+		atomic64_set(&stat_enotdir_rewritten, 0);
+		atomic64_set(&stat_getname_masked, 0);
+	} else {
+		ret = -EINVAL;
+	}
+
+out_free:
+	kfree(kbuf);
+	return ret < 0 ? ret : count;
+}
+
+static const struct proc_ops path_shield_proc_ops = {
+	.proc_open    = path_shield_proc_open,
+	.proc_read    = seq_read,
+	.proc_write   = path_shield_proc_write,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
+
+/* ---------------- 模块初始化与安全卸载 ---------------- */
+
+static int __init path_shield_init(void)
+{
+	int i, ret, active_cnt = 0;
+
+	resolve_kallsyms_lookup_name();
+
+	proc_entry = proc_create(PROC_ENTRY_NAME, 0600, NULL, &path_shield_proc_ops);
+	if (!proc_entry) {
+		pr_err(MODULE_TAG ": failed to create /proc/%s\n", PROC_ENTRY_NAME);
+		return -ENOMEM;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(probes); i++) {
+		if (!symbol_exists(probes[i].sym)) {
+			if (probes[i].required) {
+				pr_err(MODULE_TAG ": required symbol %s missing, aborting load\n",
+				       probes[i].sym);
+				goto err_unwind;
+			}
+			pr_info(MODULE_TAG ": symbol %s not present (possibly LTO-inlined), skipping\n",
+				probes[i].sym);
+			continue;
+		}
+
+		memset(&probes[i].rp, 0, sizeof(probes[i].rp));
+		probes[i].rp.kp.symbol_name = probes[i].sym;
+		probes[i].rp.maxactive = probes[i].high_freq ? KRETPROBE_MAXACT_HI : KRETPROBE_MAXACT_LO;
+		probes[i].rp.data_size = 0;
+
+		switch (probes[i].kind) {
+		case PROBE_VFS_EACCES:
+			probes[i].rp.entry_handler = vfs_gate_entry_handler;
+			probes[i].rp.handler = vfs_gate_ret_handler;
+			break;
+		case PROBE_SYS_ENOTDIR:
+			probes[i].rp.entry_handler = enotdir_entry_handler;
+			probes[i].rp.handler = enotdir_ret_handler;
+			break;
+		case PROBE_VFS_GETNAME:
+			probes[i].rp.entry_handler = getname_entry_handler;
+			probes[i].rp.handler = getname_ret_handler;
+			break;
+		}
+
+		ret = register_kretprobe(&probes[i].rp);
+		if (ret < 0) {
+			probes[i].registered = false;
+			if (probes[i].required) {
+				pr_err(MODULE_TAG ": required kretprobe(%s) failed: %d, aborting\n",
+				       probes[i].sym, ret);
+				goto err_unwind;
+			}
+			pr_warn(MODULE_TAG ": register_kretprobe(%s) failed: %d (skipped)\n",
+				probes[i].sym, ret);
+		} else {
+			probes[i].registered = true;
+			active_cnt++;
+		}
+	}
+
+	if (active_cnt == 0) {
+		pr_err(MODULE_TAG ": no kretprobes could be registered, aborting load\n");
+		goto err_unwind;
+	}
+
+	pr_info(MODULE_TAG ": v3.4.2 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
+		active_cnt, ARRAY_SIZE(probes),
+		enabled ? 1 : 0, global_eacces ? 1 : 0, include_enotdir ? 1 : 0, uid_mode);
+	return 0;
+
+err_unwind:
+	for (i = 0; i < ARRAY_SIZE(probes); i++) {
+		if (probes[i].registered) {
+			unregister_kretprobe(&probes[i].rp);
+			probes[i].registered = false;
+		}
+	}
+	if (proc_entry) {
+		proc_remove(proc_entry);
+		proc_entry = NULL;
+	}
+	return -ENODEV;
+}
+
+static void __exit path_shield_exit(void)
+{
+	int i;
+
+	if (proc_entry) {
+		proc_remove(proc_entry);
+		proc_entry = NULL;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(probes); i++) {
+		if (probes[i].registered) {
+			unregister_kretprobe(&probes[i].rp);
+			probes[i].registered = false;
+		}
+	}
+
+	mutex_lock(&cfg_mutex);
+	clear_hide_rules_locked();
+	clear_exempt_uids_locked();
+	mutex_unlock(&cfg_mutex);
+
+	synchronize_rcu();
+
+	pr_info(MODULE_TAG ": v3.4.2 unloaded cleanly\n");
+}
+
+module_init(path_shield_init);
+module_exit(path_shield_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Android GKI Privacy Lab");
+MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.4 AppID Bitmap");
+MODULE_VERSION("3.4.2");

@@ -1,0 +1,12 @@
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+kernel_module(
+    name = "path_shield_lkm",
+    srcs = [
+        "Kbuild",
+        "Makefile",
+        "path_shield.c",
+    ],
+    outs = ["path_shield.ko"],
+    kernel_build = "//common:kernel_aarch64",
+)
