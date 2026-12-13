@@ -82,6 +82,12 @@ runs:
           exit 1
         fi
 
+        # NoMount only references this variable in its loadable-module paths.
+        if [ "$KERNEL_VERSION" = "6.6" ]; then
+          sed -i 's/^static struct kobject \*mod_kobj_parent_backup;$/static struct kobject *mod_kobj_parent_backup __maybe_unused;/' \
+            "$KERNEL_DIR/fs/nomount/nomount.c"
+        fi
+
         echo "commit=$actual_commit" >> "$GITHUB_OUTPUT"
         echo "NOMOUNT_COMMIT=$actual_commit" >> "$GITHUB_ENV"
         echo "NoMount integrated (kernel $KERNEL_VERSION, commit $actual_commit)"
