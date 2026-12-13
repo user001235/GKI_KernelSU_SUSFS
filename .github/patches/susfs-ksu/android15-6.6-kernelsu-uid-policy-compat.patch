@@ -1,0 +1,30 @@
+--- a/10_enable_susfs_for_ksu.patch
++++ b/10_enable_susfs_for_ksu.patch
+@@ -2846,18 +2846,2 @@
+  // Never scan from the fsnotify handler: fsnotify_mark_srcu and the rename's dir
+-diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+-index 33cb5096..3d9bc3e8 100644
+---- a/kernel/policy/allowlist.c
+-+++ b/kernel/policy/allowlist.c
+-@@ -291,10 +291,7 @@ bool ksu_uid_should_umount(uid_t uid)
+- {
+-     struct app_profile *profile;
+-     bool res;
+--    if (likely(ksu_is_manager_appid_valid()) && unlikely(ksu_get_manager_appid() == uid % PER_USER_RANGE)) {
+--        // we should not umount on manager!
+--        return false;
+--    }
+-+
+- #ifdef CONFIG_KSU_DISABLE_POLICY
+-     return !__ksu_is_allow_uid(uid);
+- #else
+ diff --git a/kernel/policy/app_profile.c b/kernel/policy/app_profile.c
+@@ -4096,3 +4080,3 @@
+  #include "arch.h" // IWYU pragma: keep
+-@@ -20,7 +22,6 @@
++@@ -20,8 +22,7 @@
+  #include "manager/manager_identity.h"
+@@ -4102,2 +4086,3 @@
+  #include "policy/app_profile.h"
++ #include "policy/uid_policy.h"
+  #include "sulog/event.h"
