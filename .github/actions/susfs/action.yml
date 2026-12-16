@@ -112,9 +112,14 @@ runs:
               patch -p1 --dry-run --forward -f --fuzz=0 < "$ADAPTED_PATCH"
           }
 
+          # KernelSU #4099 changed the task-marker code that SUSFS replaces.
+          if grep -Fq 'ksu_mark_task(current, true);' kernel/hook/setuid_hook.c &&
+             adapt_patch "$COMPAT_DIR/android15-6.6-kernelsu-task-mark-compat.patch"; then
+            PATCH="$ADAPTED_PATCH"
+            echo "[*] using the Android 15 GKI 6.6 KernelSU task-marker compatibility patch"
           # Keep the shared UID policy from KernelSU #4067. The SUSFS setuid
           # hooks already handle the manager before consulting that policy.
-          if grep -Fqx '    res = uid_policy_should_umount(uid, profile);' kernel/policy/allowlist.c &&
+          elif grep -Fqx '    res = uid_policy_should_umount(uid, profile);' kernel/policy/allowlist.c &&
              adapt_patch "$COMPAT_DIR/android15-6.6-kernelsu-uid-policy-compat.patch"; then
             PATCH="$ADAPTED_PATCH"
             echo "[*] using the Android 15 GKI 6.6 KernelSU UID policy compatibility patch"
