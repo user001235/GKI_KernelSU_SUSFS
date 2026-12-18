@@ -101,35 +101,6 @@ runs:
         if [ -f "$VENDORED" ] && patch -p1 --dry-run --forward -f < "$VENDORED" >/dev/null 2>&1; then
           PATCH="$VENDORED"
           echo "[*] using the vendored SUSFS enable patch (applies clean to this KernelSU)"
-        elif [ "${{ inputs.version }}" = "android15-6.6" ] &&
-             ! patch -p1 --dry-run --forward -f < "$UPSTREAM" >/dev/null 2>&1; then
-          COMPAT_DIR="${{ github.workspace }}/.github/patches/susfs-ksu"
-          ADAPTED_PATCH="$(mktemp)"
-          trap 'rm -f -- "$ADAPTED_PATCH"' EXIT
-
-          adapt_patch() {
-            patch --batch --forward --fuzz=0 --reject-file=- --output="$ADAPTED_PATCH" "$UPSTREAM" "$1" &&
-              patch -p1 --dry-run --forward -f --fuzz=0 < "$ADAPTED_PATCH"
-          }
-
-          # KernelSU #4099 changed the task-marker code that SUSFS replaces.
-          if grep -Fq 'ksu_mark_task(current, true);' kernel/hook/setuid_hook.c &&
-             adapt_patch "$COMPAT_DIR/android15-6.6-kernelsu-task-mark-compat.patch"; then
-            PATCH="$ADAPTED_PATCH"
-            echo "[*] using the Android 15 GKI 6.6 KernelSU task-marker compatibility patch"
-          # Keep the shared UID policy from KernelSU #4067. The SUSFS setuid
-          # hooks already handle the manager before consulting that policy.
-          elif grep -Fqx '    res = uid_policy_should_umount(uid, profile);' kernel/policy/allowlist.c &&
-             adapt_patch "$COMPAT_DIR/android15-6.6-kernelsu-uid-policy-compat.patch"; then
-            PATCH="$ADAPTED_PATCH"
-            echo "[*] using the Android 15 GKI 6.6 KernelSU UID policy compatibility patch"
-          # Keep the older fallback for the late-load changes in KernelSU #4048.
-          elif adapt_patch "$COMPAT_DIR/android15-6.6-kernelsu-init-compat.patch"; then
-            PATCH="$ADAPTED_PATCH"
-            echo "[*] using the temporary Android 15 GKI 6.6 SUSFS compatibility patch"
-          else
-            echo "[*] temporary SUSFS compatibility patch does not fit; applying upstream to collect rejects"
-          fi
         else
           echo "[*] vendored enable patch does not fit; using the family's own copy"
         fi
