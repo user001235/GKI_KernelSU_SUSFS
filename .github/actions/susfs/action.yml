@@ -143,6 +143,15 @@ runs:
           exit 1
         fi
 
+        # A clean patch apply is not sufficient: the actual 6.6 GKI release
+        # implementation uses sighand->siglock. Repair only the known
+        # incompatible upstream branch; otherwise leave it untouched.
+        if [ "${{ inputs.version }}" = "android15-6.6" ]; then
+          python3 "${{ github.workspace }}/.github/scripts/susfs_66_seccomp_compat.py" \
+            "${{ github.workspace }}/kernel/common/kernel/seccomp.c" \
+            kernel/policy/app_profile.c
+        fi
+
     - name: Pin FinaSU manager as the only trusted manager
       # FinaSU carries its own SUSFS kernel-side glue since 5b83330b
       # (2026-10-23, "kernel: Add SUSFS kernel patch compatibility"):
