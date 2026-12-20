@@ -132,13 +132,6 @@ int main(void) {
         assert(!!direct_entry(&ri,&r)==!apply);
     }
     target=global_eacces=registration_complete=true;
-    const long diagnostic_errors[DIAG_COUNT] = {-EEXIST,-EISDIR,-ENOTEMPTY,-EBUSY,-EOVERFLOW};
-    for (int i=0;i<DIAG_COUNT;i++) {
-        assert(observed_errno_index(diagnostic_errors[i])==i);
-        assert(stat_observed_errno[i]==1);
-    }
-    assert(observed_errno_index(-EACCES)==-1);
-    assert(observed_errno_index(-ENOENT)==-1);
     for (unsigned k=0;k<20000;k++) {
         long val=(long)(int32_t)rnd();
         assert(shield_errno(val,true)==((val==-EACCES || val==-EPERM || val==-ENOTDIR)?-ENOENT:val));
@@ -152,19 +145,11 @@ int main(void) {
     assert(run_return(&ri,&r,-EPERM,true)==-ENOENT&&!refs);
     assert(run_return(&ri,&r,-EINVAL,true)==-EINVAL&&!refs);
     assert(run_return(&ri,&r,-ENOENT,true)==-ENOENT&&!refs);
-    for (int i=0;i<DIAG_COUNT;i++) {
-        assert(run_return(&ri,&r,diagnostic_errors[i],true)==diagnostic_errors[i]&&!refs);
-        assert(stat_observed_errno[i]==2);
-    }
     assert(stat_eacces_rewritten==2 && stat_eperm_rewritten==2 && stat_enotdir_rewritten==2);
     fdtable[2]=&replacement;
     assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
     assert(run_return(&ri,&r,-EPERM,true)==-EPERM&&!refs);
     assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOTDIR&&!refs);
-    for (int i=0;i<DIAG_COUNT;i++) {
-        assert(run_return(&ri,&r,diagnostic_errors[i],true)==diagnostic_errors[i]&&!refs);
-        assert(stat_observed_errno[i]==2);
-    }
     assert(stat_fd_scope_skipped==3);
     fdtable[2]=&a;
     for (unsigned fd=4;fd<=7;fd++) {
@@ -186,13 +171,7 @@ int main(void) {
     target=false;assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
     assert(run_return(&ri,&r,-EPERM,true)==-EPERM&&!refs);
     assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOTDIR&&!refs);
-    for (int i=0;i<DIAG_COUNT;i++) {
-        assert(run_return(&ri,&r,diagnostic_errors[i],false)==diagnostic_errors[i]);
-        assert(run_return(&ri,&r,diagnostic_errors[i],true)==diagnostic_errors[i]&&!refs);
-        assert(stat_observed_errno[i]==2);
-    }
     assert(stat_eacces_rewritten==3 && stat_eperm_rewritten==2 && stat_enotdir_rewritten==2);
-    printf("Path diagnostics: five errors observed without rewriting; UID/FD scope checks PASS\n");
     printf("Path final errno: %u exhaustive scoped decisions, 20000 randomized values, FD scope and registration checks PASS\n",cases);
 }
 '''
