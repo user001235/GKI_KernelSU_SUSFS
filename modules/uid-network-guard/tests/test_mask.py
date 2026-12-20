@@ -10,14 +10,21 @@ import random
 root = pathlib.Path(__file__).resolve().parents[1]
 src = (root / 'src/uid_network_guard.c').read_text()
 start = src.index('static int set_policy(')
-end = src.index('static int get_dropped(')
-parser = src[start:end]
+end = src.index('static int get_denied_total(')
+parser = src[start:end]+src[src.index("static void check_query("):src.index("static int __init guard_init(")]
+assert all(x not in src for x in ["NF_DROP","netfilter","nf_register_net_hooks","sk_buff"])
+
 prefix = r'''
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <stdbool.h>
+#define READ_ONCE(v) (v)
+#define FIRST_APP_UID 10000U
+static int denied_total;
+#define atomic64_inc(p) (++*(p))
 #define NUM_APP_UIDS 10000
 #define BITS_TO_LONGS(n) (((n)+63)/64)
 #define kcalloc(n,s,f) calloc(n,s)
@@ -53,6 +60,15 @@ int main(void) {
    if(ret==0) {
      if(strcmp(out,input)) return 11;
      if(enabled != (strspn(input,"0")!=MASK_CHARS)) return 13;
+     for(unsigned uid=9999;uid<=20000;uid++) {
+       int d=0, was=denied_total, expected=0;
+       if(uid>=10000 && uid<20000) {
+         char c=input[(uid-10000)/4];
+         expected=((c>='a'?c-'a'+10:c-'0')>>((uid-10000)%4))&1;
+       }
+       check_query(NULL,uid,&d);
+       if(d!=expected || denied_total!=was+expected) return 14;
+     }
      printf("%s",out);
    } else {
      if(ret!=-EINVAL || strcmp(out,previous)) return 12;

@@ -44,7 +44,7 @@ jobs:
       - name: Prepare artifact
         run: |
           mkdir -p dist
-          cp modules/uid-network-guard/manager/app/build/outputs/apk/debug/app-debug.apk dist/UID-Network-Guard-0.2.0-API102.apk
+          cp modules/uid-network-guard/manager/app/build/outputs/apk/debug/app-debug.apk dist/UID-Network-Guard-0.3.0-API102.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose dist/*.apk
           for entry in java_init.list module.prop scope.list; do
             unzip -p dist/*.apk "META-INF/xposed/$entry" | cmp - "modules/uid-network-guard/manager/app/src/main/resources/META-INF/xposed/$entry"
@@ -52,6 +52,6 @@ jobs:
           sha256sum dist/*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: UID-Network-Guard-0.2.0-API102
+          name: UID-Network-Guard-0.3.0-API102
           path: dist/*.apk
           if-no-files-found: error

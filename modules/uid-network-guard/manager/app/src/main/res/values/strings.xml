@@ -1,1 +1,1 @@
-<resources><string name="description">第三方应用联网白名单。按 UID 管理出站 IP 流量，自动放行系统应用，需配套 KernelSU 模块。</string></resources>
+<resources><string name="description">按 UID 限制第三方应用查询网络属性、代理与被动回调。需配套 0.3.0 内核和 KernelSU 模块。</string></resources>

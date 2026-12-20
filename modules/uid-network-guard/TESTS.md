@@ -1,11 +1,13 @@
-# Checks
-Run python3 tests/test_mask.py and python3 tests/test_guard.py from this folder.
-The C harness runs the actual parser with stubbed kernel primitives. The controller
-tests use temporary simulated package, sysfs and settings endpoints. The standalone
-APK workflow also runs PolicyTest.java, builds, verifies the APK signature and
-compares all three META-INF/xposed descriptors with the source files.
+# Verification
+Run python3 tests/test_mask.py and python3 tests/test_guard.py. The parser and
+native decision use host stubs for kernel primitives. The KSU controller uses
+simulated PMS, Settings and sysfs. The APK job runs PolicyTest.java, validates
+signing and compares the three LSPosed descriptors with the source.
 
-Device checks: use a matching GKI image and module. Check module load, add one
-test package to the whitelist, verify direct IPv4 and IPv6 requests from selected
-and unselected UIDs, verify the drop counter, test new package synchronization,
-All Allow, then reboot and confirm the whitelist is retained but inactive.
+On a disposable checkout of common run scripts/install_query_gate.py twice and
+verify idempotence before Kleaf. The kernel workflow applies this to its current
+android15-6.6 LTS common tree. Check actual GKI compilation and boot separately.
+
+On device compare one restricted app and one permitted app. Test direct socket
+connections, metadata reads, passive notifications, active requests and the
+native query counter separately. Verify recovery with All Allow and reboot.

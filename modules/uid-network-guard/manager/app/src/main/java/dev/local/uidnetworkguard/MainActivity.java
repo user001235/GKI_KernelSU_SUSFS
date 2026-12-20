@@ -17,7 +17,7 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
-    private static final String RUN = "/data/adb/ksu/bin/busybox sh /data/adb/modules/uid_network_guard/guard.sh ";
+    private static final String RUN = "test -e /sys/module/uid_network_guard/parameters/query_mask || exit 15; /data/adb/ksu/bin/busybox sh /data/adb/modules/uid_network_guard/guard.sh query-v3 ";
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private static final ExecutorService io = Executors.newCachedThreadPool();
     private final Map<Integer,Group> groups = new TreeMap<>();
@@ -54,7 +54,7 @@ public final class MainActivity extends Activity {
             v.setPadding(x+b.left,b.top+dp(8),x+b.right,b.bottom+dp(8)); return insets;
         });
         LinearLayout top=new LinearLayout(this); top.setGravity(Gravity.CENTER_VERTICAL); root.addView(top);
-        TextView heading=label(top,"联网白名单",24);
+        TextView heading=label(top,"网络查询白名单",24);
         heading.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
         Button vpn=new Button(this); vpn.setText("VPN 设置"); top.addView(vpn);
         vpn.setOnClickListener(v->{
@@ -62,7 +62,7 @@ public final class MainActivity extends Activity {
             catch (RuntimeException e) { Toast.makeText(this,"请从系统设置打开 VPN",Toast.LENGTH_SHORT).show(); }
         });
         status=label(root,"",14);
-        label(root,"勾选允许联网的应用。系统、管理器和 VPN 服务自动放行。共享 UID 一起生效。",14);
+        label(root,"勾选允许查询网络信息的应用。系统、管理器和 VPN 服务自动放行。相同 UID 一起生效。",14);
         search=new EditText(this); search.setSingleLine(); search.setHint("搜索应用、包名或 UID"); root.addView(search);
         filter=new CheckBox(this); filter.setText("仅看白名单"); root.addView(filter);
         summary=label(root,"",14);
@@ -108,7 +108,7 @@ public final class MainActivity extends Activity {
         off.setEnabled(!busy); adapter.notifyDataSetChanged();
     }
     private void updateCount() {
-        summary.setText("白名单 "+allowed.size()+" 组  ·  应用后限制 "+(groups.size()-allowed.size())+" 组 UID");
+        summary.setText("白名单 "+allowed.size()+" 组  ·  应用后限制查询 "+(groups.size()-allowed.size())+" 组 UID");
     }
     private void draw() {
         String q=search.getText().toString().trim().toLowerCase(Locale.ROOT);
@@ -162,12 +162,12 @@ public final class MainActivity extends Activity {
                         String n=a==null?p:String.valueOf(a.loadLabel(pm)).replace('\n',' ');
                         names.add(n.equals(p)?p:n+"  ·  "+p);
                     }
-                    g.title=String.join("\n",names)+"\nUID "+g.uid+(Policy.blocked(h[3],g.uid)?"  ·  当前限制":"  ·  当前放行");
+                    g.title=String.join("\n",names)+"\nUID "+g.uid+(Policy.blocked(h[3],g.uid)?"  ·  限制查询":"  ·  允许查询");
                     g.match=g.title.toLowerCase(Locale.ROOT);
                 }
                 int count=0;
                 for(int u=Policy.FIRST;u<Policy.END;u++) if(Policy.blocked(h[3],u)) count++;
-                String report=(h[1].equals("on")?"白名单已启用":"白名单未启用")+"  ·  当前限制 "+count+" 组  ·  已丢弃 "+h[2]+" 包";
+                String report=(h[1].equals("on")?"白名单已启用":"白名单未启用")+"  ·  限制查询 "+count+" 组  ·  内核拒绝查询 "+h[2]+" 次";
                 runOnUiThread(()->{
                     if(isDestroyed() || isFinishing()) return;
                     groups.clear(); groups.putAll(next); allowed.clear(); allowed.addAll(white);
@@ -181,7 +181,7 @@ public final class MainActivity extends Activity {
         runOnUiThread(()->{
             if(isDestroyed() || isFinishing()) return;
             ready=false; setBusy(false);
-            status.setText("操作失败，请检查 KSU 授权和 0.2.0 模块，再刷新。"+e.getMessage());
+            status.setText("操作失败，请检查 KSU 授权和 0.3.0 模块，再刷新。"+e.getMessage());
         });
     }
     private void confirm(boolean enable) {
@@ -193,10 +193,10 @@ public final class MainActivity extends Activity {
             for(int uid:allowed) for(String p:groups.get(uid).packages) input.append("A ").append(p).append('\n');
             for(String p:extra) input.append("P ").append(p).append('\n');
         }
-        String message=enable ? "将限制 "+blocked.size()+" 组第三方 UID 的出站 IP 流量，白名单放行 "+allowed.size()+" 组。"
-             +"新装应用将在同步后纳入。名单会保存，重启后需再次启用。"
-             : "立即解除网络限制，保留上次应用的白名单。";
-        new AlertDialog.Builder(this).setTitle(enable?"启用联网白名单？":"全部放行？").setMessage(message)
+        String message=enable ? "将限制 "+blocked.size()+" 组第三方 UID 读取网络信息，白名单放行 "+allowed.size()+" 组。"
+             +"只限制查询，不拦截流量。部分应用可能因查询被拒而报错或暂停联网。重启后需再次启用。"
+             : "立即解除查询限制，保留上次应用的白名单。";
+        new AlertDialog.Builder(this).setTitle(enable?"启用网络查询白名单？":"全部放行？").setMessage(message)
             .setNegativeButton("取消",null).setPositiveButton(enable?"确认启用":"全放行",(d,i)->{
                 setBusy(true); status.setText("正在写入并核对规则…");
                 worker.execute(()->{

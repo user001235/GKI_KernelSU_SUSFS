@@ -22,7 +22,7 @@ install -m 0644 "$ko" "$stage/uid_network_guard.ko"
 chmod 0755 "$stage"/*.sh
 mkdir -p "$out"
 install -m 0644 "$ko" "$out/uid_network_guard.ko"
-archive="$out/uid_network_guard_ksu_v0.2.0.zip"
+archive="$out/uid_network_guard_ksu_v0.3.0.zip"
 rm -f "$archive"
 (cd "$stage" && zip -q -r "$archive" .)
 unzip -tq "$archive"

@@ -459,6 +459,11 @@ jobs:
           version: ${{ inputs.version }}
           allow_version_mismatch: true
 
+      - name: Install UID Network Guard read-only query checks
+        if: inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu'
+        shell: bash
+        run: python3 modules/uid-network-guard/scripts/install_query_gate.py kernel/common
+
       - name: Build Normal Kernel
         id: kernel-build
         env:

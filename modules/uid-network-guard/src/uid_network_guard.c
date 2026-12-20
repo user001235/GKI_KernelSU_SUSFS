@@ -1,16 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Explicit per-UID outbound IPv4/IPv6 firewall. No information masking. */
+/* Access control for explicit network metadata queries only. */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/bitmap.h>
-#include <linux/netfilter.h>
-#include <linux/netfilter_ipv4.h>
-#include <linux/netfilter_ipv6.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
-#include <linux/skbuff.h>
-#include <net/net_namespace.h>
-#include <net/sock.h>
+#include <linux/tracepoint.h>
 
 #define FIRST_APP_UID 10000U
 #define NUM_APP_UIDS 10000U
@@ -19,7 +14,7 @@
 static DECLARE_BITMAP(blocked, NUM_APP_UIDS);
 static DEFINE_RWLOCK(policy_lock);
 static bool enabled;
-static atomic64_t dropped = ATOMIC64_INIT(0);
+static atomic64_t denied_total = ATOMIC64_INIT(0);
 
 /* Each hex digit encodes four successive UIDs, low bit first. */
 static int set_policy(const char *val, const struct kernel_param *kp)
@@ -78,69 +73,61 @@ static int get_policy(char *buf, const struct kernel_param *kp)
 	return MASK_CHARS + 1;
 }
 
-static int get_dropped(char *buf, const struct kernel_param *kp)
+static int get_denied_total(char *buf, const struct kernel_param *kp)
 {
-	return scnprintf(buf, PAGE_SIZE, "%lld\n", (long long)atomic64_read(&dropped));
+	return scnprintf(buf, PAGE_SIZE, "%lld\n", (long long)atomic64_read(&denied_total));
 }
 
 static const struct kernel_param_ops policy_ops = {
 	.set = set_policy, .get = get_policy,
 };
 static const struct kernel_param_ops stats_ops = {
-	.get = get_dropped,
+	.get = get_denied_total,
 };
-module_param_cb(block_mask, &policy_ops, NULL, 0600);
-MODULE_PARM_DESC(block_mask, "2500-digit hexadecimal UID 10000-19999 block bitmap");
-module_param_cb(dropped_packets, &stats_ops, NULL, 0400);
+module_param_cb(query_mask, &policy_ops, NULL, 0600);
+MODULE_PARM_DESC(query_mask, "2500-digit hexadecimal UID 10000-19999 query restriction bitmap");
+module_param_cb(denied_queries, &stats_ops, NULL, 0400);
 
-static unsigned int guard_out(void *priv, struct sk_buff *skb,
-			      const struct nf_hook_state *state)
+static struct tracepoint *query_gate;
+
+static void find_gate(struct tracepoint *tp, void *unused)
 {
-	const struct sock *sk = state->sk;
-	unsigned int uid;
-	bool deny;
-
-	if (!READ_ONCE(enabled))
-		return NF_ACCEPT;
-	if (!sk || !sk_fullsock(sk))
-		sk = skb->sk;
-	if (!sk || !sk_fullsock(sk))
-		return NF_ACCEPT;
-	uid = __kuid_val(READ_ONCE(sk->sk_uid));
-	if (uid < FIRST_APP_UID || uid >= FIRST_APP_UID + NUM_APP_UIDS)
-		return NF_ACCEPT;
-	read_lock_bh(&policy_lock);
-	deny = test_bit(uid - FIRST_APP_UID, blocked);
-	read_unlock_bh(&policy_lock);
-	if (deny) {
-		atomic64_inc(&dropped);
-		return NF_DROP;
-	}
-	return NF_ACCEPT;
+	if (!strcmp(tp->name, "uid_netquery_access_v1"))
+		query_gate = tp;
 }
 
-static const struct nf_hook_ops guard_hooks[] = {
-	{ .hook = guard_out, .pf = NFPROTO_IPV4, .hooknum = NF_INET_LOCAL_OUT,
-	  .priority = NF_IP_PRI_FILTER },
-	{ .hook = guard_out, .pf = NFPROTO_IPV6, .hooknum = NF_INET_LOCAL_OUT,
-	  .priority = NF_IP6_PRI_FILTER },
-};
+static void check_query(void *unused, unsigned int uid, int *denied)
+{
+	bool restricted;
+
+	if (!READ_ONCE(enabled) || uid < FIRST_APP_UID ||
+	    uid >= FIRST_APP_UID + NUM_APP_UIDS)
+		return;
+	read_lock_bh(&policy_lock);
+	restricted = test_bit(uid - FIRST_APP_UID, blocked);
+	read_unlock_bh(&policy_lock);
+	if (restricted) {
+		*denied = 1;
+		atomic64_inc(&denied_total);
+	}
+}
 
 static int __init guard_init(void)
 {
-	int ret = nf_register_net_hooks(&init_net, guard_hooks, ARRAY_SIZE(guard_hooks));
-	if (ret)
-		return ret;
-	pr_info("uid_network_guard: IPv4/IPv6 outbound UID firewall loaded\n");
-	return 0;
+	for_each_kernel_tracepoint(find_gate, NULL);
+	if (!query_gate) {
+		pr_err("uid_network_guard: missing GKI query access point v1\n");
+		return -ENODEV;
+	}
+	return tracepoint_probe_register(query_gate, check_query, NULL);
 }
 static void __exit guard_exit(void)
 {
-	nf_unregister_net_hooks(&init_net, guard_hooks, ARRAY_SIZE(guard_hooks));
-	pr_info("uid_network_guard: unloaded\n");
+	tracepoint_probe_unregister(query_gate, check_query, NULL);
+	tracepoint_synchronize_unregister();
 }
 module_init(guard_init);
 module_exit(guard_exit);
-MODULE_DESCRIPTION("Opt-in per-UID outbound IP firewall");
+MODULE_DESCRIPTION("Owner UID network metadata access policy");
 MODULE_AUTHOR("Network Privacy Guard contributors");
 MODULE_LICENSE("GPL");

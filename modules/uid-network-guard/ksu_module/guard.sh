@@ -3,10 +3,12 @@
 set -eu
 umask 077
 MODDIR=${0%/*}
-BASE=/data/adb/uid_network_guard
+BASE=/data/adb/uid_network_query_v3
 SYS=/sys/module/uid_network_guard/parameters
 BB=/data/adb/ksu/bin/busybox
-KEY=uid_network_guard_v1
+KEY=uid_network_query_v3
+[ "${1:-}" = query-v3 ] || { echo '请使用 0.3.0 查询管理器' >&2; exit 15; }
+shift
 mode=${1:-list}
 run_awk() {
     if "$BB" awk 'BEGIN {exit 0}' </dev/null 2>/dev/null; then
@@ -46,8 +48,8 @@ case "$mode" in
     on) IFS= read -r expected; cat > "$work/saved" ;;
     *) exit 2 ;;
 esac
-[ -r "$SYS/block_mask" ] || { echo '未加载 UID Network Guard KO' >&2; exit 5; }
-old=$(cat "$SYS/block_mask")
+[ -r "$SYS/query_mask" ] || { echo '未加载 UID Network Guard KO' >&2; exit 5; }
+old=$(cat "$SYS/query_mask")
 valid() {
     [ "${#1}" = 2500 ] || return 1
     case "$1" in *[!0-9a-f]*) return 1;; esac
@@ -67,7 +69,7 @@ else
         -f "$MODDIR/policy.awk" "$work/new" "$work/vpn" "$work/system" "$work/third") || {
         echo '系统应用或 VPN 清单校验失败，已保留原规则' >&2; exit 6; }
     if [ "$mode" = list ]; then
-        echo "STATE $current $(cat "$SYS/dropped_packets") $old"
+        echo "STATE $current $(cat "$SYS/denied_queries") $old"
         cat "$work/rows"
         exit 0
     fi
@@ -81,8 +83,8 @@ if [ "$mode" = off ]; then
     echo off > "$work/new"
     cat "$work/saved" >> "$work/new"
     # Recovery does not depend on a working package scan or Settings provider.
-    printf '%s\n' "$mask" > "$SYS/block_mask"
-    [ "$(cat "$SYS/block_mask")" = "$mask" ] || exit 9
+    printf '%s\n' "$mask" > "$SYS/query_mask"
+    [ "$(cat "$SYS/query_mask")" = "$mask" ] || exit 9
     mv -f "$work/new" "$cfg"
     settings delete global "$KEY" >/dev/null
     [ "$(settings get global "$KEY")" = null ] || exit 10
@@ -93,14 +95,14 @@ boot=$(settings get global boot_count)
 case "$boot" in ''|*[!0-9]*) exit 11;; esac
 prev=$(settings get global "$KEY")
 rollback() {
-    printf '%s\n' "$old" > "$SYS/block_mask" || echo 'KO 回滚失败' >&2
+    printf '%s\n' "$old" > "$SYS/query_mask" || echo 'KO 回滚失败' >&2
     if [ "$prev" = null ]; then settings delete global "$KEY" >/dev/null || :
     else settings put global "$KEY" "$prev" || echo '框架规则回滚失败' >&2; fi
     rm -rf "$work"
 }
 trap rollback EXIT
-printf '%s\n' "$mask" > "$SYS/block_mask"
-[ "$(cat "$SYS/block_mask")" = "$mask" ] || exit 12
+printf '%s\n' "$mask" > "$SYS/query_mask"
+[ "$(cat "$SYS/query_mask")" = "$mask" ] || exit 12
 settings put global "$KEY" "$boot:$mask"
 [ "$(settings get global "$KEY")" = "$boot:$mask" ] || exit 13
 mv -f "$work/new" "$cfg"

@@ -1,38 +1,41 @@
-# UID Network Guard 0.2.0
+# UID Network Query Guard 0.3.0
 
-Build the android15-6.6 LTS KernelSU target on this branch. Its UIDNetworkGuard
-artifact contains uid_network_guard.ko and uid_network_guard_ksu_v0.2.0.zip.
-Install the inner ZIP with its matching kernel, reboot, then open the matching
-API 102 APK as owner and grant it root. LSPosed scope system is optional and
-adds active requestNetwork gating on matching framework versions. Queries,
-network status and traffic routing remain unchanged.
+This replaces the 0.2 firewall. Never pair the two versions. If the old
+firewall was in use, select All Allow there first, remove the old manager,
+replace its KSU package and boot the matching new kernel. Install this API 102
+APK, enable LSPosed scope system, reboot, grant root to the manager, then
+select packages allowed to read metadata. Confirm to restrict other eligible
+UIDs. Selections persist, activation expires across reboots. All Allow keeps
+the last applied list. A different CI debug signing certificate may require
+uninstalling an earlier APK before installation.
 
-Check applications that should keep outbound IP access. Applying requires
-confirmation and covers the other known third-party UIDs. An empty whitelist
-blocks all eligible UIDs. All Allow clears enforcement, preserving the last
-applied selections. Selections are stored as package names under a root-only
-directory. A reinstalled package with the same name can inherit an exception.
-Activation is scoped to the current boot. Reapply after restarting.
+The KSU controller obtains system and third-party UID maps with cmd package
+list packages -s/-3 -U --user 0. A system member protects the entire UID.
+The app supplements this with FLAG_SYSTEM and FLAG_UPDATED_SYSTEM_APP.
+The manager and packages resolving android.net.VpnService are exempt, even
+when inactive. The whitelist uses package names, so a reinstall of the
+same name can inherit permission. A 15-second metadata poll triggers PMS
+resync after app changes. Only owner UIDs 10000–19999 are covered.
 
-The controller reads cmd package list packages -s -U --user 0 and -3 -U.
-No partition prefixes are used. System UID membership wins for a shared UID.
-The app adds a FLAG_SYSTEM / FLAG_UPDATED_SYSTEM_APP cross-check on apply.
-The manager and packages resolving android.net.VpnService are exempt as
-whole UIDs, including inactive VPN apps. An advertised service alone can
-qualify. The controller validates the expected bitmap before commit. It
-serializes updates, backs up KO and framework state and attempts rollback
-if activation fails. In case of a broken inventory use All Allow, or as root:
+FrameworkGate checks the original Binder UID for the explicit ConnectivityService
+getter list in Policy.java. Restricted calls raise SecurityException. Passive
+Messenger deliveries on matching Android 16 implementations are checked by
+recipient UID and request type. Active requests, their callbacks, traffic,
+routing and DNS configuration are left alone. No synthetic network is returned.
+Services with incompatible signatures, PendingIntent delivery, active callbacks,
+cached data, other services, OEM APIs and remote IP/ASN inference are outside
+this scope. Some clients stop networking or throw when access is denied.
 
-    /data/adb/ksu/bin/busybox sh /data/adb/modules/uid_network_guard/guard.sh off
+The android15-6.6 LTS KernelSU build installs explicit source-level checks in
+read-only rtnetlink, network interface ioctls, selected procfs and sysfs reads.
+The new built-in access point is inert without its matching policy KO. The KO
+checks the UID bitmap and records denied queries. A denial returns EACCES.
+No traffic filtering or change to existing KMI allowlists is required.
+The module refuses to load without this dedicated check point. Install the
+inner uid_network_guard_ksu_v0.3.0.zip from the UIDNetworkGuard artifact.
+The counter in the app tracks native denials only. LSPosed installation status
+is logged under UidNetworkQuery in system_server.
 
-The KSU service checks package file metadata every 15 seconds and resynchronizes
-on changes. New installs or reused UIDs can have a delay before enforcement.
-A failed inventory keeps the previous rules and is retried. Refresh reloads
-applied selections and discards edits. Reload and apply if device-specific
-package events were missed.
+To disable both policy layers as root with the matching module loaded:
 
-Scope: owner profile app UIDs 10000–19999, init_net, IPv4/IPv6 LOCAL_OUT with
-a full socket. This includes local IP traffic. Other users, isolated UIDs,
-delegated traffic, proxy/service UIDs and sockets with no attributable owner
-are outside these rules. This is an opt-in firewall, not a VPN classifier.
-Test the actual ROM and matching kernel before relying on it.
+    /data/adb/ksu/bin/busybox sh /data/adb/modules/uid_network_guard/guard.sh query-v3 off

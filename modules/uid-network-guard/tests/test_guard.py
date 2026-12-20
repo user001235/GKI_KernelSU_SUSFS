@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def get(name): return (d/name).read_text().strip()
     def run(mode,data='',ok=True):
         shell=[busy,'sh'] if busy else ['sh']
-        r=subprocess.run(shell+[str(d/'guard.sh'),mode],text=True,capture_output=True,
+        r=subprocess.run(shell+[str(d/'guard.sh'),'query-v3',mode],text=True,capture_output=True,
                          input=data,env=env,cwd=d,timeout=8)
         assert (r.returncode==0)==ok,(mode,r.returncode,r.stderr,r.stdout[:100])
         return r.stdout
@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as tmp:
     env=dict(os.environ,PATH=str(d)+':'+os.environ['PATH'])
     busy=shutil.which('busybox')
     put('bb','#!/bin/sh\nexec "$@"\n',True)
-    put('guard.sh',(source/'guard.sh').read_text().replace('/data/adb/uid_network_guard',str(d/'state')).replace('/sys/module/uid_network_guard/parameters',tmp).replace('/data/adb/ksu/bin/busybox',busy or str(d/'bb')).replace('/proc/sys/kernel/random/boot_id',str(d/'bootid')))
+    put('guard.sh',(source/'guard.sh').read_text().replace('/data/adb/uid_network_query_v3',str(d/'state')).replace('/sys/module/uid_network_guard/parameters',tmp).replace('/data/adb/ksu/bin/busybox',busy or str(d/'bb')).replace('/proc/sys/kernel/random/boot_id',str(d/'bootid')))
     shutil.copy(source/'policy.awk',d)
     put('cmd','''#!/bin/sh
 case "$*" in
@@ -35,14 +35,14 @@ esac
     put('settings','''#!/bin/sh
 case "$1:$3" in
  get:boot_count) echo 12 ;;
- get:uid_network_guard_v1) cat setting ;;
- put:uid_network_guard_v1) echo "$4" > setting
+ get:uid_network_query_v3) cat setting ;;
+ put:uid_network_query_v3) echo "$4" > setting
    if [ -e fail ]; then rm fail; exit 3; fi ;;
- delete:uid_network_guard_v1) echo null > setting ;;
+ delete:uid_network_query_v3) echo null > setting ;;
  *) exit 81 ;;
 esac
 ''',True)
-    put('bootid','boot1\n'); put('block_mask',mask()+'\n'); put('dropped_packets','8\n');put('setting','null\n')
+    put('bootid','boot1\n'); put('query_mask',mask()+'\n'); put('denied_queries','8\n');put('setting','null\n')
     system='package:android uid:1000\npackage:mi.ext uid:10001\npackage:updated.sys uid:10002\n'
     manager='package:dev.local.uidnetworkguard uid:10003\n'
     third=manager+'''package:sys.shared uid:10001
@@ -56,28 +56,30 @@ package:last.app uid:19999
 package:first.app uid:10000
 '''
     put('system',system);put('third',third);put('vpn','vpn.client/.Tunnel\n')
+    legacy=subprocess.run(['sh',str(d/'guard.sh'),'on'],input=mask()+'\n',text=True,capture_output=True,env=env,cwd=d)
+    assert legacy.returncode==15 and get('query_mask')==mask()
     rows=run('list')
     assert 'STATE off 8 ' in rows and 'chosen.app' in rows and 'sys.shared' not in rows and 'vpn.shared' not in rows and 'uidnetworkguard' not in rows
     payload=mask(10000,10006,19999)+'\nA chosen.app\nP flag.updated\n'
     run('on',payload)
-    assert get('block_mask')==mask(10000,10006,19999) and get('setting')=='12:'+get('block_mask')
+    assert get('query_mask')==mask(10000,10006,19999) and get('setting')=='12:'+get('query_mask')
     assert 'ROW 10005 chosen.shared 1' in run('list')
     before=get('state/config')
     run('on',mask()+'\n',False)
     put('system','');run('sync',ok=False);put('system',system)
     put('third',third+'bad line\n');run('sync',ok=False);put('third',third)
     put('fail','1');run('on',mask(10000,10005,10006,10007,19999)+'\n',False)
-    assert get('state/config')==before and get('block_mask')==mask(10000,10006,19999)
-    assert get('setting')=='12:'+get('block_mask')
+    assert get('state/config')==before and get('query_mask')==mask(10000,10006,19999)
+    assert get('setting')=='12:'+get('query_mask')
     put('third',third.replace('chosen.app','other.app').replace('chosen.shared','other.shared')+'package:new.app uid:10100\n')
     run('sync')
-    assert get('block_mask')==mask(10000,10005,10006,10100,19999)
+    assert get('query_mask')==mask(10000,10005,10006,10100,19999)
     put('third',third);put('system',system+'package:sys.new uid:10006\n')
-    run('sync');assert get('block_mask')==mask(10000,19999)
-    put('system','');run('off');assert get('block_mask')==mask() and get('setting')=='null'
+    run('sync');assert get('query_mask')==mask(10000,19999)
+    put('system','');run('off');assert get('query_mask')==mask() and get('setting')=='null'
     assert 'A chosen.app' in get('state/config')
-    put('system',system);run('on',payload);put('bootid','boot2\n');put('block_mask',mask()+'\n')
-    run('sync');assert get('block_mask')==mask() and 'STATE off' in run('list')
+    put('system',system);run('on',payload);put('bootid','boot2\n');put('query_mask',mask()+'\n')
+    run('sync');assert get('query_mask')==mask() and 'STATE off' in run('list')
     put('vpn','No services found\n');run('on',mask(10000,10004,10005,10006,10007,19999)+'\n')
-    put('third',third.replace(manager,''));run('sync');assert get('block_mask')==mask()
+    put('third',third.replace(manager,''));run('sync');assert get('query_mask')==mask()
     print('PASS: system/shared UID, VPN, whitelist, invalid scans, rollback, UID reuse, package changes, off, reboot, manager removal',busy or 'host utilities')

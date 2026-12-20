@@ -1,86 +1,103 @@
 package dev.local.uidnetworkguard;
 
 import android.content.Context;
-import android.net.NetworkCapabilities;
-import android.net.NetworkRequest;
 import android.os.Binder;
-import android.os.IBinder;
-import android.os.Messenger;
+import android.os.Bundle;
 import android.provider.Settings;
+import android.util.Log;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Deny actual active network requests for explicitly disconnected UIDs only.
- *  Does not hook network queries, capabilities, default-network listeners, or proxies. */
+/** System-server permission checks for metadata access. Active requests pass through. */
 public final class FrameworkGate extends XposedModule {
-    private final AtomicBoolean installed = new AtomicBoolean(false);
+    private static final String TAG="UidNetworkQuery";
+    private final AtomicBoolean installed=new AtomicBoolean();
+
     @Override public void onSystemServerStarting(SystemServerStartingParam param) {
-        attempt(param.getClassLoader());
-        if (installed.get()) return;
+        ClassLoader loader=param.getClassLoader();
+        attempt(loader);
+        if(installed.get()) return;
         try {
-            Class<?> serviceManager = Class.forName("com.android.server.SystemServiceManager", false, param.getClassLoader());
-            Method start = serviceManager.getDeclaredMethod("startService", Class.class);
-            hook(start).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-                Object result = chain.proceed();
+            Class<?> manager=Class.forName("com.android.server.SystemServiceManager",false,loader);
+            Method start=manager.getDeclaredMethod("startService",Class.class);
+            hook(start).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain->{
+                Object result=chain.proceed();
                 try {
-                    Class<?> service = (Class<?>) chain.getArg(0);
-                    if (!installed.get() && service.getName().equals("com.android.server.ConnectivityServiceInitializer")) {
+                    Class<?> service=(Class<?>)chain.getArg(0);
+                    if(!installed.get() && service.getName().startsWith("com.android.server.ConnectivityServiceInitializer"))
                         attempt(service.getClassLoader());
-                    }
-                } catch (Exception | LinkageError ignored) { }
+                } catch(Exception | LinkageError e) { Log.w(TAG,"Initializer unavailable",e); }
                 return result;
             });
-        } catch (Exception | LinkageError e) {
-            android.util.Log.w("UidNetworkGuard", "Optional framework gate not available", e);
-        }
+        } catch(Exception | LinkageError e){Log.w(TAG,"Cannot observe connectivity initialization",e);}
     }
-    private void attempt(ClassLoader loader) {
-        if (installed.get()) return;
+
+    private static boolean restricted(Object service,Field ctx,int uid) {
+        if(uid<Policy.FIRST || uid>=Policy.END) return false;
+        long token=Binder.clearCallingIdentity();
         try {
-            Class<?> service = Class.forName("com.android.server.ConnectivityService", false, loader);
-            Method request = service.getDeclaredMethod("requestNetwork", int.class, NetworkCapabilities.class,
-                int.class, Messenger.class, int.class, IBinder.class, int.class, int.class, String.class, String.class);
-            if (request.getReturnType() != NetworkRequest.class) return;
-            Field ctx = service.getDeclaredField("mContext");
-            ctx.setAccessible(true);
-            Class<?> type = Class.forName("android.net.NetworkRequest$Type", false, loader);
-            Object[] types = type.getEnumConstants();
-            if (types == null) return;
-            int activeOrdinal = -1;
-            for (Object t : types) if (((Enum<?>) t).name().equals("REQUEST")) activeOrdinal = ((Enum<?>) t).ordinal();
-            if (activeOrdinal < 0 || !installed.compareAndSet(false, true)) return;
-            final int active = activeOrdinal;
-            try {
-                hook(request).setExceptionMode(ExceptionMode.PASSTHROUGH).intercept(chain -> {
-                    final int uid = Binder.getCallingUid();
-                    boolean deny = false;
-                    if (uid >= Policy.FIRST && uid < Policy.END && (Integer) chain.getArg(2) == active) {
-                        long identity = Binder.clearCallingIdentity();
-                        try {
-                            Context context = (Context) ctx.get(chain.getThisObject());
-                            int boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
-                            String entry = Settings.Global.getString(context.getContentResolver(), Policy.KEY);
-                            String prefix = boot + ":";
-                            deny = boot >= 0 && entry != null && entry.startsWith(prefix)
-                                && Policy.blocked(entry.substring(prefix.length()), uid);
-                        } catch (Exception | LinkageError ignored) { }
-                        finally { Binder.restoreCallingIdentity(identity); }
+            Context context=(Context)ctx.get(service);
+            int boot=Settings.Global.getInt(context.getContentResolver(),Settings.Global.BOOT_COUNT,-1);
+            String value=Settings.Global.getString(context.getContentResolver(),Policy.KEY);
+            return Policy.inForce(value,boot,uid);
+        } catch(Exception | LinkageError ignored) {return false;}
+        finally { Binder.restoreCallingIdentity(token); }
+    }
+
+    private void attempt(ClassLoader loader) {
+        if(installed.get()) return;
+        try {
+            Class<?> service=Class.forName("com.android.server.ConnectivityService",false,loader);
+            Field ctx=service.getDeclaredField("mContext"); ctx.setAccessible(true);
+            Method[] methods=service.getDeclaredMethods();
+            if(!installed.compareAndSet(false,true)) return;
+            int queries=0,callbacks=0;
+            for(Method m:methods) {
+                if(Modifier.isStatic(m.getModifiers()) || m.isSynthetic() || m.isBridge()) continue;
+                try {
+                    if(Modifier.isPublic(m.getModifiers()) && Policy.isQuery(m.getName()) &&
+                       m.getReturnType()!=void.class) {
+                        hook(m).setExceptionMode(ExceptionMode.PASSTHROUGH).intercept(chain->{
+                            if(restricted(chain.getThisObject(),ctx,Binder.getCallingUid()))
+                                throw new SecurityException("Network metadata access restricted by device owner");
+                            return chain.proceed();
+                        });
+                        queries++;
+                    } else if(m.getName().equals("callCallbackForRequest") && m.getReturnType()==void.class) {
+                        Class<?>[] p=m.getParameterTypes();
+                        if(p.length!=4 || p[1]!=int.class || p[2]!=Bundle.class || p[3]!=int.class ||
+                           !p[0].getSimpleName().equals("NetworkRequestInfo")) continue;
+                        Field recipient=p[0].getDeclaredField("mUid"); recipient.setAccessible(true);
+                        Method request=p[0].getDeclaredMethod("getNetworkRequestForCallback"); request.setAccessible(true);
+                        Field type=request.getReturnType().getDeclaredField("type"); type.setAccessible(true);
+                        hook(m).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain->{
+                            // Delivery runs on a handler. The Binder caller here is not the recipient.
+                            boolean deny=false;
+                            try {
+                                Object info=chain.getArg(0);
+                                int uid=recipient.getInt(info);
+                                if(uid>=Policy.FIRST && uid<Policy.END) {
+                                    Object req=request.invoke(info);
+                                    Object kind=req==null?null:type.get(req);
+                                    deny=kind instanceof Enum && Policy.passive(((Enum<?>)kind).name())
+                                            && restricted(chain.getThisObject(),ctx,uid);
+                                }
+                            } catch(Exception | LinkageError ignored) {}
+                            if(deny) return null;
+                            return chain.proceed();
+                        });
+                        callbacks++;
                     }
-                    if (deny) throw new SecurityException("Network access disabled by device owner");
-                    return chain.proceed();
-                });
-            } catch (Exception | LinkageError e) {
-                installed.set(false);
-                throw e;
+                } catch(Exception | LinkageError e) { Log.w(TAG,"Skipped "+m.getName(),e); }
             }
-            android.util.Log.i("UidNetworkGuard", "Active request gate installed; network information remains unchanged");
-        } catch (ClassNotFoundException | NoSuchMethodException | NoSuchFieldException ignored) {
-            // OEM signature differs: leave framework untouched. KO remains independent.
-        } catch (Exception | LinkageError e) {
-            android.util.Log.w("UidNetworkGuard", "Framework gate unavailable", e);
-        }
+            if(queries==0 && callbacks==0) installed.set(false);
+            Log.i(TAG,"Installed metadata checks="+queries+", passive delivery checks="+callbacks);
+        } catch(ClassNotFoundException ignored) {
+            // The connectivity module may have its own class loader.
+        } catch(Exception | LinkageError e) { Log.w(TAG,"Metadata checks unavailable",e); }
     }
 }
