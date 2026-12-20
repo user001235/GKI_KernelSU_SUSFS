@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v4.0.1) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v4.0.3) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -64,9 +64,9 @@ if [ ! -w "$PROC" ]; then
 fi
 
 # Refuse to enable an old KO or a partially registered profile.
-if ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
+if ! "$BB" grep -q '^policy: errno_and_custom_paths$' "$PROC" ||
    ! "$BB" grep -q '^errno_mask: EACCES EPERM ENOTDIR$' "$PROC"; then
-    log "ERROR: old path_shield.ko loaded; restart with v4.0.1"
+    log "ERROR: old path_shield.ko loaded; restart with v4.0.3"
     exit 1
 fi
 if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
@@ -78,20 +78,22 @@ fi
 FINAL_ENABLE="1"
 FAIL_CNT=0
 
+echo "clear" > "$PROC" 2>>"$LOG" || exit 1
+
 if [ -f "$CONF" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-        trimmed=$(echo "$line" | "$BB" tr -d '\r' | "$BB" sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        trimmed=$(printf '%s\n' "$line" | "$BB" tr -d '\r' | "$BB" sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         [ -z "$trimmed" ] && continue
         case "$trimmed" in
             \#*|exempt_system_apps\ *|exempt_pkg\ *|exempt\ *) continue ;;
-            include_eperm\ *|include_enotdir\ *|add\ *|del\ *|clear)
-                log "WARN: legacy option ignored in errno-only profile: $trimmed"
+            include_eperm\ *|include_enotdir\ *)
+                log "WARN: obsolete individual errno option ignored: $trimmed"
                 ;;
             enable\ *)
                 FINAL_ENABLE=$(echo "$trimmed" | "$BB" awk '{print $2}')
                 ;;
             *)
-                if ! err=$(echo "$trimmed" 2>&1 > "$PROC"); then
+                if ! err=$(printf '%s\n' "$trimmed" 2>&1 > "$PROC"); then
                     FAIL_CNT=$((FAIL_CNT + 1))
                     log "ERROR: failed rule [$trimmed]: $err"
                 fi

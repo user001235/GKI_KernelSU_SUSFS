@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Path Shield 4.0.1 - final filesystem syscall errno normalization.
+ * Path Shield 4.0.3 - final filesystem errno normalization + optional path rules.
  * Android GKI 6.6 arm64, with separate AArch32 syscall table coverage.
  *
- * No LSM decisions, path resolution, directory data, FD contents, credentials
- * or successful syscall results are changed. Only final -EACCES, -EPERM or
- * -ENOTDIR from the existing filesystem syscall scope become -ENOENT.
+ * The default profile only normalizes final -EACCES/-EPERM/-ENOTDIR.
+ * Explicit custom prefixes restore the v3.5.3 getname_flags policy.
+ * No rules are installed by default; directory data and open FDs are unchanged.
  */
 
 #include <linux/module.h>
@@ -22,6 +22,8 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/list.h>
+#include <linux/rculist.h>
 #include <linux/rcupdate.h>
 #include <linux/mutex.h>
 #include <linux/atomic.h>
@@ -33,6 +35,12 @@
 
 #define MODULE_TAG          "path_shield"
 #define PROC_ENTRY_NAME     "path_shield"
+#define MAX_PATH_CHECK      PATH_MAX
+#define MAX_RULES_COUNT     512
+#define PATH_RULE_BUCKET_BITS  7
+#define PATH_RULE_BUCKETS      (1U << PATH_RULE_BUCKET_BITS)
+#define PATH_RULE_LINEAR_MAX   8
+#define PATH_HASH_INIT         2166136261U
 #define AID_USER_OFFSET     100000U
 #define AID_APP_START       10000U
 #define AID_APP_END         19999U
@@ -73,17 +81,79 @@ static atomic64_t stat_eacces_rewritten = ATOMIC64_INIT(0);
 static atomic64_t stat_eperm_rewritten = ATOMIC64_INIT(0);
 static atomic64_t stat_enotdir_rewritten = ATOMIC64_INIT(0);
 
+static atomic64_t stat_getname_masked = ATOMIC64_INIT(0);
+
+struct path_rule {
+	struct list_head list; /* preserve display/insertion order */
+	struct hlist_node hash_node;
+	struct rcu_head rcu;
+	size_t len;
+	u32 hash;
+	char prefix[];
+};
+
 struct exempt_bitmap {
 	DECLARE_BITMAP(bits, APPID_BITMAP_BITS);
 	u32 count;
 };
 
+static LIST_HEAD(hide_list);
+static struct hlist_head hide_buckets[PATH_RULE_BUCKETS];
 static struct exempt_bitmap exempt_tables[2];
 static struct exempt_bitmap exempt_staging;
 static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
 static DEFINE_MUTEX(cfg_mutex);
 
+static int hide_count;
+/* Optional rule provider; does not alter the 125-candidate errno profile. */
+static struct kretprobe custom_path_probe;
+static bool custom_path_registered;
+static int custom_path_reg_error;
+
 static bool stage_invalid;
+
+static size_t normalize_path_inplace(const char *src, char *dst, size_t dst_size)
+{
+	size_t si = 0, di = 0;
+
+	if (!src || !dst || dst_size < 2)
+		return 0;
+
+	while (src[si] != '\0' && di < dst_size - 1) {
+		char c = src[si];
+
+		if (c == '/') {
+			while (src[si + 1] == '/')
+				si++;
+
+			if (src[si + 1] == '.' &&
+			    (src[si + 2] == '/' || src[si + 2] == '\0')) {
+				si += 2;
+				if (di == 0)
+					dst[di++] = '/';
+				continue;
+			}
+
+			if (di == 0 || dst[di - 1] != '/')
+				dst[di++] = '/';
+			si++;
+		} else {
+			dst[di++] = c;
+			si++;
+		}
+	}
+
+	if (src[si] && di == dst_size - 1) {
+		dst[di] = '\0';
+		return di;
+	}
+
+	while (di > 1 && dst[di - 1] == '/')
+		di--;
+
+	dst[di] = '\0';
+	return di;
+}
 
 /* ---------------- UID 过滤与豁免判断 ---------------- */
 
@@ -156,6 +226,177 @@ static __always_inline bool is_target_process(void)
 	default:
 		return app_id >= AID_APP_START;
 	}
+}
+
+/* Hash is only a candidate selector. Every hit is verified byte-for-byte
+ * and at a component boundary. Colliding prefixes never change the result. */
+static inline u32 path_hash_step(u32 hash, unsigned char byte)
+{
+	return (hash ^ byte) * 16777619U;
+}
+
+static u32 path_prefix_hash(const char *path, size_t len)
+{
+	u32 hash = PATH_HASH_INIT;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		hash = path_hash_step(hash, (unsigned char)path[i]);
+	return hash;
+}
+
+static inline unsigned int path_rule_bucket(u32 hash)
+{
+	return hash & (PATH_RULE_BUCKETS - 1);
+}
+
+static inline bool path_rule_matches(const struct path_rule *r,
+				     const char *path, size_t len)
+{
+	return r->len <= len &&
+		(r->len == len || path[r->len] == '/') &&
+		!memcmp(path, r->prefix, r->len);
+}
+
+static bool match_hide_prefix_rcu(const char *norm_path, size_t len)
+{
+	struct path_rule *r;
+	bool matched = false;
+	u32 hash = PATH_HASH_INIT;
+	size_t i;
+
+	/* Config accepts only absolute prefixes. Keep relative paths unchanged. */
+	if (!norm_path || !len || norm_path[0] != '/')
+		return false;
+
+	rcu_read_lock();
+	/* Tiny tables are faster without hashing. Both indexes are updated
+	 * under cfg_mutex, with the count published after the two link changes. */
+	if (smp_load_acquire(&hide_count) <= PATH_RULE_LINEAR_MAX) {
+		list_for_each_entry_rcu(r, &hide_list, list) {
+			if (path_rule_matches(r, norm_path, len)) {
+				matched = true;
+				break;
+			}
+		}
+		goto out;
+	}
+
+	/* A matching rule must end at slash or NUL. Incremental hashing visits
+	 * every such prefix without rehashing a path from the beginning. */
+	for (i = 0; i <= len; i++) {
+		if (i > 1 && (i == len || norm_path[i] == '/')) {
+			hlist_for_each_entry_rcu(r, &hide_buckets[path_rule_bucket(hash)],
+						 hash_node) {
+				if (r->hash == hash && r->len == i &&
+				    path_rule_matches(r, norm_path, len)) {
+					matched = true;
+					goto out;
+				}
+			}
+		}
+		if (i == len)
+			break;
+		hash = path_hash_step(hash, (unsigned char)norm_path[i]);
+	}
+out:
+	rcu_read_unlock();
+	return matched;
+}
+
+static int normalize_rule(const char *raw, char **result, size_t *len)
+{
+	char *norm;
+
+	if (!raw || raw[0] != '/')
+		return -EINVAL;
+	if (strnlen(raw, MAX_PATH_CHECK) >= MAX_PATH_CHECK)
+		return -ENAMETOOLONG;
+	norm = kmalloc(MAX_PATH_CHECK, GFP_KERNEL);
+	if (!norm)
+		return -ENOMEM;
+	*len = normalize_path_inplace(raw, norm, MAX_PATH_CHECK);
+	if (*len <= 1 || *len >= MAX_PATH_CHECK) {
+		kfree(norm);
+		return -EINVAL;
+	}
+	*result = norm;
+	return 0;
+}
+
+static int add_hide_rule_locked(const char *raw_prefix)
+{
+	struct path_rule *r, *new_rule;
+	char *norm;
+	size_t len;
+	int ret;
+
+	ret = normalize_rule(raw_prefix, &norm, &len);
+	if (ret)
+		return ret;
+	if (hide_count >= MAX_RULES_COUNT) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	list_for_each_entry(r, &hide_list, list) {
+		if (r->len == len && !memcmp(r->prefix, norm, len)) {
+			ret = -EEXIST;
+			goto out;
+		}
+	}
+	new_rule = kzalloc(sizeof(*new_rule) + len + 1, GFP_KERNEL);
+	if (!new_rule) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	memcpy(new_rule->prefix, norm, len + 1);
+	new_rule->len = len;
+	new_rule->hash = path_prefix_hash(norm, len);
+	hlist_add_head_rcu(&new_rule->hash_node,
+			   &hide_buckets[path_rule_bucket(new_rule->hash)]);
+	list_add_tail_rcu(&new_rule->list, &hide_list);
+	smp_store_release(&hide_count, hide_count + 1);
+	ret = 0;
+out:
+	kfree(norm);
+	return ret;
+}
+
+static int del_hide_rule_locked(const char *raw_prefix)
+{
+	struct path_rule *r;
+	char *norm;
+	size_t len;
+	int ret;
+
+	ret = normalize_rule(raw_prefix, &norm, &len);
+	if (ret)
+		return ret;
+	ret = -ENOENT;
+	list_for_each_entry(r, &hide_list, list) {
+		if (r->len == len && !memcmp(r->prefix, norm, len)) {
+			hlist_del_rcu(&r->hash_node);
+			list_del_rcu(&r->list);
+			smp_store_release(&hide_count, hide_count - 1);
+			kfree_rcu(r, rcu);
+			ret = 0;
+			break;
+		}
+	}
+	kfree(norm);
+	return ret;
+}
+
+static void clear_hide_rules_locked(void)
+{
+	struct path_rule *r, *tmp;
+
+	list_for_each_entry_safe(r, tmp, &hide_list, list) {
+		hlist_del_rcu(&r->hash_node);
+		list_del_rcu(&r->list);
+		kfree_rcu(r, rcu);
+	}
+	smp_store_release(&hide_count, 0);
 }
 
 /* Normalize only the three selected errors; leave every other result intact. */
@@ -595,12 +836,56 @@ static void clear_exempt_uids_locked(void)
 	publish_exempt_staging_locked();
 }
 
+static bool custom_paths_ready(void)
+{
+	return smp_load_acquire(&probe_init_done) &&
+		READ_ONCE(registration_complete) && READ_ONCE(custom_path_registered);
+}
+
+static bool should_apply_custom_path(void)
+{
+	return smp_load_acquire(&hide_count) > 0 &&
+		custom_paths_ready() && is_target_process();
+}
+
+static int getname_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	return should_apply_custom_path() ? 0 : 1;
+}
+
+static int getname_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	struct filename *fname = (struct filename *)regs->regs[0];
+	char *norm_buf = (char *)ri->data;
+	size_t len;
+
+	/* Recheck the live enable/UID/rule policy at return, as with errno probes. */
+	if (!should_apply_custom_path() || IS_ERR_OR_NULL(fname) ||
+	    !fname->name || fname->name[0] != '/')
+		return 0;
+
+	len = normalize_path_inplace(fname->name, norm_buf, MAX_PATH_CHECK);
+	if (match_hide_prefix_rcu(norm_buf, len)) {
+		/* Preserve the v3.5.3 absolute-string masking behavior. */
+		char *writable = (char *)fname->name;
+
+		if (writable[0] != '\0' && writable[1] != '\0') {
+			writable[0] = '/';
+			writable[1] = 0x7f;
+			writable[2] = '\0';
+			atomic64_inc(&stat_getname_masked);
+		}
+	}
+	return 0;
+}
+
 /* ---------------- /proc/path_shield 控制接口 ---------------- */
 
 static struct proc_dir_entry *proc_entry = NULL;
 
 static int path_shield_proc_show(struct seq_file *m, void *v)
 {
+	struct path_rule *r;
 	struct exempt_bitmap *bm;
 	unsigned long bit;
 	u32 shown = 0, total_ex = 0;
@@ -612,7 +897,17 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	bool ready = smp_load_acquire(&probe_init_done);
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v4.0.1 ===\npolicy: errno_only\nerrno_mask: EACCES EPERM ENOTDIR\n");
+	seq_puts(m, "=== path_shield LKM v4.0.3 ===\npolicy: errno_and_custom_paths\nerrno_mask: EACCES EPERM ENOTDIR\n");
+	seq_printf(m, "custom_path_state: %s\n",
+		   !ready ? "PENDING" : READ_ONCE(custom_path_registered) ? "ACTIVE" : "UNAVAILABLE");
+	seq_printf(m, "custom_path_probe: getname_flags errno=%d nmissed=%d entry_nmissed=%lu\n",
+		   READ_ONCE(custom_path_reg_error),
+		   READ_ONCE(custom_path_registered) ? READ_ONCE(custom_path_probe.nmissed) : 0,
+		   READ_ONCE(custom_path_registered) ? READ_ONCE(custom_path_probe.kp.nmissed) : 0UL);
+	seq_printf(m, "rule_limit:      %u (max_path=%u)\n", MAX_RULES_COUNT, MAX_PATH_CHECK - 1);
+	seq_printf(m, "custom_paths_enabled: %d\n", custom_paths_ready() &&
+		   READ_ONCE(enabled) && smp_load_acquire(&hide_count) > 0);
+	seq_printf(m, "getname_masked: %lld\n", (long long)atomic64_read(&stat_getname_masked));
 	seq_printf(m, "compat_enabled:  %d\n", IS_ENABLED(CONFIG_COMPAT));
 	seq_printf(m, "sdk_sandbox_inherit: %d\n", READ_ONCE(inherit_sdk_sandbox));
 	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled));
@@ -671,6 +966,12 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 			   attempted ? READ_ONCE(mp->reg_error) : 0);
 	}
 
+	mutex_lock(&cfg_mutex);
+	seq_printf(m, "\n[hide_prefixes (%d)]\n", hide_count);
+	list_for_each_entry(r, &hide_list, list)
+		seq_printf(m, "  %s\n", r->prefix);
+	mutex_unlock(&cfg_mutex);
+
 	rcu_read_lock();
 	bm = rcu_dereference(active_exempt);
 	total_ex = bm ? bm->count : 0;
@@ -693,6 +994,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	seq_puts(m, "\n[commands]\n"
 		    "  enable <0|1>          global_eacces <0|1>\n"
 		    "  uid_mode <0|1|2>     uid_range <min> <max>\n"
+		    "  add </path/prefix>   del </path/prefix>   clear\n"
 		    "  exempt <uid>         unexempt <uid>        clear_exempt\n"
 		    "  exempt_begin         exempt_add_csv <csv>  exempt_commit\n"
 		    "  reset_stats\n");
@@ -784,11 +1086,24 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 		}
 		WRITE_ONCE(min_uid, lo);
 		WRITE_ONCE(max_uid, hi);
-	} else if (strcmp(cmd, "add") == 0 || strcmp(cmd, "del") == 0) {
-		ret = -EOPNOTSUPP;
+	} else if (strcmp(cmd, "add") == 0 && arg) {
+		if (!custom_paths_ready()) {
+			ret = -EOPNOTSUPP;
+			goto out_free;
+		}
+		mutex_lock(&cfg_mutex);
+		ret = add_hide_rule_locked(arg);
+		mutex_unlock(&cfg_mutex);
+		if (ret == -EEXIST)
+			ret = 0;
+	} else if (strcmp(cmd, "del") == 0 && arg) {
+		mutex_lock(&cfg_mutex);
+		ret = del_hide_rule_locked(arg);
+		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "clear") == 0) {
-		/* Legacy configuration reload; there are no path masking rules. */
-		ret = 0;
+		mutex_lock(&cfg_mutex);
+		clear_hide_rules_locked();
+		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "exempt") == 0 && arg) {
 		if (kstrtouint(arg, 10, &uid_val)) {
 			ret = -EINVAL;
@@ -834,6 +1149,7 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 		atomic64_set(&stat_eacces_rewritten, 0);
 		atomic64_set(&stat_eperm_rewritten, 0);
 		atomic64_set(&stat_enotdir_rewritten, 0);
+		atomic64_set(&stat_getname_masked, 0);
 		atomic64_set(&stat_fd_scope_skipped, 0);
 	} else {
 		ret = -EINVAL;
@@ -857,6 +1173,10 @@ static void unregister_probes(void)
 	int i;
 
 	smp_store_release(&probe_init_done, false);
+	if (READ_ONCE(custom_path_registered)) {
+		unregister_kretprobe(&custom_path_probe);
+		WRITE_ONCE(custom_path_registered, false);
+	}
 	for (i = ARRAY_SIZE(probes) - 1; i >= 0; i--) {
 		if (probes[i].registered) {
 			unregister_kretprobe(&probes[i].rp);
@@ -870,6 +1190,7 @@ static int __init path_shield_init(void)
 	unsigned int expected = 0, active = 0;
 	int i, j, ret;
 
+	BUILD_BUG_ON(MAX_PATH_CHECK > KRETPROBE_MAX_DATA_SIZE);
 	BUILD_BUG_ON(sizeof(struct fd_probe_data) > KRETPROBE_MAX_DATA_SIZE);
 	for (i = 0; i < ARRAY_SIZE(probes); i++) {
 		struct managed_probe *mp = &probes[i];
@@ -913,6 +1234,19 @@ static int __init path_shield_init(void)
 		unregister_probes();
 		return -ENODEV;
 	}
+	/* Rule support is optional. A failed getname probe must not disable the
+	 * original errno profile when no custom rules are requested. */
+	custom_path_probe.kp.symbol_name = "getname_flags";
+	custom_path_probe.maxactive = KRETPROBE_MAXACT_LO;
+	custom_path_probe.data_size = MAX_PATH_CHECK;
+	custom_path_probe.entry_handler = getname_entry_handler;
+	custom_path_probe.handler = getname_ret_handler;
+	ret = register_kretprobe(&custom_path_probe);
+	WRITE_ONCE(custom_path_reg_error, ret);
+	WRITE_ONCE(custom_path_registered, ret == 0);
+	if (ret)
+		pr_warn(MODULE_TAG ": optional getname_flags registration failed: %d\n", ret);
+
 	proc_entry = proc_create(PROC_ENTRY_NAME, 0600, NULL, &path_shield_proc_ops);
 	if (!proc_entry) {
 		unregister_probes();
@@ -925,8 +1259,8 @@ static int __init path_shield_init(void)
 	if (active != expected)
 		pr_warn(MODULE_TAG ": DEGRADED: %u/%u probes registered; disabled; inspect /proc/%s\n",
 			active, expected, PROC_ENTRY_NAME);
-	pr_info(MODULE_TAG ": v4.0.1 loaded: %u/%u applicable gates, errno_only\n",
-		active, expected);
+	pr_info(MODULE_TAG ": v4.0.3 loaded: %u/%u applicable errno gates, custom path provider=%d\n",
+		active, expected, READ_ONCE(custom_path_registered));
 	return 0;
 }
 
@@ -940,15 +1274,16 @@ static void __exit path_shield_exit(void)
 	}
 	unregister_probes();
 	mutex_lock(&cfg_mutex);
+	clear_hide_rules_locked();
 	clear_exempt_uids_locked();
 	mutex_unlock(&cfg_mutex);
 	synchronize_rcu();
-	pr_info(MODULE_TAG ": v4.0.1 unloaded\n");
+	pr_info(MODULE_TAG ": v4.0.3 unloaded\n");
 }
 
 module_init(path_shield_init);
 module_exit(path_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
-MODULE_DESCRIPTION("Android GKI 6.6 filesystem syscall EACCES/EPERM/ENOTDIR errno normalization");
-MODULE_VERSION("4.0.1");
+MODULE_DESCRIPTION("Android GKI 6.6 filesystem errno normalization and optional custom paths");
+MODULE_VERSION("4.0.3");

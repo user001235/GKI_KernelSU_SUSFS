@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# action.sh (v4.0.1) - 失败保护热重载（含系统应用位图刷新）
+# action.sh (v4.0.3) - 失败保护热重载（含系统应用位图刷新）
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/rules.conf"
@@ -14,7 +14,7 @@ FAIL_CNT=0
 FINAL_ENABLE="1"
 
 write_proc() {
-    if ! err=$(echo "$1" 2>&1 > "$PROC"); then
+    if ! err=$(printf '%s\n' "$1" 2>&1 > "$PROC"); then
         echo "[!] 写入失败 [$1]: $err"
         FAIL_CNT=$((FAIL_CNT + 1))
         return 1
@@ -23,9 +23,9 @@ write_proc() {
 }
 
 write_proc "enable 0" || exit 1
-if ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
+if ! "$BB" grep -q '^policy: errno_and_custom_paths$' "$PROC" ||
    ! "$BB" grep -q '^errno_mask: EACCES EPERM ENOTDIR$' "$PROC"; then
-    echo "[!] 当前仍是旧版 KO，请重启加载 v4.0.1。"
+    echo "[!] 当前仍是旧版 KO，请重启加载 v4.0.3。"
     exit 1
 fi
 if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
@@ -34,13 +34,15 @@ if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
     exit 1
 fi
 
+write_proc "clear" || exit 1
+
 if [ -f "$CONF" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
-        trimmed=$(echo "$line" | "$BB" tr -d '\r' | "$BB" sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        trimmed=$(printf '%s\n' "$line" | "$BB" tr -d '\r' | "$BB" sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         [ -z "$trimmed" ] && continue
         case "$trimmed" in
             \#*|exempt_system_apps\ *|exempt_pkg\ *|exempt\ *) continue ;;
-            include_eperm\ *|include_enotdir\ *|add\ *|del\ *|clear)
+            include_eperm\ *|include_enotdir\ *)
                 echo "[!] 忽略旧版规则: $trimmed"
                 ;;
             enable\ *)
