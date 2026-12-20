@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * path_shield.c (v3.4.2 Final - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT + O(1) AppID 位图版)
+ * path_shield.c (v3.5.0 - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT + O(1) AppID 位图版)
  * Target: Android GKI 6.6 (arm64, Clang/LLVM, kCFI, 无受保护符号依赖)
  *
  * 设计理念：
  * 1. 17 个 VFS/LSM 文件系统权限总闸门：统一将命中 UID 范围进程的 -EACCES（可选 -EPERM）
  *    改写为 -ENOENT，覆盖全部文件系统操作且不误伤网络/内存/Binder。
- * 2. 8 个核心路径系统调用 ENOTDIR 闸门（默认开启，可在 rules.conf 通过 include_enotdir 开关）：
+ * 2. 31 个核心路径系统调用 ENOTDIR 闸门（默认开启，可在 rules.conf 通过 include_enotdir 开关）：
  *    当 App 往目标路径后拼 "/x" 触发 -ENOTDIR 时，统一改写为 -ENOENT，堵死“文件/目录类型反推”。
  * 3. 可选 getname_flags 前置隐藏：仅在配置了自定义 add 前缀时启用，零 fd 泄露。
  */
@@ -109,33 +109,7 @@ static DEFINE_MUTEX(cfg_mutex);
 
 static int hide_count = 0;
 
-/* ---------------- 动态符号探测（register_kprobe 技巧） ---------------- */
-
-typedef unsigned long (*kallsyms_lookup_name_t)(const char *name);
-static kallsyms_lookup_name_t ksym_lookup = NULL;
-
-static int resolve_kallsyms_lookup_name(void)
-{
-	struct kprobe kp = {
-		.symbol_name = "kallsyms_lookup_name",
-	};
-	int ret;
-
-	ret = register_kprobe(&kp);
-	if (ret < 0)
-		return ret;
-
-	ksym_lookup = (kallsyms_lookup_name_t)kp.addr;
-	unregister_kprobe(&kp);
-	return ksym_lookup ? 0 : -ENOENT;
-}
-
-static bool symbol_exists(const char *name)
-{
-	if (!ksym_lookup)
-		return true;
-	return ksym_lookup(name) != 0;
-}
+static bool stage_invalid;
 
 /* ---------------- 路径规范化（仅用于可选自定义前缀隐藏，无堆分配） ---------------- */
 
@@ -170,6 +144,11 @@ static size_t normalize_path_inplace(const char *src, char *dst, size_t dst_size
 		}
 	}
 
+	if (src[si] && di == dst_size - 1) {
+		dst[di] = '\0';
+		return di;
+	}
+
 	while (di > 1 && dst[di - 1] == '/')
 		di--;
 
@@ -179,9 +158,8 @@ static size_t normalize_path_inplace(const char *src, char *dst, size_t dst_size
 
 /* ---------------- UID 过滤与豁免判断 ---------------- */
 
-static __always_inline bool is_uid_exempt_rcu(u32 uid)
+static __always_inline bool is_appid_exempt_rcu(u32 app_id)
 {
-	u32 app_id = uid % AID_USER_OFFSET;
 	struct exempt_bitmap *bm;
 	bool found = false;
 
@@ -214,13 +192,13 @@ static __always_inline bool is_target_process(void)
 	if (uid == 0)
 		return false;
 
-	if (unlikely(is_uid_exempt_rcu(uid)))
+	app_id = uid % AID_USER_OFFSET;
+	if (unlikely(is_appid_exempt_rcu(app_id)))
 		return false;
 
 	switch (READ_ONCE(uid_mode)) {
 	case 0:
-		app_id = uid % 100000;
-		return app_id >= 10000;
+		return app_id >= AID_APP_START;
 	case 1: {
 		u32 lo = READ_ONCE(min_uid);
 		u32 hi = READ_ONCE(max_uid);
@@ -234,7 +212,7 @@ static __always_inline bool is_target_process(void)
 	case 2:
 		return true;
 	default:
-		return (uid % 100000) >= 10000;
+		return app_id >= AID_APP_START;
 	}
 }
 
@@ -335,7 +313,8 @@ static int getname_entry_handler(struct kretprobe_instance *ri, struct pt_regs *
 static int getname_ret_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct filename *fname = (struct filename *)get_arm64_ret(regs);
-	char norm_buf[MAX_PATH_CHECK];
+	/* One byte of look-ahead distinguishes an exact prefix from a truncated name. */
+	char norm_buf[MAX_PATH_CHECK + 1];
 
 	if (IS_ERR_OR_NULL(fname) || !fname->name)
 		return 0;
@@ -433,7 +412,7 @@ static struct managed_probe probes[] = {
 static int add_hide_rule_locked(const char *raw_prefix)
 {
 	struct path_rule *r, *new_rule;
-	char norm[MAX_PATH_CHECK];
+	char norm[MAX_PATH_CHECK + 1];
 	size_t len;
 
 	if (!raw_prefix || raw_prefix[0] != '/')
@@ -467,13 +446,15 @@ static int add_hide_rule_locked(const char *raw_prefix)
 static int del_hide_rule_locked(const char *raw_prefix)
 {
 	struct path_rule *r;
-	char norm[MAX_PATH_CHECK];
+	char norm[MAX_PATH_CHECK + 1];
 	size_t len;
 
 	if (!raw_prefix)
 		return -EINVAL;
 
 	len = normalize_path_inplace(raw_prefix, norm, sizeof(norm));
+	if (len >= MAX_PATH_CHECK)
+		return -ENAMETOOLONG;
 	list_for_each_entry(r, &hide_list, list) {
 		if (r->len == len && strncmp(r->prefix, norm, len) == 0) {
 			list_del_rcu(&r->list);
@@ -501,6 +482,10 @@ static void publish_exempt_staging_locked(void)
 	struct exempt_bitmap *cur, *next;
 
 	cur = rcu_dereference_protected(active_exempt, lockdep_is_held(&cfg_mutex));
+	/* Avoid a grace period when a package event leaves the bitmap unchanged. */
+	if (cur->count == exempt_staging.count &&
+	    !memcmp(cur->bits, exempt_staging.bits, sizeof(cur->bits)))
+		return;
 	next = (cur == &exempt_tables[0]) ? &exempt_tables[1] : &exempt_tables[0];
 
 	bitmap_copy(next->bits, exempt_staging.bits, APPID_BITMAP_BITS);
@@ -615,7 +600,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	u32 shown = 0, total_ex = 0;
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v3.4.2 Final (VFS/LSM + ENOTDIR + AppID Bitmap) ===\n");
+	seq_puts(m, "=== path_shield LKM v3.5.0 (VFS/LSM + ENOTDIR + AppID Bitmap) ===\n");
 	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled) ? 1 : 0);
 	seq_printf(m, "global_eacces:   %d\n", READ_ONCE(global_eacces) ? 1 : 0);
 	seq_printf(m, "include_eperm:   %d\n", READ_ONCE(include_eperm) ? 1 : 0);
@@ -765,7 +750,7 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 	} else if (strcmp(cmd, "uid_range") == 0 && arg) {
 		unsigned int lo = 0, hi = 0;
 
-		if (sscanf(arg, "%u %u", &lo, &hi) != 2) {
+		if (sscanf(arg, "%u %u", &lo, &hi) != 2 || (hi && hi < lo)) {
 			ret = -EINVAL;
 			goto out_free;
 		}
@@ -810,14 +795,21 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 	} else if (strcmp(cmd, "exempt_begin") == 0) {
 		mutex_lock(&cfg_mutex);
 		exempt_begin_locked();
+		stage_invalid = false;
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "exempt_add_csv") == 0 && arg) {
 		mutex_lock(&cfg_mutex);
 		ret = exempt_stage_csv_locked(arg);
+		if (ret)
+			stage_invalid = true;
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "exempt_commit") == 0) {
 		mutex_lock(&cfg_mutex);
-		publish_exempt_staging_locked();
+		if (stage_invalid || (arg && (kstrtouint(arg, 10, &uid_val) ||
+		    uid_val != exempt_staging.count)))
+			ret = -EINVAL;
+		else
+			publish_exempt_staging_locked();
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "reset_stats") == 0) {
 		atomic64_set(&stat_eacces_rewritten, 0);
@@ -846,8 +838,6 @@ static int __init path_shield_init(void)
 {
 	int i, ret, active_cnt = 0;
 
-	resolve_kallsyms_lookup_name();
-
 	proc_entry = proc_create(PROC_ENTRY_NAME, 0600, NULL, &path_shield_proc_ops);
 	if (!proc_entry) {
 		pr_err(MODULE_TAG ": failed to create /proc/%s\n", PROC_ENTRY_NAME);
@@ -855,17 +845,7 @@ static int __init path_shield_init(void)
 	}
 
 	for (i = 0; i < ARRAY_SIZE(probes); i++) {
-		if (!symbol_exists(probes[i].sym)) {
-			if (probes[i].required) {
-				pr_err(MODULE_TAG ": required symbol %s missing, aborting load\n",
-				       probes[i].sym);
-				goto err_unwind;
-			}
-			pr_info(MODULE_TAG ": symbol %s not present (possibly LTO-inlined), skipping\n",
-				probes[i].sym);
-			continue;
-		}
-
+		/* register_kretprobe resolves the symbol and reports any failure. */
 		memset(&probes[i].rp, 0, sizeof(probes[i].rp));
 		probes[i].rp.kp.symbol_name = probes[i].sym;
 		probes[i].rp.maxactive = probes[i].high_freq ? KRETPROBE_MAXACT_HI : KRETPROBE_MAXACT_LO;
@@ -907,7 +887,7 @@ static int __init path_shield_init(void)
 		goto err_unwind;
 	}
 
-	pr_info(MODULE_TAG ": v3.4.2 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
+	pr_info(MODULE_TAG ": v3.5.0 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
 		active_cnt, ARRAY_SIZE(probes),
 		enabled ? 1 : 0, global_eacces ? 1 : 0, include_enotdir ? 1 : 0, uid_mode);
 	return 0;
@@ -923,6 +903,9 @@ err_unwind:
 		proc_remove(proc_entry);
 		proc_entry = NULL;
 	}
+	mutex_lock(&cfg_mutex);
+	clear_hide_rules_locked();
+	mutex_unlock(&cfg_mutex);
 	return -ENODEV;
 }
 
@@ -949,7 +932,7 @@ static void __exit path_shield_exit(void)
 
 	synchronize_rcu();
 
-	pr_info(MODULE_TAG ": v3.4.2 unloaded cleanly\n");
+	pr_info(MODULE_TAG ": v3.5.0 unloaded cleanly\n");
 }
 
 module_init(path_shield_init);
@@ -957,5 +940,5 @@ module_exit(path_shield_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
-MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.4 AppID Bitmap");
-MODULE_VERSION("3.4.2");
+MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.5 AppID Bitmap");
+MODULE_VERSION("3.5.0");

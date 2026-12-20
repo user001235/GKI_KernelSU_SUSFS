@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# POSIX CPU Clock Shield v1.1.2 - KernelSU post-fs-data loader (严格失败保护)
+# POSIX CPU Clock Shield v1.2.0 - KernelSU post-fs-data loader (严格失败保护)
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 KO="$MODDIR/ko/cpuclock_shield.ko"
@@ -46,9 +46,9 @@ fi
 # 仅当 cache 同步明确成功时才按 config.conf 启用；否则强制保持 enabled=0 待 service.sh 拉取实时 PMS 列表
 if [ -d "$PARAM_DIR" ]; then
     if sh "$MODDIR/sync_exempt.sh" cache; then
-        printf '%s\n' "$ENABLED" > "$PARAM_DIR/enabled" 2>/dev/null || true
+        printf '%s\n' "$ENABLED" > "$PARAM_DIR/enabled" 2>/dev/null || exit 1
     else
         log_i "cache sync unavailable/failed; keeping enabled=0 until service.sh live sync succeeds"
-        printf '0\n' > "$PARAM_DIR/enabled" 2>/dev/null || true
+        printf '0\n' > "$PARAM_DIR/enabled" 2>/dev/null || exit 1
     fi
 fi

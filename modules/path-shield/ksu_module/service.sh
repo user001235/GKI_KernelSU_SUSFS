@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v3.4.2) - 零空窗 + 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v3.5.0) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -105,11 +105,7 @@ fi
 
 log "INFO: config applied cleanly (0 errors), enable=$FINAL_ENABLE"
 
-if [ -r "$PIDFILE" ]; then
-    OLD_PID=$("$BB" cat "$PIDFILE" 2>/dev/null)
-    [ -n "$OLD_PID" ] && "$BB" kill "$OLD_PID" 2>/dev/null || true
-fi
-"$BB" inotifyd "$MODDIR/watcher_cb.sh" /data/system:wy >/dev/null 2>&1 &
-echo "$!" > "$PIDFILE"
-log "INFO: started inotifyd watcher on /data/system (pid=$!)"
+. "$MODDIR/watcher_lib.sh" || exit 1
+start_watcher || { log "ERROR: watcher startup failed"; exit 1; }
+log "inotifyd active (pid=$child)"
 exit 0

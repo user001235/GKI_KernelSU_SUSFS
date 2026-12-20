@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU post-fs-data.sh (v1.6.2): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
+# KernelSU post-fs-data.sh (v1.7.0): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 KO="$MODDIR/kgsl_shadow_iso.ko"
@@ -14,7 +14,7 @@ log() {
 }
 
 : > "$LOGFILE"
-log "post-fs-data start (v1.6.2)"
+log "post-fs-data start (v1.7.0)"
 
 KVER=$("$BB" uname -r 2>/dev/null)
 IS_66=0
@@ -71,9 +71,9 @@ fi
 
 if [ -w "$CTL" ]; then
     if sh "$MODDIR/sync_exempt.sh" cache; then
-        "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || true
+        "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || exit 1
     else
         log "cache sync unavailable/failed; keeping enabled=0 until service.sh live sync succeeds"
-        "$BB" printf 'enable 0\n' > "$CTL" 2>/dev/null || true
+        "$BB" printf 'enable 0\n' > "$CTL" 2>/dev/null || exit 1
     fi
 fi

@@ -1,0 +1,239 @@
+"""Host regressions for the three GKI modules. No device, root or network needed."""
+from pathlib import Path
+import os, re, shutil, subprocess as sp, tempfile, time
+
+ROOT = Path(__file__).resolve().parents[1]
+def run(*args, **kw):
+    return sp.run(args, check=True, **kw)
+
+def put(p, text):
+    p.write_text(text)
+    p.chmod(0o755)
+
+def check_sync(src, tmp):
+    cpu = src.name == 'cpuclock-shield'
+    kg = src.name == 'kgsl-shadow-iso'
+    d = tmp / src.name
+    shutil.copytree(src / 'ksu_module', d)
+    (d/'logs').mkdir(exist_ok=True)
+    bb = d / 'bb'
+    put(bb, """#!/bin/sh
+case "$1" in
+sleep) exec sleep 0.03 ;;
+flock) if [ "$2" = --help ]; then echo 'Usage: flock'; exit; fi ;;
+esac
+exec "$@"
+""")
+    put(d/'cmd', '#!/bin/sh\ncat "$INPUT"\n')
+    pkg = d/'list'
+    pkg.write_text("com.test 112345 x\ncom.example 12346 x\n")
+    ctl = d/'ctl'
+    ctl.touch()
+    (d/'exempt_uids').touch()
+    status = d/'status'
+    status.write_text("mode: all_untrusted (0)\nenabled: 1\n")
+    inp = d/'input'
+    env = dict(os.environ, PATH=str(d)+':'+os.environ['PATH'], BB=str(bb),
+               INPUT=str(inp), PARAM_DIR=str(d), PROC=str(ctl), CTL=str(ctl),
+               STATUS=str(status), PKG_LIST=str(pkg), PKG_LIST_FILE=str(pkg))
+    def sync(ok=True, mode='live'):
+        result = sp.run(['sh',d/'sync_exempt.sh',mode],env=env)
+        assert (result.returncode == 0) == ok, (src, mode, result)
+    target = d/'exempt_uids' if cpu else ctl
+    cache = d/'logs/sys_appids.cache'
+    for n in [1,199,200,201,401,1000]:
+        inp.write_text(''.join(f'package:x{i} uid:{10000+i},{110000+i}\n' for i in range(n))+
+                       'package:outside uid:9999,20000\n')
+        (d/'exempt_count').write_text(str(n)+'\n')
+        sync()
+        if not kg:
+            assert target.read_text().strip() == ('commit ' if cpu else 'exempt_commit ')+str(n)
+        else:
+            assert target.read_text().strip() == 'mode all_untrusted'
+        if kg or cpu:
+            assert len(cache.read_text().splitlines()) == n
+    old = target.read_bytes()
+    inp.write_text('invalid\n')
+    sync(False)
+    assert old == target.read_bytes()
+    if kg or cpu:
+        sync(mode='cache')
+        before = cache.read_bytes()
+        inp.write_text('package:changed uid:10000\n')
+        if cpu:
+            sync(False)
+        else:
+            sync_failed_write(d,env)
+        assert before == cache.read_bytes()
+        cache.write_text('12345\ncorrupt\n')
+        sync(False,mode='cache')
+    if kg:
+        (d/'config.conf').write_text('MODE=whitelist\nTARGET_PACKAGES="com.test com.example"\n')
+        sync()
+        assert 'rules=2,' in (d/'logs/boot.log').read_text().splitlines()[-1]
+    # Hold the query open so a second change arrives after the snapshot.
+    put(d/'sync_exempt.sh', '''#!/bin/sh
+echo pass >> "$INPUT.calls"
+sleep 0.20
+''')
+    def event(name):
+        run('sh',d/'watcher_cb.sh','y','/data/system',name,env=env)
+    def wait_calls(n):
+        for _ in range(150):
+            calls=d/'input.calls'
+            if calls.exists() and len(calls.read_text().splitlines())>=n:
+                return
+            time.sleep(0.02)
+        raise AssertionError(('lost package event',d,n))
+    event('other')
+    assert not (d/'input.calls').exists()
+    event('packages.list')
+    wait_calls(1)
+    event('packages.list')
+    wait_calls(2)
+    time.sleep(0.25)
+    print(src.name,'sync and watcher PASS')
+
+def sync_failed_write(d,env):
+    assert sp.run(['sh',d/'sync_exempt.sh','live'],env=dict(env,CTL='/dev/full'),stderr=sp.DEVNULL).returncode != 0
+
+def check_c(tmp):
+    def read(folder):
+        return next((ROOT/folder/'src').glob('*.c')).read_text()
+    path,kg,cpu=map(read,['path-shield','kgsl-shadow-iso','cpuclock-shield'])
+    def extract(s,a,b):
+        return s[s.index(a):s.index(b,s.index(a))]
+    def define(s,name):
+        return re.search('^#define '+name+r'\s+.*$',s,re.M)[0]+'\n'
+    code = r'''
+#include <stdint.h>
+#include <stdbool.h>
+#include <assert.h>
+#include <string.h>
+#include <sys/types.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+#define READ_ONCE(x) (x)
+#define CPUCLOCK_MAX 3
+#define PAGE_SIZE 4096
+#define PAGE_SHIFT 12
+#define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
+struct page { u8 bytes[PAGE_SIZE]; };
+#define page_address(p) ((p)->bytes)
+static unsigned long shadow_size=32768;
+'''
+    code+=define(cpu,'BOGUS_CPUCLOCK')
+    for name in ('KGSL_MEMSTORE_SLOT_SIZE','KGSL_MAX_SHADOW_PAGES','KGSL_CTX_BITS'):
+        code+=define(kg,name)
+    code+='''
+struct kgsl_mm_shadow { struct page *pages[KGSL_MAX_SHADOW_PAGES]; };
+struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
+'''
+    code+=extract(path,'static size_t normalize_path_inplace','/* ---------------- UID')
+    code+=extract(kg,'static bool sync_single_slot_locked','/* All membership')
+    code+=r'''
+#include <stdlib.h>
+#include <errno.h>
+#include <ctype.h>
+#include <limits.h>
+#define AID_USER_OFFSET 100000U
+#define AID_APP_START 10000U
+#define AID_APP_END 19999U
+#define APPID_BITMAP_BITS 10000U
+#define kstrdup(s,g) strdup(s)
+#define kfree free
+#define mutex_lock(l) ((void)0)
+#define mutex_unlock(l) ((void)0)
+#define bitmap_zero(x,n) memset(x,0,sizeof(x))
+#define test_bit(i,x) ((x)[(i)])
+#define __set_bit(i,x) ((x)[(i)]=1)
+static bool stage_invalid;
+struct kernel_param {int dummy;};
+struct exempt_bitmap { unsigned char bits[10000]; unsigned count; };
+static struct exempt_bitmap staging_table, active;
+static void publish_staging_locked(void) {active=staging_table;}
+static int kstrtouint(const char *s,int base,unsigned *out){
+    char *end;
+    unsigned long n=strtoul(s,&end,base);
+    if(*end || s==end || n>UINT_MAX)return -EINVAL;
+    *out=n; return 0;
+}
+static char *strim(char *s){
+    while(isspace((unsigned char)*s))s++;
+    size_t n=strlen(s);
+    while(n && isspace((unsigned char)s[n-1])) s[--n]=0;
+    return s;
+}
+#define send_cmd(s) exempt_uids_set(s,NULL)
+'''
+    code+=extract(cpu,'static int parse_csv_into_bitmap','static void publish_staging_locked')
+    code+=extract(cpu,'static int exempt_uids_set','static int exempt_uids_get')
+    code+=r'''
+struct kretprobe_instance {void *data;};
+struct pt_regs {int err;};
+#define regs_return_value(r) ((r)->err)
+#define atomic64_inc(p) (++*(p))
+static bool unloading;
+static struct fake_task { void *mm; } task, *current=&task;
+static int hits_ctx_destroy, destroy_errors;
+static bool mm_del_owned_ctx(void *mm, u32 id) { return id==24; }
+'''
+    code+=extract(kg,'struct destroy_data {','static int krp_destroy_entry')
+    code+=extract(kg,'static int krp_destroy_ret','/*\n * Ultra-lightweight')
+    code+=r'''
+int main(void) {
+    char dst[257], raw[520];
+    assert(!send_cmd("10005,110005") && active.count==1);
+    assert(!send_cmd("begin"));
+    assert(!send_cmd("+10008,10009"));
+    assert(send_cmd("commit 3") && active.bits[5] && active.count==1);
+    assert(!send_cmd("commit 2") && active.count==2 && active.bits[8]);
+    assert(!send_cmd("begin"));
+    assert(send_cmd("+10010,bad"));
+    assert(send_cmd("commit") && active.count==2 && active.bits[8]);
+    assert(!send_cmd("begin") && !send_cmd("+10001,10002,10003"));
+    assert(!send_cmd("commit") && active.count==3);
+    assert(!send_cmd("clear") && active.count==0);
+    struct destroy_data d={24};
+    struct kretprobe_instance ri={&d};
+    struct pt_regs r={-1};
+    krp_destroy_ret(&ri,&r);
+    assert(destroy_errors==1 && !hits_ctx_destroy);
+    r.err=0; krp_destroy_ret(&ri,&r);
+    assert(destroy_errors==1 && hits_ctx_destroy==1);
+    assert((uint32_t)BOGUS_CPUCLOCK == 0x80000003U);
+    assert(normalize_path_inplace("//a/./b//",dst,sizeof(dst)) == 4);
+    assert(!strcmp(dst,"/a/b"));
+    memset(raw,'a',sizeof(raw)); raw[0]='/'; raw[519]=0;
+    assert(normalize_path_inplace(raw,dst,sizeof(dst))==256);
+    raw[255]=0; assert(normalize_path_inplace(raw,dst,sizeof(dst))==255);
+    struct kgsl_mm_shadow entry = {0};
+    struct page a[8], b[8];
+    memset(a,0x7b,sizeof a); memset(b,0,sizeof b);
+    for(int i=0;i<8;i++){entry.pages[i]=&b[i];orig_shadow_pages[i]=&a[i];}
+    assert(KGSL_CTX_BITS>=819);
+    for(u32 i=0;i<819;i++){
+        assert(sync_single_slot_locked(&entry,i,false));
+        assert(!sync_single_slot_locked(&entry,i,false));
+        for(unsigned j=i*40;j<(i+1)*40;j++) assert(b[j/4096].bytes[j%4096]==0x7b);
+        assert(sync_single_slot_locked(&entry,i,true));
+    }
+    assert(!sync_single_slot_locked(&entry,819,false));
+    assert(!sync_single_slot_locked(&entry,UINT32_MAX,false));
+    for(int i=0;i<8;i++)for(int j=0;j<4096;j++)assert(!b[i].bytes[j]);
+    return 0;
+}
+'''
+    (tmp/'check.c').write_text(code)
+    run('cc','-Wall','-Werror','-fsanitize=undefined','-fno-sanitize-recover=all',tmp/'check.c','-o',tmp/'check')
+    run(tmp/'check')
+    print('clock encoding, bitmap transactions, destroy result, path bounds, 819 GPU slots PASS')
+
+if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        check_c(tmp)
+        for name in ['cpuclock-shield','kgsl-shadow-iso','path-shield']:
+            for script in (ROOT/name/'ksu_module').glob('*.sh'):
+                run('sh','-n',script)
+            check_sync(ROOT/name,tmp)

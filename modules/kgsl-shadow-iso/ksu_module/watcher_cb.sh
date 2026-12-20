@@ -1,14 +1,29 @@
 #!/system/bin/sh
-# watcher_cb.sh - inotifyd 回调：仅在 /data/system/packages.list 变更时热刷新 kgsl_shadow_iso 位图
-MODDIR="${0%/*}"
-BB="/data/adb/ksu/bin/busybox"
-LOCKDIR="$MODDIR/logs/.sync.lock"
-
-[ "$3" = "packages.list" ] || exit 0
-"$BB" mkdir "$LOCKDIR" 2>/dev/null || exit 0
+# A new event during the live query requests one more pass.
+[ "$3" = packages.list ] || exit 0
+MODDIR=${0%/*}
+BB=${BB:-/data/adb/ksu/bin/busybox}
+PENDING="$MODDIR/logs/.refresh-pending"
+: > "$PENDING" || exit 1
 (
-    "$BB" sleep 2
-    sh "$MODDIR/sync_exempt.sh" live
-    "$BB" rmdir "$LOCKDIR" 2>/dev/null || true
-) &
+    exec 9>"$MODDIR/logs/.refresh-flock" || exit 1
+    use_flock=0
+    if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+        use_flock=1
+    fi
+    while [ -f "$PENDING" ]; do
+        if [ "$use_flock" = 1 ]; then
+            "$BB" flock -n 9 || exit 0
+        fi
+        if [ -f "$PENDING" ]; then
+            "$BB" sleep 2
+            "$BB" rm -f "$PENDING" || exit 1
+            sh "$MODDIR/sync_exempt.sh" live 9>&- || {
+                "$BB" sleep 3
+                sh "$MODDIR/sync_exempt.sh" live 9>&- || exit 1
+            }
+        fi
+        [ "$use_flock" = 0 ] || "$BB" flock -u 9 || exit 1
+    done
+) </dev/null >/dev/null 2>&1 &
 exit 0

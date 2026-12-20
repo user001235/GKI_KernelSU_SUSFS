@@ -27,21 +27,15 @@ EXEMPT_SYSTEM_APPS=1
 
 # 1. 实时查询 cmd package list packages -s -U 并原子同步内核位图
 if sh "$MODDIR/sync_exempt.sh" live; then
-    printf '%s\n' "$ENABLED" > "$PARAM_DIR/enabled" 2>/dev/null || true
+    printf '%s\n' "$ENABLED" > "$PARAM_DIR/enabled" 2>/dev/null || exit 1
 else
     log_i "ERROR: live sync failed; keeping enabled=0 for safety"
-    printf '0\n' > "$PARAM_DIR/enabled" 2>/dev/null || true
+    printf '0\n' > "$PARAM_DIR/enabled" 2>/dev/null || exit 1
     exit 0
 fi
 
-# 2. 启动事件驱动 inotifyd 监听 /data/system 目录（仅响应 packages.list 变更，零轮询省电）
-if [ "$EXEMPT_SYSTEM_APPS" = "1" ]; then
-    if [ -r "$PIDFILE" ]; then
-        OLD_PID=$("$BB" cat "$PIDFILE" 2>/dev/null)
-        [ -n "$OLD_PID" ] && "$BB" kill "$OLD_PID" 2>/dev/null || true
-    fi
-    "$BB" inotifyd "$MODDIR/watcher_cb.sh" /data/system:wy >/dev/null 2>&1 &
-    echo "$!" > "$PIDFILE"
-    log_i "started inotifyd watcher on /data/system (pid=$!)"
-fi
+. "$MODDIR/watcher_lib.sh" || exit 1
+[ "$EXEMPT_SYSTEM_APPS" = 1 ] || [ -n "$EXEMPT_PKGS" ] || { stop_watcher; exit 0; }
+start_watcher || { log_i "ERROR: watcher startup failed"; exit 1; }
+log_i "inotifyd active (pid=$child)"
 exit 0

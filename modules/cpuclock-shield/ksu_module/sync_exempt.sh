@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# sync_exempt.sh (v1.1.2) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
+# sync_exempt.sh (v1.2.0) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/config.conf"
@@ -36,6 +36,18 @@ on_tx_signal() {
 }
 acquire_tx_lock() {
     local waited=0
+    # A kernel-owned lock disappears automatically on SIGKILL or reboot.
+    if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+        exec 8>"$MODDIR/logs/.tx-flock" || return 1
+        until "$BB" flock -n 8; do
+            waited=$((waited + 1))
+            [ "$waited" -lt 150 ] || return 1
+            "$BB" sleep 0.1 2>/dev/null || "$BB" sleep 1
+        done
+        trap 'cleanup_tx' EXIT
+        trap 'on_tx_signal' INT TERM HUP
+        return 0
+    fi
     while ! "$BB" mkdir "$LOCKDIR" 2>/dev/null; do
         if [ -r "$LOCKDIR/pid" ]; then
             local lpid=$("$BB" cat "$LOCKDIR/pid" 2>/dev/null)
@@ -94,7 +106,6 @@ if [ "$EXEMPT_SYSTEM_APPS" = "1" ]; then
                         }
                     }' > "$PARSED" &&
                    "$BB" sort -nu "$PARSED" > "$SYS_TMP" && [ -s "$SYS_TMP" ]; then
-                    "$BB" mv -f "$SYS_TMP" "$CACHE" || exit 1
                     SYS_OK=1
                     break
                 fi
@@ -108,24 +119,25 @@ if [ "$EXEMPT_SYSTEM_APPS" = "1" ]; then
             log_i "ERROR: cmd package list packages -s -u -U failed; aborting sync"
             exit 1
         fi
-        "$BB" cat "$CACHE" >> "$TMP_IDS" || exit 1
+        "$BB" cat "$SYS_TMP" >> "$TMP_IDS" || exit 1
     else
         if [ ! -s "$CACHE" ]; then
             log_i "WARN: sys_appids.cache missing/empty in cache mode; aborting sync"
             exit 1
         fi
-        "$BB" cat "$CACHE" >> "$TMP_IDS" || exit 1
+        "$BB" awk '!/^[0-9]+$/ || $1 < 10000 || $1 > 19999 { exit 1 }
+                {print $1}' "$CACHE" >> "$TMP_IDS" || exit 1
     fi
 fi
 
-if [ -n "$EXEMPT_PKGS" ] && [ -r "$PKG_LIST" ]; then
-    for pkg in $EXEMPT_PKGS; do
-        uid=$("$BB" awk -v p="$pkg" '$1 == p { print $2; exit }' "$PKG_LIST" 2>/dev/null)
-        if [ -n "$uid" ]; then
-            aid=$((uid % 100000))
-            [ "$aid" -ge 10000 ] && [ "$aid" -le 19999 ] && printf '%s\n' "$aid" >> "$TMP_IDS"
-        fi
-    done
+if [ -n "$EXEMPT_PKGS" ]; then
+    [ -r "$PKG_LIST" ] || exit 1
+    "$BB" awk -v wanted="$EXEMPT_PKGS" '
+        BEGIN { n=split(wanted,p,/[[:space:]]+/); for(i=1;i<=n;i++) keep[p[i]]=1 }
+        ($1 in keep) && $2 ~ /^[0-9]+$/ {
+            aid = $2 % 100000
+            if (aid >= 10000 && aid <= 19999) print aid
+        }' "$PKG_LIST" >> "$TMP_IDS" || exit 1
 fi
 
 if [ -n "$EXEMPT_UIDS" ]; then
@@ -183,8 +195,8 @@ if [ "$SYNC_OK" -eq 1 ]; then
                 CHUNKS_WRITTEN=$((CHUNKS_WRITTEN + 1))
             done < "$CHUNKS"
         fi
-        if [ "$SYNC_OK" -eq 1 ] && [ "$CHUNKS_WRITTEN" -gt 0 ]; then
-            printf 'commit\n' > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
+        if [ "$SYNC_OK" -eq 1 ] && [ "$CHUNKS_WRITTEN" -eq $(((TOTAL + 199) / 200)) ]; then
+            printf 'commit %s\n' "$TOTAL" > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
         else
             SYNC_OK=0
         fi
@@ -193,6 +205,10 @@ fi
 
 if [ "$SYNC_OK" -eq 1 ]; then
     ACTUAL_CNT=$("$BB" cat "$PARAM_DIR/exempt_count" 2>/dev/null || echo "?")
+    [ "$ACTUAL_CNT" = "$TOTAL" ] || { log_i "count mismatch: $ACTUAL_CNT/$TOTAL"; exit 1; }
+    if [ -s "$SYS_TMP" ]; then
+        "$BB" mv -f "$SYS_TMP" "$CACHE" || exit 1
+    fi
     log_i "sync($MODE) ok: exempt_count=$ACTUAL_CNT uid_min=$UID_MIN"
     exit 0
 else

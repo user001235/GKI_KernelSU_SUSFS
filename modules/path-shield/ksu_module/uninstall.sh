@@ -1,15 +1,11 @@
 #!/system/bin/sh
-# uninstall.sh (v3.4.2) - 停止 inotifyd 监听、停用拦截并安全卸载模块
+# uninstall.sh (v3.5.0) - 停止 inotifyd 监听、停用拦截并安全卸载模块
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 PROC="/proc/path_shield"
 PIDFILE="$MODDIR/logs/watcher.pid"
 
-if [ -r "$PIDFILE" ]; then
-    OLD_PID=$("$BB" cat "$PIDFILE" 2>/dev/null)
-    [ -n "$OLD_PID" ] && "$BB" kill "$OLD_PID" 2>/dev/null || true
-    "$BB" rm -f "$PIDFILE"
-fi
+. "$MODDIR/watcher_lib.sh" && stop_watcher
 
 [ -w "$PROC" ] && echo "enable 0" > "$PROC" 2>/dev/null
 

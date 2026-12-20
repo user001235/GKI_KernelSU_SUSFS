@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# sync_exempt.sh (v3.4.2) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
+# sync_exempt.sh (v3.5.0) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/rules.conf"
@@ -35,6 +35,18 @@ on_tx_signal() {
 }
 acquire_tx_lock() {
     local waited=0
+    # A kernel-owned lock disappears automatically on SIGKILL or reboot.
+    if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+        exec 8>"$MODDIR/logs/.tx-flock" || return 1
+        until "$BB" flock -n 8; do
+            waited=$((waited + 1))
+            [ "$waited" -lt 150 ] || return 1
+            "$BB" sleep 0.1 2>/dev/null || "$BB" sleep 1
+        done
+        trap 'cleanup_tx' EXIT
+        trap 'on_tx_signal' INT TERM HUP
+        return 0
+    fi
     while ! "$BB" mkdir "$LOCKDIR" 2>/dev/null; do
         if [ -r "$LOCKDIR/pid" ]; then
             local lpid=$("$BB" cat "$LOCKDIR/pid" 2>/dev/null)
@@ -168,10 +180,10 @@ if [ "$FAIL" -eq 0 ] && [ "$CNT" -gt 0 ]; then
         fi
         CHUNKS_WRITTEN=$((CHUNKS_WRITTEN + 1))
     done < "$CHUNKS"
-    [ "$CHUNKS_WRITTEN" -gt 0 ] || FAIL=1
+    [ "$CHUNKS_WRITTEN" -eq $(((CNT + 199) / 200)) ] || FAIL=1
 fi
 if [ "$FAIL" -eq 0 ]; then
-    echo "exempt_commit" > "$PROC" 2>>"$LOG" || FAIL=1
+    echo "exempt_commit $CNT" > "$PROC" 2>>"$LOG" || FAIL=1
 fi
 
 if [ "$FAIL" -eq 0 ]; then

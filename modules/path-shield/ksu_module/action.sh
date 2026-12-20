@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# action.sh (v3.4.2) - 零空窗 + 失败保护热重载（含系统应用位图刷新）
+# action.sh (v3.5.0) - 失败保护热重载（含系统应用位图刷新）
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/rules.conf"
@@ -58,7 +58,7 @@ if [ "$FAIL_CNT" -gt 0 ]; then
     exit 1
 fi
 
-write_proc "enable $FINAL_ENABLE"
+write_proc "enable $FINAL_ENABLE" || exit 1
 echo ""
 "$BB" cat "$PROC"
 echo ""

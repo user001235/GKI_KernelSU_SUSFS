@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * cpuclock_shield.c - Minimal, zero-crash-risk POSIX CPU clock side-channel shield
+ * cpuclock_shield.c - Minimal, POSIX CPU clock side-channel shield
  *
  * Target: Android GKI 6.6 (arm64, CONFIG_KPROBES=y, CONFIG_CFI_CLANG=y, CONFIG_MODVERSIONS=y)
  *
@@ -45,7 +45,7 @@
  *   - PID = 0x0fffffff (far above PID_MAX_LIMIT = 4194304)
  *   - WHICH = 3 (CPUCLOCK_MAX, fails kernel's first check immediately -> -EINVAL)
  */
-#define BOGUS_CPUCLOCK ((clockid_t)(((~(s32)0x0fffffff) << 3) | CPUCLOCK_MAX))
+#define BOGUS_CPUCLOCK ((clockid_t)(((~0x0fffffffU) << 3) | CPUCLOCK_MAX))
 
 /* Runtime-tunable parameters (root-only 0600 to prevent unprivileged probing) */
 static bool enabled = true;
@@ -70,6 +70,7 @@ static struct exempt_bitmap exempt_tables[2];
 static struct exempt_bitmap staging_table;
 static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
 static DEFINE_MUTEX(exempt_write_lock);
+static bool stage_invalid;
 
 static int parse_csv_into_bitmap(const char *csv, struct exempt_bitmap *dst)
 {
@@ -112,6 +113,10 @@ static void publish_staging_locked(void)
 
 	cur = rcu_dereference_protected(active_exempt,
 					lockdep_is_held(&exempt_write_lock));
+	/* Avoid a grace period when a package event leaves the bitmap unchanged. */
+	if (cur->count == staging_table.count &&
+	    !memcmp(cur->bits, staging_table.bits, sizeof(cur->bits)))
+		return;
 	next = (cur == &exempt_tables[0]) ? &exempt_tables[1] : &exempt_tables[0];
 
 	bitmap_copy(next->bits, staging_table.bits, APPID_BITMAP_BITS);
@@ -133,12 +138,14 @@ static int exempt_uids_set(const char *val, const struct kernel_param *kp)
 {
 	char *kbuf, *s;
 	int err = 0;
+	unsigned int expected;
 
 	mutex_lock(&exempt_write_lock);
 
 	if (!val) {
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
+		stage_invalid = false;
 		publish_staging_locked();
 		mutex_unlock(&exempt_write_lock);
 		return 0;
@@ -154,19 +161,28 @@ static int exempt_uids_set(const char *val, const struct kernel_param *kp)
 	if (!*s || strcmp(s, "clear") == 0) {
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
+		stage_invalid = false;
 		publish_staging_locked();
 	} else if (strcmp(s, "begin") == 0) {
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
-	} else if (strcmp(s, "commit") == 0) {
-		publish_staging_locked();
+		stage_invalid = false;
+	} else if (!strcmp(s, "commit") || !strncmp(s, "commit ", 7)) {
+		if (stage_invalid || (s[6] &&
+		    (kstrtouint(s + 7, 10, &expected) || expected != staging_table.count)))
+			err = -EINVAL;
+		else
+			publish_staging_locked();
 	} else if (s[0] == '+') {
 		err = parse_csv_into_bitmap(s + 1, &staging_table);
+		if (err)
+			stage_invalid = true;
 	} else {
 		/* Single-shot atomic replace */
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
 		err = parse_csv_into_bitmap(s, &staging_table);
+		stage_invalid = !!err;
 		if (!err)
 			publish_staging_locked();
 	}
@@ -273,7 +289,7 @@ static bool should_block_clock(clockid_t clk)
 	if (unlikely(!READ_ONCE(enabled)))
 		return false;
 
-	if (unlikely(!current || !in_task()))
+	if (unlikely(!in_task()))
 		return false;
 
 	if (clk >= 0)
@@ -307,7 +323,7 @@ static bool should_block_clock(clockid_t clk)
 	rcu_read_lock();
 	p = find_vpid(target_pid);
 	t = p ? pid_task(p, PIDTYPE_PID) : NULL;
-	same_group = (t != NULL && task_tgid_vnr(t) == self_tgid);
+	same_group = t && same_thread_group(current, t);
 	rcu_read_unlock();
 
 	return !same_group;
@@ -391,6 +407,22 @@ static struct shield_probe probes[] = {
 	},
 };
 
+static int active_probes_get(char *buffer, const struct kernel_param *kp)
+{
+	int i, len = 0;
+
+	for (i = 0; i < ARRAY_SIZE(probes); i++)
+		len += scnprintf(buffer + len, PAGE_SIZE - len, "%s %s\n",
+				 probes[i].kp.symbol_name,
+				 READ_ONCE(probes[i].registered) ? "ACTIVE" : "SKIPPED");
+	return len;
+}
+
+static const struct kernel_param_ops active_probes_ops = {
+	.get = active_probes_get,
+};
+module_param_cb(active_probes, &active_probes_ops, NULL, 0400);
+
 static int __init cpuclock_shield_init(void)
 {
 	int i, ret;
@@ -412,7 +444,7 @@ static int __init cpuclock_shield_init(void)
 		active++;
 	}
 
-	pr_info(MODULE_TAG ": v1.1.2 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
+	pr_info(MODULE_TAG ": v1.2.0 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
 		active, ARRAY_SIZE(probes), uid_min, enabled);
 	return 0;
 
@@ -446,4 +478,4 @@ module_exit(cpuclock_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("cpuclock_shield");
 MODULE_DESCRIPTION("Minimal POSIX CPU clock side-channel shield with O(1) system-app AppID bitmap for Android GKI 6.6");
-MODULE_VERSION("1.1.2");
+MODULE_VERSION("1.2.0");

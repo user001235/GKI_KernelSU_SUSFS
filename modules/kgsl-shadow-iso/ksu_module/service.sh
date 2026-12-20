@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU service.sh (v1.6.0): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
+# KernelSU service.sh (v1.7.0): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/config.conf"
@@ -29,19 +29,17 @@ EXEMPT_SYSTEM_APPS=1
 [ -f "$CONF" ] && . "$CONF"
 
 if sh "$MODDIR/sync_exempt.sh" live; then
-    "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || true
+    "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || exit 1
     log "service.sh: live sync applied, enable=$ENABLED"
 else
-    "$BB" printf 'enable 0\n' > "$CTL" 2>/dev/null || true
+    "$BB" printf 'enable 0\n' > "$CTL" 2>/dev/null || exit 1
     log "service.sh: ERROR live sync failed, keeping enable=0"
     exit 0
 fi
 
 # 启动事件驱动 inotifyd 监听 /data/system:wy（仅响应 packages.list 变更）
-if [ -r "$PIDFILE" ]; then
-    OLD_PID=$("$BB" cat "$PIDFILE" 2>/dev/null)
-    [ -n "$OLD_PID" ] && "$BB" kill "$OLD_PID" 2>/dev/null || true
-fi
-"$BB" inotifyd "$MODDIR/watcher_cb.sh" /data/system:wy >/dev/null 2>&1 &
-echo "$!" > "$PIDFILE"
-log "service.sh: started inotifyd watcher on /data/system (pid=$!)"
+
+. "$MODDIR/watcher_lib.sh" || exit 1
+start_watcher || { log "ERROR: watcher startup failed"; exit 1; }
+log "inotifyd active (pid=$child)"
+exit 0
