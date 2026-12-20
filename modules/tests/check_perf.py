@@ -46,162 +46,124 @@ static inline u32 rnd(void) { rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rn
 '''
 def check_path(tmp):
     p=src('path-shield')
+    rows=re.findall(r'^\s*PROBE\((\w+), (ABI_\w+), (\w+), [01], .+\),$',p,re.M)
+    assert len(rows)==125 and len({r[0] for r in rows})==125
+    assert sum(a!='ABI_COMPAT' for _,a,_ in rows)==70
+    assert sum(a!='ABI_NATIVE' for _,a,_ in rows)==103
+    assert sum(a=='ABI_BOTH' for _,a,_ in rows)==48
+    kinds=dict((sym,kind) for sym,_,kind in rows)
+    for sym in ('sys_openat','compat_sys_openat','sys_statx','compat_sys_newstat'):
+        assert kinds[sym]=='PATH'
+    assert kinds['sys_getdents64']==kinds['compat_sys_getdents']=='DIR'
+    assert kinds['sys_newfstat']==kinds['compat_sys_newfstat']=='FD_META'
+    assert kinds['sys_read']==kinds['sys_write']=='FD_ONE'
+    assert kinds['sys_sendfile64']==kinds['compat_sys_sendfile']=='FD_PAIR01'
+    assert kinds['sys_copy_file_range']=='FD_PAIR02'
+    for excluded in ('security_', 'sys_ioctl','sys_fcntl','sys_mount','sys_mmap','sys_splice','sys_socket','sys_io_uring'):
+        assert not any(sym.startswith(excluded) for sym,_,_ in rows)
+    assert 'getname_ret_handler' not in p and 'vfs_gate_ret_handler' not in p
     code=COMMON+r'''
-#define max(a,b) ((a)>(b)?(a):(b))
-#define PATH_MAX 4096
-#define GFP_KERNEL 0
-#define kmalloc(n,g) malloc(n)
-#define kzalloc(n,g) calloc(1,n)
-#define kfree free
-#define kfree_rcu(p,f) free(p)
-#define rcu_read_lock() ((void)0)
-#define rcu_read_unlock() ((void)0)
-struct list_head {struct list_head *next,*prev;};
-struct hlist_node {struct hlist_node *next,**pprev;};
-struct hlist_head {struct hlist_node *first;};
-struct rcu_head {void *dummy;};
+#include <sys/stat.h>
+#define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
+#ifndef __always_inline
+#define __always_inline inline
+#endif
 #define container_of(p,t,m) ((t*)((char*)(p)-offsetof(t,m)))
-#define LIST_HEAD(n) struct list_head n={&(n),&(n)}
-#define list_for_each_entry(r,h,m) \
-    for(struct list_head *x=(h)->next;x!=(h)&&((r=container_of(x,struct path_rule,m)),true);x=x->next)
-#define list_for_each_entry_rcu list_for_each_entry
-#define list_for_each_entry_safe(r,t,h,m) \
-    for(struct list_head *x=(h)->next,*nx=x->next;x!=(h)&&((r=container_of(x,struct path_rule,m)),(t=nx!=(h)?container_of(nx,struct path_rule,m):NULL),(void)t,true);x=nx,nx=x->next)
-#define hlist_for_each_entry_rcu(r,h,m) \
-    for(struct hlist_node *x=(h)->first;x&&((r=container_of(x,struct path_rule,m)),true);x=x->next)
-static void list_add_tail_rcu(struct list_head *n,struct list_head *h) {
-    n->next=h; n->prev=h->prev; h->prev->next=n; h->prev=n;
+#define ATOMIC64_INIT(v) (v)
+typedef long long atomic64_t;
+static void atomic64_inc(atomic64_t *v) { ++*v; }
+struct pt_regs { unsigned long regs[31]; };
+struct kretprobe { int dummy; };
+struct kretprobe_instance { struct kretprobe *rp; unsigned char *data; };
+static struct kretprobe *get_kretprobe(struct kretprobe_instance *ri) { return ri->rp; }
+struct inode { unsigned int i_mode; };
+struct file { struct inode *inode; };
+static struct file *fdtable[16];
+static unsigned int refs;
+static struct file *fget(unsigned int fd) {
+    struct file *f=fd<ARRAY_SIZE(fdtable)?fdtable[fd]:NULL;
+    if (f) refs++;
+    return f;
 }
-static void list_del_rcu(struct list_head *n) {n->prev->next=n->next; n->next->prev=n->prev;}
-static void hlist_add_head_rcu(struct hlist_node *n,struct hlist_head *h) {
-    n->next=h->first; n->pprev=&h->first;
-    if(n->next) n->next->pprev=&n->next;
-    h->first=n;
-}
-static void hlist_del_rcu(struct hlist_node *n) {
-    *n->pprev=n->next; if(n->next)n->next->pprev=n->pprev;
-}
+static void fput(struct file *f) { assert(refs); refs--; }
+static struct inode *file_inode(struct file *f) { return f->inode; }
+static bool global_eacces=true, target=true;
+static bool is_target_process(void) { return target; }
+static atomic64_t stat_eacces_rewritten;
+#define IS_ENABLED(c) (c)
+static bool config_compat;
+#define CONFIG_COMPAT config_compat
 '''
-    for n in ('MAX_PATH_CHECK','MAX_RULES_COUNT','PATH_RULE_BUCKET_BITS','PATH_RULE_BUCKETS','PATH_RULE_LINEAR_MAX','PATH_HASH_INIT'):
-        code+=define(p,n)
-    code+=extract(p,'struct path_rule {','struct exempt_bitmap {')
-    code+=extract(p,'static LIST_HEAD(hide_list);','static struct exempt_bitmap exempt_tables')
-    code+='static int hide_count;\n'
-    code+=extract(p,'static size_t normalize_path_inplace','/* ---------------- UID')
-    code+=extract(p,'static inline u32 path_hash_step','/* ---------------- arm64')
-    code+=extract(p,'static int normalize_rule','static void publish_exempt_staging_locked')
+    code+=extract(p,'static long shield_errno','#define PROBE(symbol')
+    code+=extract(p,'static bool probe_applicable','static void publish_exempt_staging_locked')
     code+=r'''
-static bool old_match(const char *norm) {
-    struct path_rule *r;
-    if (!norm || !*norm) return false;
-    list_for_each_entry(r,&hide_list,list)
-        if (!strncmp(norm,r->prefix,r->len) && (!norm[r->len] || norm[r->len]=='/'))
-            return true;
-    return false;
-}
-static unsigned checked;
-static void compare(const char *raw) {
-    char n[PATH_MAX];
-    size_t len=normalize_path_inplace(raw,n,sizeof n);
-    assert(old_match(n)==match_hide_prefix_rcu(n,len));
-    checked++;
-}
-static char rules[512][80];
-static void queries(unsigned n) {
-    char p[160];
-    for(unsigned i=0;i<2000;i++) {
-        unsigned k=rnd()%512;
-        switch(rnd()%8) {
-            case 0: snprintf(p,sizeof p,"%s",rules[k]); break;
-            case 1: snprintf(p,sizeof p,"%s//./child",rules[k]); break;
-            case 2: snprintf(p,sizeof p,"%sx",rules[k]); break;
-            case 3: snprintf(p,sizeof p,"/%s",rules[k]); break;
-            case 4: snprintf(p,sizeof p,"%s/../other",rules[k]); break;
-            case 5: snprintf(p,sizeof p,"/share/empty/%u",rnd()); break;
-            case 6: snprintf(p,sizeof p,"relative/%s",rules[k]); break;
-            default: snprintf(p,sizeof p,"/"); break;
-        }
-        compare(p);
-    }
-    for(unsigned k=0;k<n;k++) {
-        compare(rules[k]);
-        snprintf(p,sizeof p,"%s/child",rules[k]); compare(p);
-        snprintf(p,sizeof p,"%s-no-boundary",rules[k]); compare(p);
-    }
-}
-static u64 now_ns(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
-    return (u64)t.tv_sec*1000000000ULL+t.tv_nsec;
+static long run_return(struct kretprobe_instance *ri, struct pt_regs *r,
+                       long val, bool scoped) {
+    r->regs[0]=(unsigned long)val;
+    if (scoped) scoped_return(ri,r); else direct_return(ri,r);
+    return (long)r->regs[0];
 }
 int main(void) {
-    char longpath[4096], child[4096];
-    for(unsigned i=0;i<512;i++)
-        snprintf(rules[i],sizeof rules[i],"/data/group%u/app_%03u",i%11,i);
-    assert(add_hide_rule_locked("/")==-EINVAL);
-    assert(add_hide_rule_locked("relative")==-EINVAL);
-    for(unsigned i=0;i<512;i++) {
-        assert(!add_hide_rule_locked(rules[i]));
-        if(i==0 || i==6 || i==7 || i==8 || i==9 || i==127 || i==255 || i==511)
-            queries(i+1);
+    struct inode reg={S_IFREG}, dir={S_IFDIR}, sock={S_IFSOCK}, pipe={S_IFIFO}, dev={S_IFCHR};
+    struct file a={&reg}, b={&dir}, c={&sock}, d={&pipe}, e={&dev}, replacement={&reg};
+    struct managed_probe mp={.kind=PROBE_FD_ONE,.configured=true,.abi=ABI_COMPAT};
+    struct fd_probe_data data={0};
+    struct kretprobe_instance ri={&mp.rp,(unsigned char*)&data};
+    struct pt_regs args={0}, r={0};
+    fdtable[2]=&a;fdtable[3]=&b;fdtable[4]=&c;fdtable[5]=&d;fdtable[6]=&e;
+    assert(!probe_applicable(&mp)); config_compat=true; assert(probe_applicable(&mp));
+    mp.configured=false; assert(!probe_applicable(&mp)); mp.configured=true;
+    assert(probe_scoped(&mp)); mp.kind=PROBE_PATH; assert(!probe_scoped(&mp));
+    assert(direct_entry(&ri,&r));
+    probe_init_done=true; assert(direct_entry(&ri,&r));
+    registration_complete=true; assert(!direct_entry(&ri,&r));
+    unsigned int cases=0;
+    for (int flags=0;flags<8;flags++) {
+        target=flags&1;global_eacces=flags&2;registration_complete=flags&4;
+        bool apply=flags==7;
+        for (long val=-4095;val<=4095;val++) {
+            long expected=(apply && val==-EACCES)?-ENOENT:val;
+            assert(run_return(&ri,&r,val,false)==expected);
+            assert(shield_errno(val,apply)==expected);
+            cases++;
+        }
+        assert(run_return(&ri,&r,LONG_MAX,false)==LONG_MAX);
+        assert(run_return(&ri,&r,LONG_MIN,false)==LONG_MIN);
+        assert(!!direct_entry(&ri,&r)==!apply);
     }
-    assert(hide_count==512 && add_hide_rule_locked("/overflow")==-ENOSPC);
-    /* Same-bucket collisions and shared prefixes are deliberately common. */
-    unsigned collisions=0,bucket_counts[PATH_RULE_BUCKETS]={0};
-    for(unsigned i=0;i<512;i++) bucket_counts[path_rule_bucket(path_prefix_hash(rules[i],strlen(rules[i])))]++;
-    for(unsigned i=0;i<PATH_RULE_BUCKETS;i++) if(bucket_counts[i]>1) collisions++;
-    assert(collisions>0);
-    /* Mixed exact/prefix/miss workloads, without RCU & syscall overhead. */
-    char probes[1024][96];
-    size_t lens[1024];
-    for(unsigned i=0;i<1024;i++) {
-        if(i%3==0) snprintf(probes[i],sizeof probes[i],"%s/child",rules[i%512]);
-        else if(i%3==1) snprintf(probes[i],sizeof probes[i],"%sx",rules[i%512]);
-        else snprintf(probes[i],sizeof probes[i],"/absent/path/%u",i);
-        lens[i]=strlen(probes[i]);
+    target=global_eacces=registration_complete=true;
+    for (unsigned k=0;k<20000;k++) {
+        long val=(long)(int32_t)rnd();
+        assert(shield_errno(val,true)==(val==-EACCES?-ENOENT:val));
     }
-    volatile unsigned sink=0;
-    u64 a=now_ns();
-    for(unsigned k=0;k<100;k++) for(unsigned i=0;i<1024;i++) sink+=old_match(probes[i]);
-    u64 b=now_ns();
-    for(unsigned k=0;k<100;k++) for(unsigned i=0;i<1024;i++) sink+=match_hide_prefix_rcu(probes[i],lens[i]);
-    u64 c=now_ns();
-    assert(sink==2*100*342);
-    printf("Path 512-rule host benchmark (102400 each): old %.1f ns/query; new %.1f ns/query\n",
-           (b-a)/102400.0,(c-b)/102400.0);
-    /* Remove in both indexes, including both sides of the hybrid threshold. */
-    for(unsigned i=0;i<512;i++) {
-        assert(!del_hide_rule_locked(rules[i]));
-        compare(rules[i]);
-        if(i==0 || i==32 || i==503 || i==504 || i==511) queries(512);
+    mp.kind=PROBE_FD_ONE;
+    args.regs[0]=2;r.regs[0]=(unsigned long)&args;
+    assert(!scoped_entry(&ri,&r)&&data.count==1&&!refs);
+    assert(run_return(&ri,&r,-EACCES,true)==-ENOENT&&!refs);
+    assert(run_return(&ri,&r,123,true)==123&&!refs);
+    assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOTDIR&&!refs);
+    fdtable[2]=&replacement;
+    assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
+    assert(stat_fd_scope_skipped==1);
+    fdtable[2]=&a;
+    for (unsigned fd=4;fd<=7;fd++) {
+        args.regs[0]=fd;r.regs[0]=(unsigned long)&args;
+        assert(scoped_entry(&ri,&r)&&!refs);
     }
-    assert(hide_count==0);
-    memset(longpath,'a',sizeof longpath); longpath[0]='/'; longpath[4095]=0;
-    assert(!add_hide_rule_locked(longpath));
-    compare(longpath);
-    strcpy(child,longpath); child[4094]='b'; compare(child);
-    assert(add_hide_rule_locked(longpath)==-EEXIST);
-    assert(!add_hide_rule_locked("/foo//./bar/"));
-    assert(add_hide_rule_locked("/foo/bar")==-EEXIST);
-    assert(!add_hide_rule_locked("/foo/bar/child"));
-    assert(!add_hide_rule_locked("/\303\251/\377"));
-    for(unsigned i=0;i<10;i++)assert(!add_hide_rule_locked(rules[i]));
-    /* Same complete 32-bit hash and same length, but different strings. */
-    const char *ha="/hash/03mc3l1oib",*hb="/hash/3rgsf7bxe6";
-    assert(strlen(ha)==strlen(hb) && path_prefix_hash(ha,strlen(ha))==path_prefix_hash(hb,strlen(hb)));
-    assert(!add_hide_rule_locked(ha));
-    compare(ha);compare(hb);
-    assert(match_hide_prefix_rcu(ha,strlen(ha)));
-    assert(!match_hide_prefix_rcu(hb,strlen(hb)));
-    compare(longpath); compare(child);
-    compare("/\303\251/\377/child");
-    compare("/foo/bar/child"); compare("/foo/barx");
-    assert(!del_hide_rule_locked("/foo//bar/"));
-    compare("/foo/bar"); compare("/foo/bar/child");
-    clear_hide_rules_locked();
-    assert(hide_count==0);
-    for(unsigned i=0;i<PATH_RULE_BUCKETS;i++) assert(!hide_buckets[i].first);
-    assert(hide_list.next==&hide_list);
-    printf("Path legacy equivalence: %u comparisons, collisions, mixed mutations PASS\n",checked);
+    mp.kind=PROBE_FD_PAIR01;
+    args.regs[0]=2;args.regs[1]=4;r.regs[0]=(unsigned long)&args;
+    assert(scoped_entry(&ri,&r)&&!refs);
+    args.regs[1]=3;r.regs[0]=(unsigned long)&args;
+    assert(!scoped_entry(&ri,&r)&&data.count==2&&!refs);
+    assert(run_return(&ri,&r,-EACCES,true)==-ENOENT&&!refs);
+    mp.kind=PROBE_FD_PAIR02;
+    args.regs[1]=4;args.regs[2]=3;r.regs[0]=(unsigned long)&args;
+    assert(!scoped_entry(&ri,&r)&&data.count==2&&!refs);
+    fdtable[3]=NULL;
+    assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
+    assert(stat_fd_scope_skipped==2);
+    target=false;assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
+    printf("Path final errno: %u exhaustive scoped decisions, 20000 randomized values, FD scope and registration checks PASS\n",cases);
 }
 '''
     compile_run(tmp,'path',code)

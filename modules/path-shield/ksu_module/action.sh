@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# action.sh (v3.5.2) - 失败保护热重载（含系统应用位图刷新）
+# action.sh (v4.0.0) - 失败保护热重载（含系统应用位图刷新）
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/rules.conf"
@@ -22,8 +22,16 @@ write_proc() {
     return 0
 }
 
-write_proc "enable 0"
-write_proc "clear"
+write_proc "enable 0" || exit 1
+if ! "$BB" grep -q '^policy: errno_only$' "$PROC"; then
+    echo "[!] 当前仍是旧版 KO，请重启加载 v4.0.0。"
+    exit 1
+fi
+if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
+    "$BB" cat "$PROC"
+    echo "[!] 探针注册不完整，保持原内核返回。"
+    exit 1
+fi
 
 if [ -f "$CONF" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
@@ -31,6 +39,9 @@ if [ -f "$CONF" ]; then
         [ -z "$trimmed" ] && continue
         case "$trimmed" in
             \#*|exempt_system_apps\ *|exempt_pkg\ *|exempt\ *) continue ;;
+            include_eperm\ *|include_enotdir\ *|add\ *|del\ *|clear)
+                echo "[!] 忽略旧版规则: $trimmed"
+                ;;
             enable\ *)
                 FINAL_ENABLE=$(echo "$trimmed" | "$BB" awk '{print $2}')
                 ;;

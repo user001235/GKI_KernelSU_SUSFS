@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v3.5.3) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v4.0.0) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -55,7 +55,6 @@ if ! "$BB" grep -q '^path_shield ' /proc/modules 2>/dev/null; then
     log "INFO: loaded $KO (enabled=0) on kernel $(uname -r)"
 else
     echo "enable 0" > "$PROC" 2>>"$LOG" || exit 1
-    echo "clear" > "$PROC" 2>>"$LOG" || exit 1
     log "INFO: path_shield already loaded, paused for config apply"
 fi
 
@@ -64,10 +63,15 @@ if [ ! -w "$PROC" ]; then
     exit 0
 fi
 
-# A successful insmod only says the mandatory probe registered.
-# Leave prior coverage enabled, but expose degraded registration in boot logs.
-if "$BB" grep -q '^registration_state: DEGRADED' "$PROC"; then
-    log "WARN: Path Shield probe set is incomplete; inspect $PROC (registration errno and missed counters)"
+# Refuse to enable an old KO or a partially registered profile.
+if ! "$BB" grep -q '^policy: errno_only$' "$PROC"; then
+    log "ERROR: old path_shield.ko loaded; restart with v4.0.0"
+    exit 1
+fi
+if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
+    log "ERROR: incomplete probe registration; module remains disabled; inspect $PROC"
+    "$BB" cat "$PROC" >> "$LOG"
+    exit 1
 fi
 
 FINAL_ENABLE="1"
@@ -79,6 +83,9 @@ if [ -f "$CONF" ]; then
         [ -z "$trimmed" ] && continue
         case "$trimmed" in
             \#*|exempt_system_apps\ *|exempt_pkg\ *|exempt\ *) continue ;;
+            include_eperm\ *|include_enotdir\ *|add\ *|del\ *|clear)
+                log "WARN: legacy option ignored in errno-only profile: $trimmed"
+                ;;
             enable\ *)
                 FINAL_ENABLE=$(echo "$trimmed" | "$BB" awk '{print $2}')
                 ;;

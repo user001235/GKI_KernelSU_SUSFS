@@ -13,3 +13,11 @@
 - 自定义路径规则在 getname_flags 没有注册时返回明确的 EOPNOTSUPP，避免无效配置显示成功。原路径匹配算法不变。
 - 已核对 Android 15 6.6 上游的 AArch32、LSM 定义；兼容入口、真实路径解析、可读父目录列表和已建立的 FD/映射的权限隔离未扩展到本次模块。根据目标机实际符号和授权模型进一步验证。
 - 通过 check_three.py、check_perf.py、service.sh 语法和探针数检查；未运行完整内核编译或实机加载。
+
+## Path Shield 4.0.0 — 只转换最终文件系统 EACCES
+- 设计由用户确认：只处理目标 UID 的最终 `-EACCES -> -ENOENT`；不改 DAC、SELinux/LSM 决策、路径解析、成功返回值、目录项、FD 数据或其他错误码。移除旧的内部权限钩子、ENOTDIR/EPERM 转换与强制路径前缀规则（旧配置命令明确忽略或拒绝）。
+- 对照 Android common android15-6.6 的原生与兼容 syscall 表：125 个唯一候选符号（70 个原生入口、103 个兼容入口，其中 48 个共享；兼容独有 55 个），按路径 71、FD 元数据 18、目录枚举 2、单 FD 数据 31、双 FD 数据 3 分类。CONFIG_COMPAT、INOTIFY_USER、FANOTIFY、FHANDLE、CACHESTAT_SYSCALL 控制不适用项，避免将关闭的功能计入缺陷。
+- 文件类型混合的同步 I/O 仅适用于普通文件或目录；进入时保存 FD 文件/ inode 标识，EACCES 返回时重新校验，此间不持有额外文件引用。发现 FD 换绑/关闭时保留真实 errno；并发 FD 关闭后又复用同一标识极端竞态仍需设备压力测试。fget/fput 存在额外开销。设备、套接字、管道、通用 ioctl/fcntl 控制、内存映射、异步 I/O 完成、挂载管理、splice/vmsplice/tee 不在此同步文件操作范围内。
+- 注册结果逐项记录 ABI、组别、errno、两类 nmissed；未启用的可选内核功能显示 N/A。任何适用候选入口注册失败均令策略保持停用，且 /proc/path_shield 保留诊断；启用前须 COMPLETE。root 与原 AppID/系统应用豁免保留。升级时旧 KO 不予开启。
+- 测试：check_three.py、check_perf.py（65,528 组穷举错误码/开关组合、20,000 组随机值，FD 类型及换绑模拟）、脚本语法、实际原生/兼容表符号与 ABI 去重核对；KGSL 与 CPUClock 源码及 Seccomp 补丁未改动。
+- 编译接入仍使用原 Kleaf 目标和打包流程；未触发完整内核编译或真机运行。实际注册与漏触发查看 `su -c 'cat /proc/path_shield'`，若 DEGRADED 请先定位逐项 errno。

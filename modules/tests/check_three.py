@@ -138,6 +138,7 @@ def check_c(tmp):
     code = r'''
 #include <stdint.h>
 #include <stdbool.h>
+#include <errno.h>
 #include <assert.h>
 #include <string.h>
 #include <sys/types.h>
@@ -163,7 +164,7 @@ static bool memstore_changed;
 struct kgsl_mm_shadow { struct page *pages[KGSL_MAX_SHADOW_PAGES]; };
 struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
 '''
-    code+=extract(path,'static size_t normalize_path_inplace','/* ---------------- UID')
+    code+=extract(path,'static long shield_errno','enum probe_kind')
     code+=extract(kg,'static inline unsigned int configured_slot_limit','/* All membership')
     code+=extract(cpu,'static bool inherit_sdk_sandbox;', 'module_param(inherit_sdk_sandbox')
     code+=extract(cpu,'static inline u32 rule_appid', 'static __always_inline bool is_appid_exempt')
@@ -219,7 +220,6 @@ static bool mm_del_owned_ctx(void *mm, u32 id, u64 epoch) { return id==24 && epo
     code+=extract(kg,'static int krp_destroy_ret','/*\n * Ultra-lightweight')
     code+=r'''
 int main(void) {
-    char dst[257], raw[520];
     assert(!send_cmd("10005,110005") && active.count==1);
     assert(!send_cmd("begin"));
     assert(!send_cmd("+10008,10009"));
@@ -248,15 +248,10 @@ int main(void) {
     assert(rule_appid(19999)==19999 && rule_appid(30000)==30000);
     assert(rule_appid(99001)==99001 && rule_appid(1000)==1000);
     assert((uint32_t)BOGUS_CPUCLOCK == 0x80000003U);
-    assert(normalize_path_inplace("//a/./b//",dst,sizeof(dst)) == 4);
-    assert(!strcmp(dst,"/a/b"));
-    memset(raw,'a',sizeof(raw)); raw[0]='/'; raw[519]=0;
-    assert(normalize_path_inplace(raw,dst,sizeof(dst))==256);
-    raw[255]=0; assert(normalize_path_inplace(raw,dst,sizeof(dst))==255);
-    char full[4096], longpath[4096];
-    memset(longpath,'x',sizeof(longpath)); longpath[0]='/'; longpath[4095]=0;
-    assert(normalize_path_inplace(longpath,full,sizeof(full))==4095);
-    assert(!strcmp(full,longpath));
+    for (long err=-4095;err<=4095;err++) {
+        assert(shield_errno(err,false)==err);
+        assert(shield_errno(err,true)==(err==-EACCES ? -ENOENT : err));
+    }
     struct kgsl_mm_shadow entry = {0};
     struct page a[8], b[8];
     memset(a,0x7b,sizeof a); memset(b,0,sizeof b);
@@ -281,7 +276,7 @@ int main(void) {
     (tmp/'check.c').write_text(code)
     run('cc','-Wall','-Werror','-fsanitize=undefined','-fno-sanitize-recover=all',tmp/'check.c','-o',tmp/'check')
     run(tmp/'check')
-    print('clock encoding, bitmap transactions, UID mapping, context epoch, memstore guard, path bounds, 819 GPU slots PASS')
+    print('clock encoding, bitmap transactions, UID mapping, context epoch, memstore guard, final errno invariants, 819 GPU slots PASS')
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as t:
