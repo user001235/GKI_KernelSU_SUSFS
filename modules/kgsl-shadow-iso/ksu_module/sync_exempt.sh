@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# sync_exempt.sh (v1.7.1) - 带信号安全事务锁、分批校验与零反转模式切换的位图同步脚本
+# sync_exempt.sh (v1.7.2) - 带信号安全事务锁、分批校验与零反转模式切换的位图同步脚本
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/config.conf"

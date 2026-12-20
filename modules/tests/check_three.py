@@ -145,6 +145,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint8_t u8;
 #define READ_ONCE(x) (x)
+#define likely(x) (x)
+#define unlikely(x) (x)
 #define CPUCLOCK_MAX 3
 #define PAGE_SIZE 4096
 #define PAGE_SHIFT 12
@@ -162,7 +164,7 @@ struct kgsl_mm_shadow { struct page *pages[KGSL_MAX_SHADOW_PAGES]; };
 struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
 '''
     code+=extract(path,'static size_t normalize_path_inplace','/* ---------------- UID')
-    code+=extract(kg,'static bool sync_single_slot_locked','/* All membership')
+    code+=extract(kg,'static inline unsigned int configured_slot_limit','/* All membership')
     code+=extract(cpu,'static bool inherit_sdk_sandbox;', 'module_param(inherit_sdk_sandbox')
     code+=extract(cpu,'static inline u32 rule_appid', 'static __always_inline bool is_appid_exempt')
     code+=extract(kg,'static bool epoch_matches','static u64 next_epoch_locked')

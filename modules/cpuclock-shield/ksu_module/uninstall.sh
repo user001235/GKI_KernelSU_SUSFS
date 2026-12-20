@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# POSIX CPU Clock Shield v1.2.1 - KernelSU uninstall cleanup
+# POSIX CPU Clock Shield v1.2.2 - KernelSU uninstall cleanup
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 PIDFILE="$MODDIR/logs/watcher.pid"

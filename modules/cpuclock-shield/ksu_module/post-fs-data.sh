@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# POSIX CPU Clock Shield v1.2.1 - KernelSU post-fs-data loader (严格失败保护)
+# POSIX CPU Clock Shield v1.2.2 - KernelSU post-fs-data loader (严格失败保护)
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 KO="$MODDIR/ko/cpuclock_shield.ko"

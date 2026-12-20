@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * path_shield.c (v3.5.1 - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT + O(1) AppID 位图版)
+ * path_shield.c (v3.5.2 - VFS/LSM 统一总闸门 + ENOTDIR->ENOENT + O(1) AppID 位图版)
  * Target: Android GKI 6.6 (arm64, Clang/LLVM, kCFI, 无受保护符号依赖)
  *
  * 设计理念：
@@ -38,6 +38,10 @@
 #define PROC_ENTRY_NAME     "path_shield"
 #define MAX_PATH_CHECK      PATH_MAX
 #define MAX_RULES_COUNT     512
+#define PATH_RULE_BUCKET_BITS  7
+#define PATH_RULE_BUCKETS      (1U << PATH_RULE_BUCKET_BITS)
+#define PATH_RULE_LINEAR_MAX   8
+#define PATH_HASH_INIT         2166136261U
 #define AID_USER_OFFSET     100000U
 #define AID_APP_START       10000U
 #define AID_APP_END         19999U
@@ -91,9 +95,11 @@ static atomic64_t stat_getname_masked    = ATOMIC64_INIT(0);
 /* ---------------- RCU 保护的规则表（自定义强制隐藏前缀 / 豁免 UID） ---------------- */
 
 struct path_rule {
-	struct list_head list;
+	struct list_head list; /* preserve display/insertion order */
+	struct hlist_node hash_node;
 	struct rcu_head rcu;
 	size_t len;
+	u32 hash;
 	char prefix[];
 };
 
@@ -103,6 +109,7 @@ struct exempt_bitmap {
 };
 
 static LIST_HEAD(hide_list);
+static struct hlist_head hide_buckets[PATH_RULE_BUCKETS];
 static struct exempt_bitmap exempt_tables[2];
 static struct exempt_bitmap exempt_staging;
 static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
@@ -167,7 +174,7 @@ MODULE_PARM_DESC(inherit_sdk_sandbox, "Opt-in SDK sandbox policy inheritance (de
 
 static inline u32 rule_appid(u32 app_id)
 {
-	if (READ_ONCE(inherit_sdk_sandbox) && app_id >= 20000U && app_id <= 29999U)
+	if (app_id >= 20000U && app_id <= 29999U && READ_ONCE(inherit_sdk_sandbox))
 		return app_id - 10000U;
 	return app_id;
 }
@@ -182,7 +189,7 @@ static __always_inline bool is_appid_exempt_rcu(u32 app_id)
 
 	rcu_read_lock();
 	bm = rcu_dereference(active_exempt);
-	if (bm && bm->count > 0)
+	if (bm)
 		found = test_bit(app_id - AID_APP_START, bm->bits);
 	rcu_read_unlock();
 
@@ -230,27 +237,79 @@ static __always_inline bool is_target_process(void)
 	}
 }
 
-static bool match_hide_prefix_rcu(const char *norm_path)
+/* Hash is only a candidate selector. Every hit is verified byte-for-byte
+ * and at a component boundary. Colliding prefixes never change the result. */
+static inline u32 path_hash_step(u32 hash, unsigned char byte)
+{
+	return (hash ^ byte) * 16777619U;
+}
+
+static u32 path_prefix_hash(const char *path, size_t len)
+{
+	u32 hash = PATH_HASH_INIT;
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		hash = path_hash_step(hash, (unsigned char)path[i]);
+	return hash;
+}
+
+static inline unsigned int path_rule_bucket(u32 hash)
+{
+	return hash & (PATH_RULE_BUCKETS - 1);
+}
+
+static inline bool path_rule_matches(const struct path_rule *r,
+				     const char *path, size_t len)
+{
+	return r->len <= len &&
+		(r->len == len || path[r->len] == '/') &&
+		!memcmp(path, r->prefix, r->len);
+}
+
+static bool match_hide_prefix_rcu(const char *norm_path, size_t len)
 {
 	struct path_rule *r;
 	bool matched = false;
+	u32 hash = PATH_HASH_INIT;
+	size_t i;
 
-	if (!norm_path || norm_path[0] == '\0')
+	/* Config accepts only absolute prefixes. Keep relative paths unchanged. */
+	if (!norm_path || !len || norm_path[0] != '/')
 		return false;
 
 	rcu_read_lock();
-	list_for_each_entry_rcu(r, &hide_list, list) {
-		if (strncmp(norm_path, r->prefix, r->len) == 0) {
-			char next = norm_path[r->len];
-
-			if (next == '\0' || next == '/') {
+	/* Tiny tables are faster without hashing. Both indexes are updated
+	 * under cfg_mutex, with the count published after the two link changes. */
+	if (smp_load_acquire(&hide_count) <= PATH_RULE_LINEAR_MAX) {
+		list_for_each_entry_rcu(r, &hide_list, list) {
+			if (path_rule_matches(r, norm_path, len)) {
 				matched = true;
 				break;
 			}
 		}
+		goto out;
 	}
-	rcu_read_unlock();
 
+	/* A matching rule must end at slash or NUL. Incremental hashing visits
+	 * every such prefix without rehashing a path from the beginning. */
+	for (i = 0; i <= len; i++) {
+		if (i > 1 && (i == len || norm_path[i] == '/')) {
+			hlist_for_each_entry_rcu(r, &hide_buckets[path_rule_bucket(hash)],
+						 hash_node) {
+				if (r->hash == hash && r->len == i &&
+				    path_rule_matches(r, norm_path, len)) {
+					matched = true;
+					goto out;
+				}
+			}
+		}
+		if (i == len)
+			break;
+		hash = path_hash_step(hash, (unsigned char)norm_path[i]);
+	}
+out:
+	rcu_read_unlock();
 	return matched;
 }
 
@@ -288,7 +347,7 @@ static int vfs_gate_ret_handler(struct kretprobe_instance *ri, struct pt_regs *r
 	/* arm64 上 VFS/LSM 函数返回 32 位 int (w0)，必须截断为 32 位有符号 int 比较 */
 	int ret = (int)get_arm64_ret(regs);
 
-	if (ret == -EACCES || (READ_ONCE(include_eperm) && ret == -EPERM)) {
+	if (ret == -EACCES || (ret == -EPERM && READ_ONCE(include_eperm))) {
 		set_arm64_ret(regs, -ENOENT);
 		atomic64_inc(&stat_eacces_rewritten);
 	}
@@ -319,7 +378,7 @@ static int enotdir_ret_handler(struct kretprobe_instance *ri, struct pt_regs *re
 
 static int getname_entry_handler(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
-	if (READ_ONCE(hide_count) <= 0 || !is_target_process())
+	if (smp_load_acquire(&hide_count) <= 0 || !is_target_process())
 		return 1;
 	return 0;
 }
@@ -329,12 +388,13 @@ static int getname_ret_handler(struct kretprobe_instance *ri, struct pt_regs *re
 	struct filename *fname = (struct filename *)get_arm64_ret(regs);
 	/* getname_flags accepts at most PATH_MAX bytes including NUL. */
 	char *norm_buf = (char *)ri->data;
+	size_t len;
 
-	if (IS_ERR_OR_NULL(fname) || !fname->name)
+	if (IS_ERR_OR_NULL(fname) || !fname->name || fname->name[0] != '/')
 		return 0;
 
-	normalize_path_inplace(fname->name, norm_buf, MAX_PATH_CHECK);
-	if (match_hide_prefix_rcu(norm_buf)) {
+	len = normalize_path_inplace(fname->name, norm_buf, MAX_PATH_CHECK);
+	if (match_hide_prefix_rcu(norm_buf, len)) {
 		char *writable = (char *)fname->name;
 
 		if (writable[0] != '\0' && writable[1] != '\0') {
@@ -470,8 +530,11 @@ static int add_hide_rule_locked(const char *raw_prefix)
 	}
 	memcpy(new_rule->prefix, norm, len + 1);
 	new_rule->len = len;
+	new_rule->hash = path_prefix_hash(norm, len);
+	hlist_add_head_rcu(&new_rule->hash_node,
+			   &hide_buckets[path_rule_bucket(new_rule->hash)]);
 	list_add_tail_rcu(&new_rule->list, &hide_list);
-	WRITE_ONCE(hide_count, hide_count + 1);
+	smp_store_release(&hide_count, hide_count + 1);
 	ret = 0;
 out:
 	kfree(norm);
@@ -491,8 +554,9 @@ static int del_hide_rule_locked(const char *raw_prefix)
 	ret = -ENOENT;
 	list_for_each_entry(r, &hide_list, list) {
 		if (r->len == len && !memcmp(r->prefix, norm, len)) {
+			hlist_del_rcu(&r->hash_node);
 			list_del_rcu(&r->list);
-			WRITE_ONCE(hide_count, hide_count - 1);
+			smp_store_release(&hide_count, hide_count - 1);
 			kfree_rcu(r, rcu);
 			ret = 0;
 			break;
@@ -507,10 +571,11 @@ static void clear_hide_rules_locked(void)
 	struct path_rule *r, *tmp;
 
 	list_for_each_entry_safe(r, tmp, &hide_list, list) {
+		hlist_del_rcu(&r->hash_node);
 		list_del_rcu(&r->list);
 		kfree_rcu(r, rcu);
 	}
-	WRITE_ONCE(hide_count, 0);
+	smp_store_release(&hide_count, 0);
 }
 
 static void publish_exempt_staging_locked(void)
@@ -636,7 +701,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	u32 shown = 0, total_ex = 0;
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v3.5.1 (VFS/LSM + ENOTDIR + AppID Bitmap) ===\n");
+	seq_puts(m, "=== path_shield LKM v3.5.2 (VFS/LSM + ENOTDIR + AppID Bitmap) ===\n");
 	seq_printf(m, "compat_enabled:  %d\n", IS_ENABLED(CONFIG_COMPAT));
 	seq_printf(m, "rule_limit:      %u (max_path=%u)\n", MAX_RULES_COUNT, MAX_PATH_CHECK - 1);
 	seq_printf(m, "sdk_sandbox_inherit: %d\n", READ_ONCE(inherit_sdk_sandbox));
@@ -929,7 +994,7 @@ static int __init path_shield_init(void)
 		goto err_unwind;
 	}
 
-	pr_info(MODULE_TAG ": v3.5.1 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
+	pr_info(MODULE_TAG ": v3.5.2 loaded (%d/%zu gates active, enabled=%d, eacces=%d, enotdir=%d, uid_mode=%d)\n",
 		active_cnt, ARRAY_SIZE(probes),
 		enabled ? 1 : 0, global_eacces ? 1 : 0, include_enotdir ? 1 : 0, uid_mode);
 	return 0;
@@ -974,7 +1039,7 @@ static void __exit path_shield_exit(void)
 
 	synchronize_rcu();
 
-	pr_info(MODULE_TAG ": v3.5.1 unloaded cleanly\n");
+	pr_info(MODULE_TAG ": v3.5.2 unloaded cleanly\n");
 }
 
 module_init(path_shield_init);
@@ -983,4 +1048,4 @@ module_exit(path_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
 MODULE_DESCRIPTION("Android GKI 6.6 arm64 Unified VFS/LSM EACCES & ENOTDIR Shield LKM v3.5 AppID Bitmap");
-MODULE_VERSION("3.5.1");
+MODULE_VERSION("3.5.2");

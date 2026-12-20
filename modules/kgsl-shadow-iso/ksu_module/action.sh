@@ -1,12 +1,12 @@
 #!/system/bin/sh
-# KernelSU Manager Action button (v1.7.1): 热刷新系统应用位图与配置并打印运行状态
+# KernelSU Manager Action button (v1.7.2): 热刷新系统应用位图与配置并打印运行状态
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 STATUS="${STATUS:-/proc/kgsl_shadow_iso/status}"
 CTL="${CTL:-/proc/kgsl_shadow_iso/ctl}"
 CONF="$MODDIR/config.conf"
 
-echo "=== KGSL Shadow Page Isolation (v1.7.1) ==="
+echo "=== KGSL Shadow Page Isolation (v1.7.2) ==="
 if [ ! -r "$STATUS" ]; then
     echo "Status: NOT LOADED"
     [ -f "$MODDIR/logs/boot.log" ] && "$BB" cat "$MODDIR/logs/boot.log"

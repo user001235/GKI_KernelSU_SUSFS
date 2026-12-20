@@ -19,6 +19,7 @@
 #include <linux/bitmap.h>
 #include <linux/bitops.h>
 #include <linux/cred.h>
+#include <linux/cache.h>
 #include <linux/ctype.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
@@ -242,12 +243,39 @@ static const struct kernel_param_ops exempt_count_ops = {
 module_param_cb(exempt_count, &exempt_count_ops, NULL, 0400);
 MODULE_PARM_DESC(exempt_count, "Number of active exempt AppIDs in the bitmap");
 
-static atomic64_t blocked_total = ATOMIC64_INIT(0);
+/* Counters are sharded by the current task's kernel PID, not by policy.
+ * Each shard has its own cache line. No per-CPU exported symbols, no
+ * allocations, and no counter sampling; readers sum every shard. */
+#define CLOCK_STAT_SHARDS 32U
+struct clock_stat_shard {
+	atomic64_t count;
+} ____cacheline_aligned_in_smp;
+static struct clock_stat_shard blocked_total[CLOCK_STAT_SHARDS];
+
+static inline unsigned int clock_stat_index(unsigned int pid)
+{
+	return pid & (CLOCK_STAT_SHARDS - 1);
+}
+
+static inline void count_blocked_clock(void)
+{
+	atomic64_inc(&blocked_total[clock_stat_index((unsigned int)current->pid)].count);
+}
+
+static u64 read_blocked_total(void)
+{
+	u64 total = 0;
+	unsigned int i;
+
+	for (i = 0; i < CLOCK_STAT_SHARDS; i++)
+		total += (u64)atomic64_read(&blocked_total[i].count);
+	return total;
+}
 
 static int blocked_count_get(char *buffer, const struct kernel_param *kp)
 {
 	return scnprintf(buffer, PAGE_SIZE, "%lld\n",
-			 (long long)atomic64_read(&blocked_total));
+			 (long long)read_blocked_total());
 }
 
 static const struct kernel_param_ops blocked_count_ops = {
@@ -264,7 +292,7 @@ MODULE_PARM_DESC(inherit_sdk_sandbox, "Opt-in SDK sandbox policy inheritance (de
 
 static inline u32 rule_appid(u32 app_id)
 {
-	if (READ_ONCE(inherit_sdk_sandbox) && app_id >= 20000U && app_id <= 29999U)
+	if (app_id >= 20000U && app_id <= 29999U && READ_ONCE(inherit_sdk_sandbox))
 		return app_id - 10000U;
 	return app_id;
 }
@@ -279,8 +307,7 @@ static __always_inline bool is_appid_exempt(u32 app_id)
 
 	rcu_read_lock();
 	bm = rcu_dereference(active_exempt);
-	if (bm->count > 0)
-		exempt = test_bit(app_id - AID_APP_START, bm->bits);
+	exempt = test_bit(app_id - AID_APP_START, bm->bits);
 	rcu_read_unlock();
 	return exempt;
 }
@@ -299,13 +326,14 @@ static bool should_block_clock(clockid_t clk)
 	struct task_struct *t;
 	bool same_group;
 
+	/* Positive clock IDs never enter the UID or PID policy path. */
+	if (clk >= 0)
+		return false;
+
 	if (unlikely(!READ_ONCE(enabled)))
 		return false;
 
 	if (unlikely(!in_task()))
-		return false;
-
-	if (clk >= 0)
 		return false;
 
 	target_pid = CPUCLOCK_PID(clk);
@@ -348,7 +376,7 @@ static int __kprobes clk_arg0_pre_handler(struct kprobe *kp, struct pt_regs *reg
 
 	if (unlikely(should_block_clock(clk))) {
 		regs->regs[0] = (u64)(s64)(s32)BOGUS_CPUCLOCK;
-		atomic64_inc(&blocked_total);
+		count_blocked_clock();
 	}
 	return 0;
 }
@@ -364,7 +392,7 @@ static int __kprobes sys_timer_create_pre_handler(struct kprobe *kp, struct pt_r
 	clk = (clockid_t)(s32)u_regs->regs[0];
 	if (unlikely(should_block_clock(clk))) {
 		u_regs->regs[0] = (u64)(s64)(s32)BOGUS_CPUCLOCK;
-		atomic64_inc(&blocked_total);
+		count_blocked_clock();
 	}
 	return 0;
 }
@@ -476,7 +504,7 @@ static int __init cpuclock_shield_init(void)
 		active++;
 	}
 
-	pr_info(MODULE_TAG ": v1.2.1 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
+	pr_info(MODULE_TAG ": v1.2.2 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
 		active, ARRAY_SIZE(probes), uid_min, enabled);
 	return 0;
 
@@ -501,7 +529,7 @@ static void __exit cpuclock_shield_exit(void)
 		}
 	}
 	pr_info(MODULE_TAG ": unloaded (blocked_total=%lld)\n",
-		(long long)atomic64_read(&blocked_total));
+		(long long)read_blocked_total());
 }
 
 module_init(cpuclock_shield_init);
@@ -510,4 +538,4 @@ module_exit(cpuclock_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("cpuclock_shield");
 MODULE_DESCRIPTION("Minimal POSIX CPU clock side-channel shield with O(1) system-app AppID bitmap for Android GKI 6.6");
-MODULE_VERSION("1.2.1");
+MODULE_VERSION("1.2.2");

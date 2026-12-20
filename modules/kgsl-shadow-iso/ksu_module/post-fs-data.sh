@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU post-fs-data.sh (v1.7.1): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
+# KernelSU post-fs-data.sh (v1.7.2): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 KO="$MODDIR/kgsl_shadow_iso.ko"
@@ -14,7 +14,7 @@ log() {
 }
 
 : > "$LOGFILE"
-log "post-fs-data start (v1.7.1)"
+log "post-fs-data start (v1.7.2)"
 
 KVER=$("$BB" uname -r 2>/dev/null)
 IS_66=0

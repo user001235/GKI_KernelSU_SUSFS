@@ -2,7 +2,7 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.7.1 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
+ * Version: 1.7.2 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
  *                 init timer_ready gate + fail-closed OOM zero-page fallback)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
@@ -71,7 +71,7 @@
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.7.1"
+#define MOD_VER  "1.7.2"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
@@ -475,53 +475,77 @@ static void free_mm_shadow_fn(struct work_struct *work)
 
 /* ---------- Own-Context 40B Slot Sync (dirty-check + cross-page split) ---------- */
 
+/* Geometry is immutable after init. Bound bitmap traversal to the number
+ * of complete slots in the configured memstore, not the largest allocation. */
+static inline unsigned int configured_slot_limit(void)
+{
+	return min_t(unsigned long, READ_ONCE(shadow_size) /
+		     KGSL_MEMSTORE_SLOT_SIZE, KGSL_CTX_BITS);
+}
+
+static inline bool sync_slot_chunk_locked(struct kgsl_mm_shadow *entry,
+					   unsigned int page_idx, unsigned int off,
+					   unsigned int len, bool zero_out)
+{
+	struct page *dst_page = entry->pages[page_idx];
+	u8 *dst_va;
+	struct page *src_page;
+	const u8 *src_va;
+
+	if (!dst_page)
+		return false;
+
+	dst_va = (u8 *)page_address(dst_page) + off;
+	if (zero_out) {
+		memset(dst_va, 0, len);
+		return true;
+	}
+
+	src_page = READ_ONCE(orig_shadow_pages[page_idx]);
+	if (!src_page)
+		return false;
+
+	src_va = (const u8 *)page_address(src_page) + off;
+	if (!memcmp(dst_va, src_va, len))
+		return false;
+
+	memcpy(dst_va, src_va, len);
+	return true;
+}
+
+/* Caller has checked slot ID against configured_slot_limit(). The slot
+ * is 40 bytes and a page >= 4 KiB: it spans at most two pages. */
+static inline bool sync_slot_copy_locked(struct kgsl_mm_shadow *entry, u32 id,
+					  bool zero_out)
+{
+	unsigned long off = (unsigned long)id * KGSL_MEMSTORE_SLOT_SIZE;
+	unsigned int page_idx = (unsigned int)(off >> PAGE_SHIFT);
+	unsigned int page_off = (unsigned int)(off & (PAGE_SIZE - 1));
+	unsigned int first;
+	bool changed;
+
+	/* Keep the original reset guard on every individual slot. */
+	if (!zero_out && READ_ONCE(memstore_changed))
+		return false;
+
+	if (likely(page_off <= PAGE_SIZE - KGSL_MEMSTORE_SLOT_SIZE))
+		return sync_slot_chunk_locked(entry, page_idx, page_off,
+					      KGSL_MEMSTORE_SLOT_SIZE, zero_out);
+
+	first = PAGE_SIZE - page_off;
+	changed = sync_slot_chunk_locked(entry, page_idx, page_off, first, zero_out);
+	changed |= sync_slot_chunk_locked(entry, page_idx + 1, 0,
+					  KGSL_MEMSTORE_SLOT_SIZE - first, zero_out);
+	return changed;
+}
+
 static bool sync_single_slot_locked(struct kgsl_mm_shadow *entry, u32 ctx_id,
 				    bool zero_out)
 {
-	unsigned long byte_off = (unsigned long)ctx_id * KGSL_MEMSTORE_SLOT_SIZE;
-	unsigned long max_sz = READ_ONCE(shadow_size);
-	unsigned int remaining = KGSL_MEMSTORE_SLOT_SIZE;
-	bool changed = false;
-
-	if ((!zero_out && READ_ONCE(memstore_changed)) ||
-	    byte_off + KGSL_MEMSTORE_SLOT_SIZE > max_sz)
+	if (ctx_id >= configured_slot_limit())
 		return false;
 
-	while (remaining > 0) {
-		unsigned int p_idx = (unsigned int)(byte_off >> PAGE_SHIFT);
-		unsigned int p_off = (unsigned int)(byte_off & (PAGE_SIZE - 1));
-		unsigned int chunk = min_t(unsigned int, remaining, PAGE_SIZE - p_off);
-		struct page *dst_page;
-		u8 *dst_va;
-
-		if (p_idx >= KGSL_MAX_SHADOW_PAGES)
-			break;
-
-		dst_page = entry->pages[p_idx];
-		if (dst_page) {
-			dst_va = (u8 *)page_address(dst_page) + p_off;
-			if (zero_out) {
-				memset(dst_va, 0, chunk);
-				changed = true;
-			} else {
-				struct page *src_page = READ_ONCE(orig_shadow_pages[p_idx]);
-
-				if (src_page) {
-					const u8 *src_va =
-						(const u8 *)page_address(src_page) + p_off;
-					if (memcmp(dst_va, src_va, chunk) != 0) {
-						memcpy(dst_va, src_va, chunk);
-						changed = true;
-					}
-				}
-			}
-		}
-
-		byte_off += chunk;
-		remaining -= chunk;
-	}
-
-	return changed;
+	return sync_slot_copy_locked(entry, ctx_id, zero_out);
 }
 
 /* All membership changes are serialized by mm_ht_lock. */
@@ -530,7 +554,7 @@ static void update_sync_list_locked(struct kgsl_mm_shadow *entry)
 	if (entry->has_pages && entry->owned_ctx_count) {
 		if (list_empty(&entry->sync_node))
 			list_add_tail(&entry->sync_node, &sync_entries);
-	} else {
+	} else if (!list_empty(&entry->sync_node)) {
 		list_del_init(&entry->sync_node);
 	}
 }
@@ -538,13 +562,15 @@ static void update_sync_list_locked(struct kgsl_mm_shadow *entry)
 static bool sync_entry_all_owned_locked(struct kgsl_mm_shadow *entry)
 {
 	unsigned long id;
+	unsigned int limit;
 	bool changed = false;
 
 	if (READ_ONCE(memstore_changed) || !READ_ONCE(sync_own_ctx) ||
 	    !entry->has_pages || !entry->owned_ctx_count)
 		return false;
-	for_each_set_bit(id, entry->owned_ctx, KGSL_CTX_BITS)
-		changed |= sync_single_slot_locked(entry, id, false);
+	limit = configured_slot_limit();
+	for_each_set_bit(id, entry->owned_ctx, limit)
+		changed |= sync_slot_copy_locked(entry, id, false);
 	return changed;
 }
 
@@ -609,7 +635,7 @@ MODULE_PARM_DESC(inherit_sdk_sandbox, "Opt-in SDK sandbox policy inheritance (de
 
 static inline u32 rule_appid(u32 app_id)
 {
-	if (READ_ONCE(inherit_sdk_sandbox) && app_id >= 20000U && app_id <= 29999U)
+	if (app_id >= 20000U && app_id <= 29999U && READ_ONCE(inherit_sdk_sandbox))
 		return app_id - 10000U;
 	return app_id;
 }
@@ -624,7 +650,7 @@ static __always_inline bool appid_in_bitmap_rcu(u32 app_id)
 
 	rcu_read_lock();
 	bm = rcu_dereference(active_uid_bm);
-	if (bm && bm->count > 0)
+	if (bm)
 		hit = test_bit(app_id - KGSL_AID_APP_START, bm->bits);
 	rcu_read_unlock();
 	return hit;
@@ -886,8 +912,7 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 
 	if (!mm || READ_ONCE(unloading) || READ_ONCE(memstore_changed))
 		return;
-	if (ctx_id >= KGSL_CTX_BITS ||
-	    (unsigned long)(ctx_id + 1) * KGSL_MEMSTORE_SLOT_SIZE > READ_ONCE(shadow_size)) {
+	if (ctx_id >= configured_slot_limit()) {
 		atomic64_inc(&invalid_ctxs);
 		return;
 	}

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# uninstall.sh (v3.5.1) - 停止 inotifyd 监听、停用拦截并安全卸载模块
+# uninstall.sh (v3.5.2) - 停止 inotifyd 监听、停用拦截并安全卸载模块
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 PROC="/proc/path_shield"

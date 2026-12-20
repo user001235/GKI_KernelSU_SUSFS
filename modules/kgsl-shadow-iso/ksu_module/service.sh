@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU service.sh (v1.7.1): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
+# KernelSU service.sh (v1.7.2): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/config.conf"
