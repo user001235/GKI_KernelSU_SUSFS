@@ -1,10 +1,11 @@
-# Host checks
+# Checks
+Run python3 tests/test_mask.py and python3 tests/test_guard.py from this folder.
+The C harness runs the actual parser with stubbed kernel primitives. The controller
+tests use temporary simulated package, sysfs and settings endpoints. The standalone
+APK workflow also runs PolicyTest.java, builds, verifies the APK signature and
+compares all three META-INF/xposed descriptors with the source files.
 
-- C wire-format parser/getter: 105 cases, with 100 randomized masks, empty/full
-  mask, boundary bits, and invalid writes preserving the old mask (portable
-  harness invokes verbatim parser/getter code; kernel locks/bitmap ops stubbed).
-- Android resource and manifest XML parse: PASS.
-- KernelSU wrapper shell syntax (bash -n): PASS.
-- Java unit test supplied but not executed: javac unavailable on this machine.
-- APK, exact target KO, Kleaf and on-device testing: pending. This environment
-  has no Android SDK, full target kernel tree or Java compiler.
+Device checks: use a matching GKI image and module. Check module load, add one
+test package to the whitelist, verify direct IPv4 and IPv6 requests from selected
+and unselected UIDs, verify the drop counter, test new package synchronization,
+All Allow, then reboot and confirm the whitelist is retained but inactive.

@@ -19,6 +19,15 @@ prefix = r'''
 #include <stdlib.h>
 #include <errno.h>
 #define NUM_APP_UIDS 10000
+#define BITS_TO_LONGS(n) (((n)+63)/64)
+#define kcalloc(n,s,f) calloc(n,s)
+#define kfree(p) free(p)
+#define WRITE_ONCE(v,x) ((v)=(x))
+static int enabled;
+static int bitmap_empty(unsigned long *p,int n) {
+ for(int i=0;i<BITS_TO_LONGS(n);i++) if(p[i]) return 0;
+ return 1;
+}
 #define MASK_CHARS 2500
 #define BIT(n) (1UL << (n))
 #define DECLARE_BITMAP(name, n) unsigned long name[((n)+63)/64]
@@ -43,6 +52,7 @@ int main(void) {
    get_policy(out,NULL);
    if(ret==0) {
      if(strcmp(out,input)) return 11;
+     if(enabled != (strspn(input,"0")!=MASK_CHARS)) return 13;
      printf("%s",out);
    } else {
      if(ret!=-EINVAL || strcmp(out,previous)) return 12;

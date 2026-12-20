@@ -26,6 +26,11 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: "platforms;android-36 build-tools;35.0.0"
+      - name: Test kernel wire format and whitelist controller
+        working-directory: modules/uid-network-guard
+        run: |
+          python3 tests/test_mask.py
+          python3 tests/test_guard.py
       - name: Test UID policy encoder
         working-directory: modules/uid-network-guard
         run: |
@@ -38,11 +43,14 @@ jobs:
       - name: Prepare artifact
         run: |
           mkdir -p dist
-          cp modules/uid-network-guard/manager/app/build/outputs/apk/debug/app-debug.apk dist/UID-Network-Guard-0.1.0-API102.apk
+          cp modules/uid-network-guard/manager/app/build/outputs/apk/debug/app-debug.apk dist/UID-Network-Guard-0.2.0-API102.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose dist/*.apk
+          for entry in java_init.list module.prop scope.list; do
+            unzip -p dist/*.apk "META-INF/xposed/$entry" | cmp - "modules/uid-network-guard/manager/app/src/main/resources/META-INF/xposed/$entry"
+          done
           sha256sum dist/*.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: UID-Network-Guard-API102
+          name: UID-Network-Guard-0.2.0-API102
           path: dist/*.apk
           if-no-files-found: error

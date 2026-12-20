@@ -7,6 +7,7 @@
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
 #include <linux/spinlock.h>
+#include <linux/slab.h>
 #include <linux/skbuff.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
@@ -17,12 +18,13 @@
 
 static DECLARE_BITMAP(blocked, NUM_APP_UIDS);
 static DEFINE_RWLOCK(policy_lock);
+static bool enabled;
 static atomic64_t dropped = ATOMIC64_INIT(0);
 
 /* Each hex digit encodes four successive UIDs, low bit first. */
 static int set_policy(const char *val, const struct kernel_param *kp)
 {
-	DECLARE_BITMAP(next, NUM_APP_UIDS);
+	unsigned long *next;
 	size_t n = strlen(val);
 	unsigned int i, j;
 	int digit;
@@ -31,7 +33,9 @@ static int set_policy(const char *val, const struct kernel_param *kp)
 		n--;
 	if (n != MASK_CHARS)
 		return -EINVAL;
-	bitmap_zero(next, NUM_APP_UIDS);
+	next = kcalloc(BITS_TO_LONGS(NUM_APP_UIDS), sizeof(*next), GFP_KERNEL);
+	if (!next)
+		return -ENOMEM;
 	for (i = 0; i < MASK_CHARS; i++) {
 		if (val[i] >= '0' && val[i] <= '9')
 			digit = val[i] - '0';
@@ -39,15 +43,19 @@ static int set_policy(const char *val, const struct kernel_param *kp)
 			digit = val[i] - 'a' + 10;
 		else
 			digit = -1;
-		if (digit < 0)
+		if (digit < 0) {
+			kfree(next);
 			return -EINVAL;
+		}
 		for (j = 0; j < 4; j++)
 			if (digit & BIT(j))
 				__set_bit(4 * i + j, next);
 	}
 	write_lock_bh(&policy_lock);
 	bitmap_copy(blocked, next, NUM_APP_UIDS);
+	WRITE_ONCE(enabled, !bitmap_empty(next, NUM_APP_UIDS));
 	write_unlock_bh(&policy_lock);
+	kfree(next);
 	return 0;
 }
 
@@ -92,11 +100,13 @@ static unsigned int guard_out(void *priv, struct sk_buff *skb,
 	unsigned int uid;
 	bool deny;
 
+	if (!READ_ONCE(enabled))
+		return NF_ACCEPT;
 	if (!sk || !sk_fullsock(sk))
 		sk = skb->sk;
 	if (!sk || !sk_fullsock(sk))
 		return NF_ACCEPT;
-	uid = __kuid_val(sk->sk_uid);
+	uid = __kuid_val(READ_ONCE(sk->sk_uid));
 	if (uid < FIRST_APP_UID || uid >= FIRST_APP_UID + NUM_APP_UIDS)
 		return NF_ACCEPT;
 	read_lock_bh(&policy_lock);

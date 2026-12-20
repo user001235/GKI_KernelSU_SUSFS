@@ -1,133 +1,237 @@
 package dev.local.uidnetworkguard;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
+import android.provider.Settings;
+import android.app.AlertDialog;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
-import android.provider.Settings;
-import android.widget.*;
 import android.text.Editable;
 import android.text.TextWatcher;
-import java.io.IOException;
+import android.view.*;
+import android.widget.*;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
-    private final Set<Integer> marked = new TreeSet<>();
-    private final TreeMap<Integer, ArrayList<String>> groups = new TreeMap<>();
-    private TextView status;
+    private static final String RUN = "/data/adb/ksu/bin/busybox sh /data/adb/modules/uid_network_guard/guard.sh ";
+    private static final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private static final ExecutorService io = Executors.newCachedThreadPool();
+    private final Map<Integer,Group> groups = new TreeMap<>();
+    private final List<Group> visible = new ArrayList<>();
+    private final Set<Integer> allowed = new HashSet<>();
+    private final Set<String> extra = new TreeSet<>();
+    private TextView status, summary;
     private EditText search;
-    private LinearLayout rows;
-    private Button apply, refresh, clear;
-    private boolean ready;
+    private Button apply, refresh, off;
+    private CheckBox filter;
+    private ListView list;
+    private boolean busy, ready;
+    private static final class Group {
+        final int uid;
+        final List<String> packages = new ArrayList<>();
+        String title, match;
+        Group(int id) { uid=id; }
+    }
+    private int dp(int v) { return Math.round(getResources().getDisplayMetrics().density*v); }
+    private TextView label(LinearLayout parent, String text, int sp) {
+        TextView t=new TextView(this); t.setTextSize(sp); t.setText(text);
+        t.setPadding(0,dp(4),0,dp(4)); parent.addView(t); return t;
+    }
+    private Button action(LinearLayout bar,String name,Runnable run) {
+        Button b=new Button(this); b.setText(name); b.setOnClickListener(v->run.run());
+        bar.addView(b,new LinearLayout.LayoutParams(0,-2,1)); return b;
+    }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        LinearLayout root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setPadding(24, 24, 24, 24);
-        status = new TextView(this); root.addView(status);
-        TextView info = new TextView(this);
-        info.setText("选择需要限制普通出站 IP 网络的第三方应用（同 UID 一起管理）。网络状态保持真实。规则仅本次开机有效。"); root.addView(info);
-        search = new EditText(this); search.setSingleLine(); search.setHint("搜索应用 / 包名 / UID"); root.addView(search);
-        LinearLayout bar = new LinearLayout(this);
-        refresh = button("刷新", bar, () -> load());
-        clear = button("全放行", bar, () -> { marked.clear(); draw(); confirm(); });
-        apply = button("应用规则", bar, this::confirm); root.addView(bar);
-        button("VPN 设置（系统始终开启 / 阻止无 VPN 连接）", root,
-            () -> startActivity(new Intent(Settings.ACTION_VPN_SETTINGS)));
-        ScrollView scrolling = new ScrollView(this); rows = new LinearLayout(this); rows.setOrientation(LinearLayout.VERTICAL); scrolling.addView(rows);
-        root.addView(scrolling, new LinearLayout.LayoutParams(-1, 0, 1));
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars());
-            root.setPadding(24 + bars.left, 24 + bars.top, 24 + bars.right, 24 + bars.bottom);
-            return insets;
+        LinearLayout root=new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL);
+        root.setOnApplyWindowInsetsListener((v,insets)->{
+            android.graphics.Insets b=insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            int x=dp(16);
+            v.setPadding(x+b.left,b.top+dp(8),x+b.right,b.bottom+dp(8)); return insets;
         });
+        LinearLayout top=new LinearLayout(this); top.setGravity(Gravity.CENTER_VERTICAL); root.addView(top);
+        TextView heading=label(top,"联网白名单",24);
+        heading.setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
+        Button vpn=new Button(this); vpn.setText("VPN 设置"); top.addView(vpn);
+        vpn.setOnClickListener(v->{
+            try { startActivity(new Intent(Settings.ACTION_VPN_SETTINGS)); }
+            catch (RuntimeException e) { Toast.makeText(this,"请从系统设置打开 VPN",Toast.LENGTH_SHORT).show(); }
+        });
+        status=label(root,"",14);
+        label(root,"勾选允许联网的应用。系统、管理器和 VPN 服务自动放行。共享 UID 一起生效。",14);
+        search=new EditText(this); search.setSingleLine(); search.setHint("搜索应用、包名或 UID"); root.addView(search);
+        filter=new CheckBox(this); filter.setText("仅看白名单"); root.addView(filter);
+        summary=label(root,"",14);
+        list=new ListView(this);
+        list.setAdapter(adapter); root.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout bar=new LinearLayout(this); root.addView(bar);
+        refresh=action(bar,"刷新",this::load);
+        off=action(bar,"全放行",()->confirm(false));
+        apply=action(bar,"应用白名单",()->confirm(true));
         setContentView(root);
+        filter.setOnCheckedChangeListener((v,c)->draw());
         search.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int c, int f) { }
-            public void onTextChanged(CharSequence s, int a, int b, int c) { draw(); }
-            public void afterTextChanged(Editable e) { }
+            public void beforeTextChanged(CharSequence s,int a,int b,int c) {}
+            public void onTextChanged(CharSequence s,int a,int b,int c) { draw(); }
+            public void afterTextChanged(Editable e) {}
         });
+        if (android.os.Process.myUid()/100000!=0) {
+            status.setText("请在手机主用户中打开此管理器"); setBusy(true); return;
+        }
         load();
     }
-    Button button(String label, LinearLayout parent, Runnable action) {
-        Button b = new Button(this); b.setText(label); b.setOnClickListener(v -> action.run()); parent.addView(b); return b;
+    private final BaseAdapter adapter=new BaseAdapter() {
+        public int getCount(){return visible.size();}
+        public Group getItem(int i){return visible.get(i);}
+        public long getItemId(int i){return getItem(i).uid;}
+        public boolean hasStableIds(){return true;}
+        public View getView(int i,View old,ViewGroup parent) {
+            CheckBox box=old instanceof CheckBox ? (CheckBox)old : new CheckBox(MainActivity.this);
+            Group g=getItem(i);
+            box.setOnCheckedChangeListener(null);
+            box.setPadding(dp(8),dp(10),dp(4),dp(10));
+            box.setText(g.title); box.setChecked(allowed.contains(g.uid)); box.setEnabled(!busy && ready);
+            box.setOnCheckedChangeListener((v,yes)->{
+                if (busy || !ready) return;
+                if (yes) allowed.add(g.uid); else allowed.remove(g.uid);
+                if (filter.isChecked()) draw(); else updateCount();
+            });
+            return box;
+        }
+    };
+    private void setBusy(boolean value) {
+        busy=value; apply.setEnabled(!busy && ready); refresh.setEnabled(!busy);
+        off.setEnabled(!busy); adapter.notifyDataSetChanged();
     }
-    private void busy(boolean yes) { ready = !yes; apply.setEnabled(!yes); refresh.setEnabled(!yes); clear.setEnabled(!yes); }
-    private void load() {
-        busy(true); status.setText("检查 KO 与应用 UID…");
-        worker.execute(() -> {
-            try {
-                PackageManager pm = getPackageManager(); TreeMap<Integer, ArrayList<String>> result = new TreeMap<>(); Set<Integer> excluded = new HashSet<>();
-                for (ApplicationInfo a : pm.getInstalledApplications(0)) {
-                    if (a.uid < Policy.FIRST || a.uid >= Policy.END) continue;
-                    if ((a.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0 || a.packageName.equals(getPackageName())) { excluded.add(a.uid); continue; }
-                    String name = String.valueOf(a.loadLabel(pm));
-                    result.computeIfAbsent(a.uid, u -> new ArrayList<>()).add(name + "  " + a.packageName);
-                }
-                for (int uid : excluded) result.remove(uid);
-                // Do not block any registered VPN service app; avoid breaking the tunnel itself.
-                Intent vpn = new Intent("android.net.VpnService");
-                for (android.content.pm.ResolveInfo r : pm.queryIntentServices(vpn, 0)) {
-                    if (r.serviceInfo != null && r.serviceInfo.applicationInfo != null) result.remove(r.serviceInfo.applicationInfo.uid);
-                }
-                String out = root("cat " + Policy.SYSFS + " && cat " + Policy.STATS);
-                String[] lines = out.trim().split("\\s+");
-                if (lines.length != 2 || !Policy.valid(lines[0]) || !lines[1].matches("[0-9]+")) throw new IOException("KO 输出无效");
-                String mask = lines[0]; String stats = lines[1];
-                runOnUiThread(() -> {
-                    groups.clear(); groups.putAll(result); marked.clear();
-                    for (int uid : groups.keySet()) if (Policy.blocked(mask, uid)) marked.add(uid);
-                    status.setText("KO 已加载｜累计丢弃 " + stats + " 个数据包｜当前应用 " + groups.size() + " 组 UID");
-                    busy(false); draw();
-                });
-            } catch (Exception e) { runOnUiThread(() -> { ready = false; apply.setEnabled(false); clear.setEnabled(false); refresh.setEnabled(true); status.setText("KO 未加载或 Root 访问失败：" + e.getMessage()); }); }
-        });
+    private void updateCount() {
+        summary.setText("白名单 "+allowed.size()+" 组  ·  应用后限制 "+(groups.size()-allowed.size())+" 组 UID");
     }
     private void draw() {
-        if (rows == null) return; rows.removeAllViews(); String q = search.getText().toString().toLowerCase(Locale.ROOT);
-        List<Map.Entry<Integer,ArrayList<String>>> entries = new ArrayList<>(groups.entrySet());
-        entries.sort(Comparator.<Map.Entry<Integer,ArrayList<String>>,Boolean>comparing(e -> marked.contains(e.getKey())).thenComparingInt(Map.Entry::getKey));
-        for (Map.Entry<Integer,ArrayList<String>> e : entries) {
-            int uid = e.getKey(); String title = "UID " + uid + "\n" + String.join("\n", e.getValue());
-            if (!title.toLowerCase(Locale.ROOT).contains(q)) continue;
-            CheckBox check = new CheckBox(this); check.setText(title); check.setChecked(marked.contains(uid));
-            check.setOnCheckedChangeListener((v, checked) -> { if (checked) marked.add(uid); else marked.remove(uid); apply.setText("应用规则 (" + marked.size() + ")"); }); rows.addView(check);
-        }
-        apply.setText("应用规则 (" + marked.size() + ")");
+        String q=search.getText().toString().trim().toLowerCase(Locale.ROOT);
+        visible.clear();
+        for (Group g:groups.values())
+            if ((!filter.isChecked() || allowed.contains(g.uid)) && g.match.contains(q)) visible.add(g);
+        visible.sort(Comparator.comparing((Group g)->allowed.contains(g.uid)).thenComparing(g->g.match));
+        adapter.notifyDataSetChanged(); updateCount();
     }
-    private void confirm() {
-        if (!ready) return;
-        Set<Integer> target = new TreeSet<>(marked);
-        new AlertDialog.Builder(this).setTitle("确认网络限制")
-            .setMessage("将对 " + target.size() + " 组 UID 阻止出站 IP 流量。应用会离线，VPN 状态查询不变。规则可随时清空。").setNegativeButton("取消", null)
-            .setPositiveButton("应用", (d, i) -> applyMask(target)).show();
-    }
-    private void applyMask(Set<Integer> target) {
-        String mask = Policy.encode(target); busy(true); status.setText("写入并验证网络规则…");
-        worker.execute(() -> {
+    private void load() {
+        ready=false; setBusy(true); status.setText("正在读取系统和第三方应用…");
+        worker.execute(()->{
             try {
-                String sys = Policy.SYSFS;
-                String script = "set -e; old=$(cat " + sys + "); boot=$(settings get global boot_count); "
-                    + "case \"$boot\" in ''|*[!0-9]*) exit 2;; esac; "
-                    + "rollback() { printf '%s\\n' \"$old\" > " + sys + " || :; settings delete global " + Policy.KEY + " >/dev/null 2>&1 || :; }; "
-                    + "trap rollback EXIT; printf '%s\\n' '" + mask + "' > " + sys + "; "
-                    + "[ \"$(cat " + sys + ")\" = '" + mask + "' ]; "
-                    + "settings put global " + Policy.KEY + " \"$boot:" + mask + "\"; "
-                    + "[ \"$(settings get global " + Policy.KEY + ")\" = \"$boot:" + mask + "\" ]; trap - EXIT; printf 'OK\\n'";
-                if (!root(script).trim().equals("OK")) throw new IOException("写入校验失败");
-                runOnUiThread(this::load);
-            } catch (Exception e) { runOnUiThread(() -> { status.setText("规则应用失败：" + e.getMessage()); busy(false); }); }
+                String[] lines=root("list","").split("\\r?\\n");
+                String[] h=lines[0].split(" ");
+                if (h.length!=4 || !h[0].equals("STATE") || !h[1].matches("on|off")
+                    || !h[2].matches("[0-9]+") || !Policy.valid(h[3])) throw new IOException("KO 返回的状态无效");
+                PackageManager pm=getPackageManager();
+                Map<String,ApplicationInfo> installed=new HashMap<>();
+                Set<Integer> protectedIds=new HashSet<>();
+                for (ApplicationInfo a:pm.getInstalledApplications(PackageManager.MATCH_DISABLED_COMPONENTS)) {
+                    installed.put(a.packageName,a);
+                    if ((a.flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0 ||
+                        a.uid==android.os.Process.myUid()) protectedIds.add(a.uid);
+                }
+                Map<Integer,Group> next=new TreeMap<>();
+                Set<Integer> white=new HashSet<>();
+                Set<String> protectedNames=new TreeSet<>();
+                for(int i=1;i<lines.length;i++) {
+                    String[] t=lines[i].split(" ");
+                    if(t.length!=4 || !t[0].equals("ROW") || !t[1].matches("[0-9]+") ||
+                       !t[2].matches("[A-Za-z0-9_][A-Za-z0-9_.]*") || !t[3].matches("[01]"))
+                        throw new IOException("应用清单格式异常");
+                    int uid=Integer.parseInt(t[1]);
+                    if(uid<Policy.FIRST || uid>=Policy.END) throw new IOException("UID 超出范围");
+                    ApplicationInfo a=installed.get(t[2]);
+                    if (a!=null && a.uid!=uid) throw new IOException("应用正在更新，请刷新");
+                    if (protectedIds.contains(uid)) {
+                        if (a!=null && (a.flags & (ApplicationInfo.FLAG_SYSTEM|ApplicationInfo.FLAG_UPDATED_SYSTEM_APP))!=0)
+                            protectedNames.add(t[2]);
+                        continue;
+                    }
+                    next.computeIfAbsent(uid,Group::new).packages.add(t[2]);
+                    if (t[3].equals("1")) white.add(uid);
+                }
+                for(Group g:next.values()) {
+                    Collections.sort(g.packages);
+                    List<String> names=new ArrayList<>();
+                    for(String p:g.packages) {
+                        ApplicationInfo a=installed.get(p);
+                        String n=a==null?p:String.valueOf(a.loadLabel(pm)).replace('\n',' ');
+                        names.add(n.equals(p)?p:n+"  ·  "+p);
+                    }
+                    g.title=String.join("\n",names)+"\nUID "+g.uid+(Policy.blocked(h[3],g.uid)?"  ·  当前限制":"  ·  当前放行");
+                    g.match=g.title.toLowerCase(Locale.ROOT);
+                }
+                int count=0;
+                for(int u=Policy.FIRST;u<Policy.END;u++) if(Policy.blocked(h[3],u)) count++;
+                String report=(h[1].equals("on")?"白名单已启用":"白名单未启用")+"  ·  当前限制 "+count+" 组  ·  已丢弃 "+h[2]+" 包";
+                runOnUiThread(()->{
+                    if(isDestroyed() || isFinishing()) return;
+                    groups.clear(); groups.putAll(next); allowed.clear(); allowed.addAll(white);
+                    extra.clear(); extra.addAll(protectedNames);
+                    status.setText(report); ready=true; setBusy(false); draw();
+                });
+            } catch(Exception e) { failed(e); }
         });
     }
-    private static String root(String script) throws Exception {
-        Process p = new ProcessBuilder("su", "-c", script).redirectErrorStream(true).start();
-        if (!p.waitFor(30, TimeUnit.SECONDS)) { p.destroyForcibly(); throw new IOException("Root 命令超时"); }
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (p.exitValue() != 0) throw new IOException("Root 命令失败 (" + p.exitValue() + ") " + out.trim());
-        return out;
+    private void failed(Exception e) {
+        runOnUiThread(()->{
+            if(isDestroyed() || isFinishing()) return;
+            ready=false; setBusy(false);
+            status.setText("操作失败，请检查 KSU 授权和 0.2.0 模块，再刷新。"+e.getMessage());
+        });
     }
-    @Override protected void onDestroy() { super.onDestroy(); worker.shutdownNow(); }
+    private void confirm(boolean enable) {
+        if(busy || (enable && !ready)) return;
+        Set<Integer> blocked=new TreeSet<>(groups.keySet()); blocked.removeAll(allowed);
+        StringBuilder input=new StringBuilder();
+        if(enable) {
+            input.append(Policy.encode(blocked)).append('\n');
+            for(int uid:allowed) for(String p:groups.get(uid).packages) input.append("A ").append(p).append('\n');
+            for(String p:extra) input.append("P ").append(p).append('\n');
+        }
+        String message=enable ? "将限制 "+blocked.size()+" 组第三方 UID 的出站 IP 流量，白名单放行 "+allowed.size()+" 组。"
+             +"新装应用将在同步后纳入。名单会保存，重启后需再次启用。"
+             : "立即解除网络限制，保留上次应用的白名单。";
+        new AlertDialog.Builder(this).setTitle(enable?"启用联网白名单？":"全部放行？").setMessage(message)
+            .setNegativeButton("取消",null).setPositiveButton(enable?"确认启用":"全放行",(d,i)->{
+                setBusy(true); status.setText("正在写入并核对规则…");
+                worker.execute(()->{
+                    try {
+                        if (!root(enable?"on":"off",input.toString()).trim().equals("OK")) throw new IOException("写入结果异常");
+                        runOnUiThread(()->{ if(!isDestroyed() && !isFinishing()) load(); });
+                    } catch(Exception e){ failed(e); }
+                });
+            }).show();
+    }
+    private static String root(String command,String data) throws Exception {
+        Process proc=new ProcessBuilder("su","-c",RUN+command).redirectErrorStream(true).start();
+        Future<String> reader=io.submit(()->{
+            try (InputStream in=proc.getInputStream(); ByteArrayOutputStream bytes=new ByteArrayOutputStream()) {
+                byte[] b=new byte[8192]; int n;
+                while ((n=in.read(b))!=-1) {
+                    if (bytes.size()+n>4194304) throw new IOException("Root 输出过大");
+                    bytes.write(b,0,n);
+                }
+                return bytes.toString("UTF-8");
+            }
+        });
+        Future<?> writer=io.submit(()->{
+            try(OutputStream out=proc.getOutputStream()) { out.write(data.getBytes(StandardCharsets.UTF_8)); }
+            return null;
+        });
+        try {
+            if(!proc.waitFor(45,TimeUnit.SECONDS)) throw new IOException("Root 操作超时");
+            String out=reader.get(5,TimeUnit.SECONDS);
+            if(proc.exitValue()!=0) throw new IOException("("+proc.exitValue()+") "+out.substring(0,Math.min(180,out.length())).trim());
+            writer.get(5,TimeUnit.SECONDS);
+            return out;
+        } finally {
+            if(proc.isAlive()) proc.destroyForcibly();
+            reader.cancel(true); writer.cancel(true);
+        }
+    }
 }

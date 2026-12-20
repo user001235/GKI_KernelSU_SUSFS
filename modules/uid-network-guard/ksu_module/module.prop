@@ -1,6 +1,6 @@
 id=uid_network_guard
 name=UID Network Guard
-version=0.1.0
-versionCode=1
+version=0.2.0
+versionCode=2
 author=Network Privacy Guard contributors
-description=Explicit opt-in outbound IP firewall. Real network state preserved. Default allow.
+description=主用户第三方应用出站网络白名单。系统、管理器和 VPN 服务自动放行，手动确认后生效。
