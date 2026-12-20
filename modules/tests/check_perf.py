@@ -89,7 +89,7 @@ static void fput(struct file *f) { assert(refs); refs--; }
 static struct inode *file_inode(struct file *f) { return f->inode; }
 static bool global_eacces=true, target=true;
 static bool is_target_process(void) { return target; }
-static atomic64_t stat_eacces_rewritten;
+static atomic64_t stat_eacces_rewritten, stat_eperm_rewritten, stat_enotdir_rewritten;
 #define IS_ENABLED(c) (c)
 static bool config_compat;
 #define CONFIG_COMPAT config_compat
@@ -122,7 +122,7 @@ int main(void) {
         target=flags&1;global_eacces=flags&2;registration_complete=flags&4;
         bool apply=flags==7;
         for (long val=-4095;val<=4095;val++) {
-            long expected=(apply && val==-EACCES)?-ENOENT:val;
+            long expected=(apply && (val==-EACCES || val==-EPERM || val==-ENOTDIR))?-ENOENT:val;
             assert(run_return(&ri,&r,val,false)==expected);
             assert(shield_errno(val,apply)==expected);
             cases++;
@@ -134,17 +134,23 @@ int main(void) {
     target=global_eacces=registration_complete=true;
     for (unsigned k=0;k<20000;k++) {
         long val=(long)(int32_t)rnd();
-        assert(shield_errno(val,true)==(val==-EACCES?-ENOENT:val));
+        assert(shield_errno(val,true)==((val==-EACCES || val==-EPERM || val==-ENOTDIR)?-ENOENT:val));
     }
     mp.kind=PROBE_FD_ONE;
     args.regs[0]=2;r.regs[0]=(unsigned long)&args;
     assert(!scoped_entry(&ri,&r)&&data.count==1&&!refs);
     assert(run_return(&ri,&r,-EACCES,true)==-ENOENT&&!refs);
     assert(run_return(&ri,&r,123,true)==123&&!refs);
-    assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOTDIR&&!refs);
+    assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOENT&&!refs);
+    assert(run_return(&ri,&r,-EPERM,true)==-ENOENT&&!refs);
+    assert(run_return(&ri,&r,-EINVAL,true)==-EINVAL&&!refs);
+    assert(run_return(&ri,&r,-ENOENT,true)==-ENOENT&&!refs);
+    assert(stat_eacces_rewritten==2 && stat_eperm_rewritten==2 && stat_enotdir_rewritten==2);
     fdtable[2]=&replacement;
     assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
-    assert(stat_fd_scope_skipped==1);
+    assert(run_return(&ri,&r,-EPERM,true)==-EPERM&&!refs);
+    assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOTDIR&&!refs);
+    assert(stat_fd_scope_skipped==3);
     fdtable[2]=&a;
     for (unsigned fd=4;fd<=7;fd++) {
         args.regs[0]=fd;r.regs[0]=(unsigned long)&args;
@@ -161,8 +167,11 @@ int main(void) {
     assert(!scoped_entry(&ri,&r)&&data.count==2&&!refs);
     fdtable[3]=NULL;
     assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
-    assert(stat_fd_scope_skipped==2);
+    assert(stat_fd_scope_skipped==4);
     target=false;assert(run_return(&ri,&r,-EACCES,true)==-EACCES&&!refs);
+    assert(run_return(&ri,&r,-EPERM,true)==-EPERM&&!refs);
+    assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOTDIR&&!refs);
+    assert(stat_eacces_rewritten==3 && stat_eperm_rewritten==2 && stat_enotdir_rewritten==2);
     printf("Path final errno: %u exhaustive scoped decisions, 20000 randomized values, FD scope and registration checks PASS\n",cases);
 }
 '''

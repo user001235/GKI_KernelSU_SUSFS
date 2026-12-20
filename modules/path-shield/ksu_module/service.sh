@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v4.0.0) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v4.0.1) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -64,8 +64,9 @@ if [ ! -w "$PROC" ]; then
 fi
 
 # Refuse to enable an old KO or a partially registered profile.
-if ! "$BB" grep -q '^policy: errno_only$' "$PROC"; then
-    log "ERROR: old path_shield.ko loaded; restart with v4.0.0"
+if ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
+   ! "$BB" grep -q '^errno_mask: EACCES EPERM ENOTDIR$' "$PROC"; then
+    log "ERROR: old path_shield.ko loaded; restart with v4.0.1"
     exit 1
 fi
 if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then

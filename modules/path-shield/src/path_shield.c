@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Path Shield 4.0 - final filesystem syscall errno normalization.
+ * Path Shield 4.0.1 - final filesystem syscall errno normalization.
  * Android GKI 6.6 arm64, with separate AArch32 syscall table coverage.
  *
  * No LSM decisions, path resolution, directory data, FD contents, credentials
- * or successful syscall results are changed. Only an already-denied syscall
- * returning -EACCES may be presented as -ENOENT to the configured UID scope.
+ * or successful syscall results are changed. Only final -EACCES, -EPERM or
+ * -ENOTDIR from the existing filesystem syscall scope become -ENOENT.
  */
 
 #include <linux/module.h>
@@ -49,7 +49,7 @@ MODULE_PARM_DESC(enabled, "Master switch (1=enabled, 0=disabled)");
 
 static bool global_eacces = true;
 module_param(global_eacces, bool, 0644);
-MODULE_PARM_DESC(global_eacces, "Convert final filesystem syscall -EACCES to -ENOENT for target UIDs");
+MODULE_PARM_DESC(global_eacces, "Convert final filesystem EACCES/EPERM/ENOTDIR to ENOENT for target UIDs");
 
 /*
  * uid_mode:
@@ -70,6 +70,8 @@ module_param(max_uid, uint, 0644);
 MODULE_PARM_DESC(max_uid, "Maximum UID when uid_mode=1 (0=unlimited)");
 
 static atomic64_t stat_eacces_rewritten = ATOMIC64_INIT(0);
+static atomic64_t stat_eperm_rewritten = ATOMIC64_INIT(0);
+static atomic64_t stat_enotdir_rewritten = ATOMIC64_INIT(0);
 
 struct exempt_bitmap {
 	DECLARE_BITMAP(bits, APPID_BITMAP_BITS);
@@ -156,10 +158,12 @@ static __always_inline bool is_target_process(void)
 	}
 }
 
-/* Only true EACCES final results are eligible, never EPERM/ENOTDIR or success. */
+/* Normalize only the three selected errors; leave every other result intact. */
 static long shield_errno(long result, bool apply)
 {
-	return apply && result == -EACCES ? -ENOENT : result;
+	if (apply && (result == -EACCES || result == -EPERM || result == -ENOTDIR))
+		return -ENOENT;
+	return result;
 }
 
 enum probe_kind {
@@ -275,12 +279,22 @@ static int direct_return(struct kretprobe_instance *ri, struct pt_regs *regs)
 	long orig = (long)regs->regs[0];
 	long result;
 
-	if (orig != -EACCES)
+	if (shield_errno(orig, true) == orig)
 		return 0;
 	result = shield_errno(orig, should_apply());
 	if (result != orig) {
 		regs->regs[0] = (unsigned long)result;
-		atomic64_inc(&stat_eacces_rewritten);
+		switch (orig) {
+		case -EACCES:
+			atomic64_inc(&stat_eacces_rewritten);
+			break;
+		case -EPERM:
+			atomic64_inc(&stat_eperm_rewritten);
+			break;
+		case -ENOTDIR:
+			atomic64_inc(&stat_enotdir_rewritten);
+			break;
+		}
 	}
 	return 0;
 }
@@ -289,8 +303,9 @@ static int scoped_return(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	const struct fd_probe_data *data = (const void *)ri->data;
 	unsigned int i;
+	long orig = (long)regs->regs[0];
 
-	if ((long)regs->regs[0] != -EACCES || !should_apply())
+	if (shield_errno(orig, true) == orig || !should_apply())
 		return 0;
 	if (data->count < 1 || data->count > ARRAY_SIZE(data->fds))
 		return 0;
@@ -597,7 +612,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	bool ready = smp_load_acquire(&probe_init_done);
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v4.0.0 ===\npolicy: errno_only\n");
+	seq_puts(m, "=== path_shield LKM v4.0.1 ===\npolicy: errno_only\nerrno_mask: EACCES EPERM ENOTDIR\n");
 	seq_printf(m, "compat_enabled:  %d\n", IS_ENABLED(CONFIG_COMPAT));
 	seq_printf(m, "sdk_sandbox_inherit: %d\n", READ_ONCE(inherit_sdk_sandbox));
 	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled));
@@ -635,8 +650,10 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	seq_puts(m, "\nabi_coverage: ");
 	for (i = 0; i < ARRAY_SIZE(abi_total); i++)
 		seq_printf(m, " %s=%u/%u", abi_names[i], abi_active[i], abi_total[i]);
-	seq_printf(m, "\nstats:           eacces->enoent=%lld, fd_scope_changed=%lld\n",
+	seq_printf(m, "\nstats:           eacces->enoent=%lld, eperm->enoent=%lld, enotdir->enoent=%lld, fd_scope_changed=%lld\n",
 		   (long long)atomic64_read(&stat_eacces_rewritten),
+		   (long long)atomic64_read(&stat_eperm_rewritten),
+		   (long long)atomic64_read(&stat_enotdir_rewritten),
 		   (long long)atomic64_read(&stat_fd_scope_skipped));
 
 	seq_puts(m, "\n[active_gates]\n");
@@ -747,10 +764,10 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 		WRITE_ONCE(global_eacces, val != 0);
 	} else if ((strcmp(cmd, "include_eperm") == 0 ||
 		    strcmp(cmd, "include_enotdir") == 0) && arg) {
-		/* Accept disabled legacy flags, reject requests to change other errors. */
+		/* Fixed three-error profile; older individual switches are obsolete. */
 		if (kstrtol(arg, 10, &val))
 			ret = -EINVAL;
-		else if (val != 0)
+		else if (val != 1)
 			ret = -EOPNOTSUPP;
 	} else if (strcmp(cmd, "uid_mode") == 0 && arg) {
 		if (kstrtol(arg, 10, &val) || val < 0 || val > 2) {
@@ -815,6 +832,8 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "reset_stats") == 0) {
 		atomic64_set(&stat_eacces_rewritten, 0);
+		atomic64_set(&stat_eperm_rewritten, 0);
+		atomic64_set(&stat_enotdir_rewritten, 0);
 		atomic64_set(&stat_fd_scope_skipped, 0);
 	} else {
 		ret = -EINVAL;
@@ -906,7 +925,7 @@ static int __init path_shield_init(void)
 	if (active != expected)
 		pr_warn(MODULE_TAG ": DEGRADED: %u/%u probes registered; disabled; inspect /proc/%s\n",
 			active, expected, PROC_ENTRY_NAME);
-	pr_info(MODULE_TAG ": v4.0.0 loaded: %u/%u applicable gates, errno_only\n",
+	pr_info(MODULE_TAG ": v4.0.1 loaded: %u/%u applicable gates, errno_only\n",
 		active, expected);
 	return 0;
 }
@@ -924,12 +943,12 @@ static void __exit path_shield_exit(void)
 	clear_exempt_uids_locked();
 	mutex_unlock(&cfg_mutex);
 	synchronize_rcu();
-	pr_info(MODULE_TAG ": v4.0.0 unloaded\n");
+	pr_info(MODULE_TAG ": v4.0.1 unloaded\n");
 }
 
 module_init(path_shield_init);
 module_exit(path_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
-MODULE_DESCRIPTION("Android GKI 6.6 filesystem syscall EACCES errno normalization");
-MODULE_VERSION("4.0.0");
+MODULE_DESCRIPTION("Android GKI 6.6 filesystem syscall EACCES/EPERM/ENOTDIR errno normalization");
+MODULE_VERSION("4.0.1");

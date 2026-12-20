@@ -21,3 +21,8 @@
 - 注册结果逐项记录 ABI、组别、errno、两类 nmissed；未启用的可选内核功能显示 N/A。任何适用候选入口注册失败均令策略保持停用，且 /proc/path_shield 保留诊断；启用前须 COMPLETE。root 与原 AppID/系统应用豁免保留。升级时旧 KO 不予开启。
 - 测试：check_three.py、check_perf.py（65,528 组穷举错误码/开关组合、20,000 组随机值，FD 类型及换绑模拟）、脚本语法、实际原生/兼容表符号与 ABI 去重核对；KGSL 与 CPUClock 源码及 Seccomp 补丁未改动。
 - 编译接入仍使用原 Kleaf 目标和打包流程；未触发完整内核编译或真机运行。实际注册与漏触发查看 `su -c 'cat /proc/path_shield'`，若 DEGRADED 请先定位逐项 errno。
+
+## Path Shield 4.0.1 — 三错误统一返回 ENOENT
+- 按用户更新要求，将原有 125 个文件系统候选入口最终的 `-EACCES`、`-EPERM`、`-ENOTDIR` 都归一为 `-ENOENT`。直接与 FD 范围回调共用同一错误判断，保留 FD 类型/身份检查、UID 豁免、严格注册门控、真实权限决策、成功返回及其余错误值。非文件系统范围不扩展。
+- 保留原 `global_eacces` 总开关名称兼容旧配置；三类转换作为固定模式，单独旧开关仍由启动脚本忽略。/proc/path_shield 显示 errno_mask 与逐类转换次数，reset_stats 同步清零三类计数。加载/热重载检查新 errno_mask，避免旧 4.0.0 KO 被误当作新版。
+- 回归测试通过：65,528 组穷举、20,000 组随机结果、三类计数与 FD 范围模拟、三模块主机回归、脚本语法检查。不触发完整内核编译或真机加载。

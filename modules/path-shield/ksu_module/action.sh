@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# action.sh (v4.0.0) - 失败保护热重载（含系统应用位图刷新）
+# action.sh (v4.0.1) - 失败保护热重载（含系统应用位图刷新）
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/rules.conf"
@@ -23,8 +23,9 @@ write_proc() {
 }
 
 write_proc "enable 0" || exit 1
-if ! "$BB" grep -q '^policy: errno_only$' "$PROC"; then
-    echo "[!] 当前仍是旧版 KO，请重启加载 v4.0.0。"
+if ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
+   ! "$BB" grep -q '^errno_mask: EACCES EPERM ENOTDIR$' "$PROC"; then
+    echo "[!] 当前仍是旧版 KO，请重启加载 v4.0.1。"
     exit 1
 fi
 if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then

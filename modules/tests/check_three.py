@@ -250,7 +250,7 @@ int main(void) {
     assert((uint32_t)BOGUS_CPUCLOCK == 0x80000003U);
     for (long err=-4095;err<=4095;err++) {
         assert(shield_errno(err,false)==err);
-        assert(shield_errno(err,true)==(err==-EACCES ? -ENOENT : err));
+        assert(shield_errno(err,true)==((err==-EACCES || err==-EPERM || err==-ENOTDIR) ? -ENOENT : err));
     }
     struct kgsl_mm_shadow entry = {0};
     struct page a[8], b[8];
