@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v3.5.2) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v3.5.3) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -62,6 +62,12 @@ fi
 if [ ! -w "$PROC" ]; then
     log "ERROR: $PROC not writable"
     exit 0
+fi
+
+# A successful insmod only says the mandatory probe registered.
+# Leave prior coverage enabled, but expose degraded registration in boot logs.
+if "$BB" grep -q '^registration_state: DEGRADED' "$PROC"; then
+    log "WARN: Path Shield probe set is incomplete; inspect $PROC (registration errno and missed counters)"
 fi
 
 FINAL_ENABLE="1"
