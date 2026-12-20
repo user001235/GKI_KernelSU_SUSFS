@@ -1,6 +1,6 @@
 id=kgsl_shadow_iso
 name=KGSL 私有影子页隔离 (GKI 6.6)
-version=v1.7.0
-versionCode=170
+version=v1.7.1
+versionCode=171
 author=kgsl_shadow_iso
 description=基于 GKI 6.6 的高通 SM8750 (/dev/kgsl-3d0) 私有影子页隔离内核模块：新增 O(1) RCU AppID 位图与 inotifyd 自动监听，精准放行系统分区应用（含 /data/app 更新的系统应用），仅为第三方应用分配独立零页并按需自适应同步自身 GPU 上下文槽位。

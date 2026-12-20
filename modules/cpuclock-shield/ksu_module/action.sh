@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# POSIX CPU Clock Shield v1.2.0 - KernelSU Action button（严格失败保护：同步失败时拒绝启用）
+# POSIX CPU Clock Shield v1.2.1 - KernelSU Action button（严格失败保护：同步失败时拒绝启用）
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 PARAM_DIR="${PARAM_DIR:-/sys/module/cpuclock_shield/parameters}"
@@ -70,7 +70,7 @@ CUR_EXEMPT_CNT=$("$BB" cat "$PARAM_DIR/exempt_count" 2>/dev/null)
 CUR_BLOCKED=$("$BB" cat "$PARAM_DIR/blocked_count" 2>/dev/null)
 
 echo "========================================"
-echo "POSIX CPU Clock Shield v1.2.0 状态切换成功"
+echo "POSIX CPU Clock Shield v1.2.1 状态切换成功"
 echo "----------------------------------------"
 echo "当前状态     : $NEW_STATE (内核实测: $ACTUAL_ENABLED)"
 echo "拦截 AppID ≥ : ${CUR_UID_MIN:-10000}"

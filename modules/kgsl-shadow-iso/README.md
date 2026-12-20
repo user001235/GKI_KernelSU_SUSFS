@@ -1,8 +1,8 @@
-# KGSL 私有影子页隔离 v1.7.0 (Android GKI 6.6 LKM + KernelSU)
+# KGSL 私有影子页隔离 v1.7.1 (Android GKI 6.6 LKM + KernelSU)
 
 基于实机 `kgsl_shadow_report.txt`、真实 `msm_kgsl.ko` 反汇编与实机 tombstone 定位结果打磨的 **SM8750 `/dev/kgsl-3d0` memstore 私有影子页隔离**完整工程。
 
-## v1.7.0 核心特性
+## v1.7.1 核心特性
 
 默认按 AppID 放行系统应用，包括更新到 /data/app 的系统应用。
 
@@ -18,4 +18,4 @@
 
 ## GKI 6.6 构建
 
-选择 Android 15 GKI 6.6 LTS、KernelSU 和 4 KB 页，Kleaf 会随内核构建 Path Shield、KGSL 和 CPU Clock Shield。CI 核对 KGSL 的 vermagic 与当次内核版本，并将 `kgsl_shadow_iso.ko` 和 `kgsl_shadow_iso_ksu_v1.7.0.zip` 上传到 `*-KGSLShadowIso`。
+选择 Android 15 GKI 6.6 LTS、KernelSU 和 4 KB 页，Kleaf 会随内核构建 Path Shield、KGSL 和 CPU Clock Shield。CI 核对 KGSL 的 vermagic 与当次内核版本，并将 `kgsl_shadow_iso.ko` 和 `kgsl_shadow_iso_ksu_v1.7.1.zip` 上传到 `*-KGSLShadowIso`。

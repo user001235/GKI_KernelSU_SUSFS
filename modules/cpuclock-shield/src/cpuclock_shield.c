@@ -256,6 +256,19 @@ static const struct kernel_param_ops blocked_count_ops = {
 module_param_cb(blocked_count, &blocked_count_ops, NULL, 0400);
 MODULE_PARM_DESC(blocked_count, "Total number of blocked external POSIX CPU clock queries");
 
+/* SDK sandbox IDs are separate identities. Inheritance is explicit and off
+ * by default. Isolated/zygote UIDs have no arithmetic owner mapping. */
+static bool inherit_sdk_sandbox;
+module_param(inherit_sdk_sandbox, bool, 0600);
+MODULE_PARM_DESC(inherit_sdk_sandbox, "Opt-in SDK sandbox policy inheritance (default 0)");
+
+static inline u32 rule_appid(u32 app_id)
+{
+	if (READ_ONCE(inherit_sdk_sandbox) && app_id >= 20000U && app_id <= 29999U)
+		return app_id - 10000U;
+	return app_id;
+}
+
 static __always_inline bool is_appid_exempt(u32 app_id)
 {
 	struct exempt_bitmap *bm;
@@ -309,7 +322,7 @@ static bool should_block_clock(clockid_t clk)
 	if (app_id < READ_ONCE(uid_min))
 		return false;
 
-	if (unlikely(is_appid_exempt(app_id)))
+	if (unlikely(is_appid_exempt(rule_appid(app_id))))
 		return false;
 
 	self_tgid = task_tgid_vnr(current);
@@ -423,6 +436,25 @@ static const struct kernel_param_ops active_probes_ops = {
 };
 module_param_cb(active_probes, &active_probes_ops, NULL, 0400);
 
+static int probe_stats_get(char *buffer, const struct kernel_param *kp)
+{
+	int i, len = 0;
+
+	for (i = 0; i < ARRAY_SIZE(probes); i++)
+		len += scnprintf(buffer + len, PAGE_SIZE - len,
+				"%s %s required=%d nmissed=%lu\n",
+				probes[i].kp.symbol_name,
+				READ_ONCE(probes[i].registered) ? "ACTIVE" : "SKIPPED",
+				probes[i].required,
+				READ_ONCE(probes[i].registered) ?
+					(unsigned long)READ_ONCE(probes[i].kp.nmissed) : 0UL);
+	return len;
+}
+static const struct kernel_param_ops probe_stats_ops = {
+	.get = probe_stats_get,
+};
+module_param_cb(probe_stats, &probe_stats_ops, NULL, 0400);
+
 static int __init cpuclock_shield_init(void)
 {
 	int i, ret;
@@ -444,7 +476,7 @@ static int __init cpuclock_shield_init(void)
 		active++;
 	}
 
-	pr_info(MODULE_TAG ": v1.2.0 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
+	pr_info(MODULE_TAG ": v1.2.1 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
 		active, ARRAY_SIZE(probes), uid_min, enabled);
 	return 0;
 
@@ -478,4 +510,4 @@ module_exit(cpuclock_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("cpuclock_shield");
 MODULE_DESCRIPTION("Minimal POSIX CPU clock side-channel shield with O(1) system-app AppID bitmap for Android GKI 6.6");
-MODULE_VERSION("1.2.0");
+MODULE_VERSION("1.2.1");

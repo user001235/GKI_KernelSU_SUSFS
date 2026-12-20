@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # A PID file can survive a reboot. Only signal this module's own watcher.
 stop_watcher() {
+    "$BB" rm -f "$MODDIR/logs/.watcher-active" "$MODDIR/logs/.refresh-pending"
     [ -r "$PIDFILE" ] || return 0
     old=$("$BB" cat "$PIDFILE" 2>/dev/null)
     "$BB" rm -f "$PIDFILE"
@@ -14,10 +15,27 @@ stop_watcher() {
 }
 start_watcher() {
     stop_watcher
+    "$BB" mkdir -p "$MODDIR/logs" || return 1
+    # Each start has a generation; previous retry loops must exit.
+    printf '%s.%s\n' "$$" "$("$BB" date +%s)" > "$MODDIR/logs/.watcher-active" || return 1
     "$BB" chmod 0755 "$MODDIR/watcher_cb.sh" || return 1
     "$BB" inotifyd "$MODDIR/watcher_cb.sh" /data/system:wy >/dev/null 2>&1 &
     child=$!
     echo "$child" > "$PIDFILE" || return 1
     "$BB" sleep 1
-    kill -0 "$child" 2>/dev/null
+    if ! kill -0 "$child" 2>/dev/null; then
+        stop_watcher
+        return 1
+    fi
+}
+
+# Allow PMS to recover from temporary startup/query failures.
+retry_live_sync() {
+    local attempt=1 delay=2
+    while ! sh "$MODDIR/sync_exempt.sh" live; do
+        [ "$attempt" -lt 4 ] || return 1
+        "$BB" sleep "$delay"
+        attempt=$((attempt + 1))
+        delay=$((delay * 2))
+    done
 }

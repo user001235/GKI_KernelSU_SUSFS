@@ -1,6 +1,6 @@
 id=cpuclock_shield_lkm
 name=POSIX CPU Clock Shield (LKM)
-version=v1.2.0
-versionCode=120
+version=v1.2.1
+versionCode=121
 author=cpuclock_shield
 description=轻量 GKI 6.6 内核模块，采用 O(1) RCU AppID 位图精准放行系统分区应用（含 /data/app 更新的系统应用），仅拦截第三方 App 的 POSIX CPU Clock 侧信道探测。

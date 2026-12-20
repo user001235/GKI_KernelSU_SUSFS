@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU service.sh (v1.7.0): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
+# KernelSU service.sh (v1.7.1): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/config.conf"
@@ -28,7 +28,8 @@ MODE="all_untrusted"
 EXEMPT_SYSTEM_APPS=1
 [ -f "$CONF" ] && . "$CONF"
 
-if sh "$MODDIR/sync_exempt.sh" live; then
+. "$MODDIR/watcher_lib.sh" || exit 1
+if retry_live_sync; then
     "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || exit 1
     log "service.sh: live sync applied, enable=$ENABLED"
 else
@@ -39,7 +40,6 @@ fi
 
 # 启动事件驱动 inotifyd 监听 /data/system:wy（仅响应 packages.list 变更）
 
-. "$MODDIR/watcher_lib.sh" || exit 1
 start_watcher || { log "ERROR: watcher startup failed"; exit 1; }
 log "inotifyd active (pid=$child)"
 exit 0

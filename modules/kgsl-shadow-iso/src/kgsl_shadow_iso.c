@@ -2,7 +2,7 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.7.0 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
+ * Version: 1.7.1 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
  *                 init timer_ready gate + fail-closed OOM zero-page fallback)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
@@ -71,7 +71,7 @@
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.7.0"
+#define MOD_VER  "1.7.1"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
@@ -129,12 +129,35 @@ module_param(sync_interval_ms, uint, 0644);
 MODULE_PARM_DESC(sync_interval_ms, "Active own-context sync interval in ms (default: 4)");
 
 static unsigned long shadow_pgoff = KGSL_DEFAULT_SHADOW_PGOFF;
-module_param(shadow_pgoff, ulong, 0644);
-MODULE_PARM_DESC(shadow_pgoff, "KGSL device shadow pgoff (SM8750 default: 0xeffff)");
-
 static unsigned long shadow_size = KGSL_DEFAULT_SHADOW_SIZE;
-module_param(shadow_size, ulong, 0644);
-MODULE_PARM_DESC(shadow_size, "KGSL device shadow size in bytes (SM8750 default: 32768)");
+static bool geometry_frozen;
+
+/* Preserve the load-time parameters and same-value writes. Changing geometry
+ * of a live mapping cannot be made safe by changing two independent scalars. */
+static int geometry_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned long value, *target = kp->arg;
+	int ret = kstrtoul(val, 0, &value);
+
+	if (ret)
+		return ret;
+	if (!value || (target == &shadow_size &&
+		       value > (KGSL_MAX_SHADOW_PAGES << PAGE_SHIFT)))
+		return -EINVAL;
+	if (READ_ONCE(geometry_frozen) && value != READ_ONCE(*target))
+		return -EBUSY;
+	WRITE_ONCE(*target, value);
+	return 0;
+}
+
+static const struct kernel_param_ops geometry_ops = {
+	.set = geometry_set,
+	.get = param_get_ulong,
+};
+module_param_cb(shadow_pgoff, &geometry_ops, &shadow_pgoff, 0644);
+MODULE_PARM_DESC(shadow_pgoff, "KGSL memstore pgoff (load-time geometry)");
+module_param_cb(shadow_size, &geometry_ops, &shadow_size, 0644);
+MODULE_PARM_DESC(shadow_size, "KGSL memstore size in bytes (load-time geometry)");
 
 /* Cached /dev/kgsl-3d0 rdev (learned from kernel inode->i_rdev, never userspace) */
 static atomic_t kgsl_rdev = ATOMIC_INIT(0);
@@ -142,6 +165,8 @@ static atomic_t kgsl_rdev = ATOMIC_INIT(0);
 /* Cached real KGSL memstore pages with explicit get_page() refs */
 static DEFINE_SPINLOCK(orig_pages_lock);
 static struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
+static bool memstore_changed;
+static atomic64_t memstore_change_hits = ATOMIC64_INIT(0);
 
 /* Permanent fail-closed read-only zero page used if OOM prevents per-mm alloc */
 static struct page *fallback_zero_page;
@@ -183,6 +208,16 @@ struct kgsl_mm_shadow {
 
 static DEFINE_SPINLOCK(mm_ht_lock);
 static LIST_HEAD(sync_entries);
+/* One memstore slot has one current tracked owner. Epoch is a module-local
+ * cookie, not a claim about the driver's private generation or context limit. */
+struct ctx_owner {
+	struct kgsl_mm_shadow *entry;
+	u64 epoch;
+};
+static struct ctx_owner ctx_owners[KGSL_CTX_BITS];
+static u64 next_ctx_epoch;
+static atomic64_t reused_ctxs = ATOMIC64_INIT(0);
+static atomic64_t stale_destroy_rets = ATOMIC64_INIT(0);
 static struct delayed_work reap_work;
 static atomic64_t reaped_mms = ATOMIC64_INIT(0);
 static atomic64_t invalid_ctxs = ATOMIC64_INIT(0);
@@ -210,6 +245,14 @@ static bool krp_exit_mmap_ok;
 static bool krp_drawctxt_create_ok;
 static bool krp_drawctxt_destroy_ok;
 static bool kp_gpu_cmd_ok;
+
+static bool isolation_ready(void)
+{
+	return !READ_ONCE(memstore_changed) &&
+		READ_ONCE(krp_vm_ins_page_ok) && READ_ONCE(krp_exit_mmap_ok) &&
+		(!READ_ONCE(sync_own_ctx) ||
+		 (READ_ONCE(krp_drawctxt_create_ok) && READ_ONCE(krp_drawctxt_destroy_ok)));
+}
 
 /* Telemetry counters */
 static atomic64_t hits_vm_ins_page   = ATOMIC64_INIT(0);
@@ -243,7 +286,7 @@ static void kick_sync_timer(void)
 	unsigned int base_ms;
 
 	if (!READ_ONCE(timer_ready) || READ_ONCE(unloading) ||
-	    !READ_ONCE(sync_own_ctx))
+	    READ_ONCE(memstore_changed) || !READ_ONCE(sync_own_ctx))
 		return;
 
 	if (atomic_read(&active_ctx_count) <= 0)
@@ -260,18 +303,27 @@ static void kick_sync_timer(void)
 	timer_reduce(&sync_timer, jiffies + ms_to_delay_jiffies(base_ms));
 }
 
+/* Detect a different physical page for an already cached index. Without
+ * driver generation metadata we cannot mix the two sets of memstore pages. */
 static void cache_orig_shadow_page(unsigned int page_idx, struct page *orig_page)
 {
+	struct page *cached;
 	unsigned long flags;
 
 	if (!orig_page || page_idx >= KGSL_MAX_SHADOW_PAGES)
 		return;
-
-	if (likely(READ_ONCE(orig_shadow_pages[page_idx]) != NULL))
+	cached = READ_ONCE(orig_shadow_pages[page_idx]);
+	if (likely(cached == orig_page))
 		return;
-
 	spin_lock_irqsave(&orig_pages_lock, flags);
-	if (!orig_shadow_pages[page_idx] && !READ_ONCE(unloading)) {
+	cached = orig_shadow_pages[page_idx];
+	if (cached && cached != orig_page) {
+		if (!READ_ONCE(memstore_changed)) {
+			WRITE_ONCE(memstore_changed, true);
+			atomic64_inc(&memstore_change_hits);
+			pr_warn_ratelimited(MOD_NAME ": memstore changed, reboot required\n");
+		}
+	} else if (!cached && !READ_ONCE(memstore_changed) && !READ_ONCE(unloading)) {
 		get_page(orig_page);
 		WRITE_ONCE(orig_shadow_pages[page_idx], orig_page);
 	}
@@ -431,7 +483,8 @@ static bool sync_single_slot_locked(struct kgsl_mm_shadow *entry, u32 ctx_id,
 	unsigned int remaining = KGSL_MEMSTORE_SLOT_SIZE;
 	bool changed = false;
 
-	if (byte_off + KGSL_MEMSTORE_SLOT_SIZE > max_sz)
+	if ((!zero_out && READ_ONCE(memstore_changed)) ||
+	    byte_off + KGSL_MEMSTORE_SLOT_SIZE > max_sz)
 		return false;
 
 	while (remaining > 0) {
@@ -487,7 +540,8 @@ static bool sync_entry_all_owned_locked(struct kgsl_mm_shadow *entry)
 	unsigned long id;
 	bool changed = false;
 
-	if (!READ_ONCE(sync_own_ctx) || !entry->has_pages || !entry->owned_ctx_count)
+	if (READ_ONCE(memstore_changed) || !READ_ONCE(sync_own_ctx) ||
+	    !entry->has_pages || !entry->owned_ctx_count)
 		return false;
 	for_each_set_bit(id, entry->owned_ctx, KGSL_CTX_BITS)
 		changed |= sync_single_slot_locked(entry, id, false);
@@ -502,7 +556,8 @@ static void sync_timer_fn(struct timer_list *t)
 	bool any_changed = false;
 
 	if (!READ_ONCE(timer_ready) || READ_ONCE(unloading) ||
-	    !READ_ONCE(sync_own_ctx) || atomic_read(&active_ctx_count) <= 0)
+	    READ_ONCE(memstore_changed) || !READ_ONCE(sync_own_ctx) ||
+	    atomic_read(&active_ctx_count) <= 0)
 		return;
 
 	spin_lock_irqsave(&mm_ht_lock, flags);
@@ -540,11 +595,24 @@ static void sync_timer_fn(struct timer_list *t)
 	}
 
 	if (READ_ONCE(timer_ready) && !READ_ONCE(unloading) &&
-	    READ_ONCE(sync_own_ctx) && atomic_read(&active_ctx_count) > 0)
+	    !READ_ONCE(memstore_changed) && READ_ONCE(sync_own_ctx) && atomic_read(&active_ctx_count) > 0)
 		timer_reduce(&sync_timer, jiffies + ms_to_delay_jiffies(next_ms));
 }
 
 /* ---------- UID & VMA Matching ---------- */
+
+/* SDK sandbox IDs are separate identities. Inheritance is explicit and off
+ * by default. Isolated/zygote UIDs have no arithmetic owner mapping. */
+static bool inherit_sdk_sandbox;
+module_param(inherit_sdk_sandbox, bool, 0600);
+MODULE_PARM_DESC(inherit_sdk_sandbox, "Opt-in SDK sandbox policy inheritance (default 0)");
+
+static inline u32 rule_appid(u32 app_id)
+{
+	if (READ_ONCE(inherit_sdk_sandbox) && app_id >= 20000U && app_id <= 29999U)
+		return app_id - 10000U;
+	return app_id;
+}
 
 static __always_inline bool appid_in_bitmap_rcu(u32 app_id)
 {
@@ -619,24 +687,26 @@ static int stage_uids_csv_locked(const char *csv)
 	return err;
 }
 
-static bool should_isolate_uid(u32 uid)
+static bool should_track_uid(u32 uid)
 {
 	unsigned int cur_mode;
 	u32 app_id;
-
-	if (!READ_ONCE(enabled))
-		return false;
 
 	app_id = uid % KGSL_AID_USER_OFFSET;
 	cur_mode = READ_ONCE(mode);
 
 	if (cur_mode == MODE_WHITELIST)
-		return appid_in_bitmap_rcu(app_id);
+		return appid_in_bitmap_rcu(rule_appid(app_id));
 
 	if (app_id < READ_ONCE(min_uid))
 		return false;
 
-	return !appid_in_bitmap_rcu(app_id);
+	return !appid_in_bitmap_rcu(rule_appid(app_id));
+}
+
+static bool should_isolate_uid(u32 uid)
+{
+	return READ_ONCE(enabled) && isolation_ready() && should_track_uid(uid);
 }
 
 static bool is_kgsl_file(struct file *file)
@@ -740,6 +810,11 @@ static void publish_mm_locked(struct kgsl_mm_shadow *entry)
 
 static void detach_mm_locked(struct kgsl_mm_shadow *entry)
 {
+	unsigned long id;
+
+	for_each_set_bit(id, entry->owned_ctx, KGSL_CTX_BITS)
+		if (ctx_owners[id].entry == entry)
+			ctx_owners[id].entry = NULL;
 	hash_del(&entry->node);
 	list_del_init(&entry->sync_node);
 	atomic_dec(&active_mm_count);
@@ -774,12 +849,42 @@ static void reap_dead_mm_fn(struct work_struct *work)
 		schedule_delayed_work(&reap_work, 60 * HZ);
 }
 
+static void drop_slot_locked(u32 id)
+{
+	struct kgsl_mm_shadow *entry = ctx_owners[id].entry;
+
+	if (!entry)
+		return;
+	sync_single_slot_locked(entry, id, true);
+	ctx_owners[id].entry = NULL;
+	if (test_bit(id, entry->owned_ctx)) {
+		__clear_bit(id, entry->owned_ctx);
+		entry->owned_ctx_count--;
+		atomic_dec(&active_ctx_count);
+		update_sync_list_locked(entry);
+	}
+}
+
+static bool epoch_matches(u64 expected, u64 actual)
+{
+	return expected && expected == actual;
+}
+
+static u64 next_epoch_locked(u32 id)
+{
+	if (!++next_ctx_epoch)
+		++next_ctx_epoch;
+	ctx_owners[id].epoch = next_ctx_epoch;
+	return next_ctx_epoch;
+}
+
 static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 {
 	struct kgsl_mm_shadow *entry, *fresh = NULL;
 	unsigned long flags;
+	u64 epoch;
 
-	if (!mm)
+	if (!mm || READ_ONCE(unloading) || READ_ONCE(memstore_changed))
 		return;
 	if (ctx_id >= KGSL_CTX_BITS ||
 	    (unsigned long)(ctx_id + 1) * KGSL_MEMSTORE_SLOT_SIZE > READ_ONCE(shadow_size)) {
@@ -787,6 +892,11 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 		return;
 	}
 	spin_lock_irqsave(&mm_ht_lock, flags);
+	if (ctx_owners[ctx_id].entry) {
+		drop_slot_locked(ctx_id);
+		atomic64_inc(&reused_ctxs);
+	}
+	epoch = next_epoch_locked(ctx_id);
 	entry = find_mm_shadow_locked(mm);
 	if (!entry) {
 		spin_unlock_irqrestore(&mm_ht_lock, flags);
@@ -799,6 +909,13 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 		fresh->uid = get_current_uid_val();
 		INIT_LIST_HEAD(&fresh->free_list);
 		spin_lock_irqsave(&mm_ht_lock, flags);
+		/* A newer create may have completed while allocating. */
+		if (!epoch_matches(epoch, ctx_owners[ctx_id].epoch) ||
+		    READ_ONCE(unloading) || READ_ONCE(memstore_changed)) {
+			spin_unlock_irqrestore(&mm_ht_lock, flags);
+			kfree(fresh);
+			return;
+		}
 		entry = find_mm_shadow_locked(mm);
 		if (!entry) {
 			entry = fresh;
@@ -806,6 +923,7 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 			publish_mm_locked(entry);
 		}
 	}
+	ctx_owners[ctx_id].entry = entry;
 	if (!test_bit(ctx_id, entry->owned_ctx)) {
 		__set_bit(ctx_id, entry->owned_ctx);
 		entry->owned_ctx_count++;
@@ -819,26 +937,52 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 	kick_sync_timer();
 }
 
-static bool mm_del_owned_ctx(struct mm_struct *mm, u32 ctx_id)
+static u64 current_ctx_epoch(struct mm_struct *mm, u32 id)
 {
-	struct kgsl_mm_shadow *entry;
+	u64 epoch = 0;
+	unsigned long flags;
+
+	if (!mm || id >= KGSL_CTX_BITS)
+		return 0;
+	spin_lock_irqsave(&mm_ht_lock, flags);
+	if (ctx_owners[id].entry && ctx_owners[id].entry->mm == mm)
+		epoch = ctx_owners[id].epoch;
+	spin_unlock_irqrestore(&mm_ht_lock, flags);
+	return epoch;
+}
+
+static bool mm_del_owned_ctx(struct mm_struct *mm, u32 id, u64 epoch)
+{
 	unsigned long flags;
 	bool removed = false;
 
-	if (!mm || ctx_id >= KGSL_CTX_BITS)
+	if (!mm || id >= KGSL_CTX_BITS || !epoch)
 		return false;
 	spin_lock_irqsave(&mm_ht_lock, flags);
-	entry = find_mm_shadow_locked(mm);
-	if (entry && test_bit(ctx_id, entry->owned_ctx)) {
-		sync_single_slot_locked(entry, ctx_id, true);
+	if (ctx_owners[id].entry && ctx_owners[id].entry->mm == mm &&
+	    epoch_matches(epoch, ctx_owners[id].epoch)) {
+		drop_slot_locked(id);
 		removed = true;
-		__clear_bit(ctx_id, entry->owned_ctx);
-		entry->owned_ctx_count--;
-		atomic_dec(&active_ctx_count);
-		update_sync_list_locked(entry);
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 	return removed;
+}
+
+/* Even an exempt app can acquire a slot formerly owned by a tracked mm.
+ * Invalidate the previous record, without tracking the exempt app. */
+static void observe_untracked_create(u32 id)
+{
+	unsigned long flags;
+
+	if (id >= KGSL_CTX_BITS)
+		return;
+	spin_lock_irqsave(&mm_ht_lock, flags);
+	if (ctx_owners[id].entry) {
+		drop_slot_locked(id);
+		atomic64_inc(&reused_ctxs);
+	}
+	next_epoch_locked(id);
+	spin_unlock_irqrestore(&mm_ht_lock, flags);
 }
 
 static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
@@ -957,6 +1101,12 @@ static int krp_vm_insert_page_entry(struct kretprobe_instance *ri,
 		return 1;
 	}
 
+	if (!isolation_ready() || READ_ONCE(unloading)) {
+		queue_deferred_put_page(priv_page);
+		if (atomic_dec_and_test(&inflight_inserts) && READ_ONCE(unloading))
+			complete(&inflight_done);
+		return 1;
+	}
 	data->held_page = priv_page;
 	regs->regs[2] = (unsigned long)priv_page;
 	atomic64_inc(&hits_vm_ins_page);
@@ -992,10 +1142,8 @@ static int krp_drawctxt_create_entry(struct kretprobe_instance *ri,
 		(struct drawctxt_create_krp_data *)ri->data;
 
 	data->kdata = NULL;
-	if (READ_ONCE(unloading) || !READ_ONCE(sync_own_ctx))
-		return 1;
-
-	if (!should_isolate_uid(get_current_uid_val()))
+	if (READ_ONCE(unloading) || READ_ONCE(memstore_changed) ||
+	    (!READ_ONCE(sync_own_ctx) && !atomic_read(&active_ctx_count)))
 		return 1;
 
 	data->kdata = (struct kgsl_drawctxt_create_k *)regs->regs[2];
@@ -1012,14 +1160,21 @@ static int krp_drawctxt_create_ret(struct kretprobe_instance *ri,
 	if (ret == 0 && data->kdata && current->mm && !READ_ONCE(unloading)) {
 		u32 ctx_id = READ_ONCE(data->kdata->drawctxt_id);
 
-		mm_add_owned_ctx(current->mm, ctx_id);
-		atomic64_inc(&hits_ctx_create);
+		/* Observe eligible creates even while the mapping policy is disabled. */
+		if (READ_ONCE(sync_own_ctx) && READ_ONCE(krp_drawctxt_destroy_ok) &&
+		    should_track_uid(get_current_uid_val())) {
+			mm_add_owned_ctx(current->mm, ctx_id);
+			atomic64_inc(&hits_ctx_create);
+		} else {
+			observe_untracked_create(ctx_id);
+		}
 	}
 	return 0;
 }
 
 struct destroy_data {
 	u32 id;
+	u64 epoch;
 };
 
 static int krp_destroy_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1033,7 +1188,8 @@ static int krp_destroy_entry(struct kretprobe_instance *ri, struct pt_regs *regs
 	    !atomic_read(&active_ctx_count))
 		return 1;
 	d->id = READ_ONCE(kdata->drawctxt_id);
-	return 0;
+	d->epoch = current_ctx_epoch(current->mm, d->id);
+	return d->epoch ? 0 : 1;
 }
 
 static int krp_destroy_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -1046,8 +1202,10 @@ static int krp_destroy_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 		atomic64_inc(&destroy_errors);
 		return 0;
 	}
-	if (mm_del_owned_ctx(current->mm, d->id))
+	if (mm_del_owned_ctx(current->mm, d->id, d->epoch))
 		atomic64_inc(&hits_ctx_destroy);
+	else
+		atomic64_inc(&stale_destroy_rets);
 	return 0;
 }
 
@@ -1189,6 +1347,15 @@ static int status_show(struct seq_file *m, void *v)
 	spin_unlock_irqrestore(&pool_lock, flags);
 
 	seq_printf(m, "version: %s\n", MOD_VER);
+	seq_printf(m, "isolation_ready: %d\n", isolation_ready());
+	seq_printf(m, "effective_enabled: %d\n", READ_ONCE(enabled) && isolation_ready());
+	seq_printf(m, "memstore_changed: %d (events=%lld; reboot needed if 1)\n",
+		   READ_ONCE(memstore_changed), atomic64_read(&memstore_change_hits));
+	seq_printf(m, "context_id_reuses: %lld\n", atomic64_read(&reused_ctxs));
+	seq_printf(m, "stale_destroy_returns: %lld\n", atomic64_read(&stale_destroy_rets));
+	seq_printf(m, "sdk_sandbox_inherit: %d\n", READ_ONCE(inherit_sdk_sandbox));
+	seq_printf(m, "configured_slot_capacity: %lu\n",
+		   READ_ONCE(shadow_size) / KGSL_MEMSTORE_SLOT_SIZE);
 	seq_printf(m, "enabled: %d\n", READ_ONCE(enabled) ? 1 : 0);
 	seq_printf(m, "mode: %s (%u)\n", mode_to_str(READ_ONCE(mode)), READ_ONCE(mode));
 	seq_printf(m, "min_uid: %u\n", READ_ONCE(min_uid));
@@ -1391,8 +1558,9 @@ static ssize_t ctl_write(struct file *file, const char __user *ubuf,
 	} else if (strcmp(cmd, "shadow") == 0 && arg) {
 		if (sscanf(arg, "%lx %lu", &v1, &v2) == 2 &&
 		    v1 != 0 && v2 > 0 && v2 <= (KGSL_MAX_SHADOW_PAGES << PAGE_SHIFT)) {
-			WRITE_ONCE(shadow_pgoff, v1);
-			WRITE_ONCE(shadow_size, v2);
+			/* Live maps and cached sources use load-time geometry. */
+			if (v1 != READ_ONCE(shadow_pgoff) || v2 != READ_ONCE(shadow_size))
+				ret = -EBUSY;
 		} else {
 			ret = -EINVAL;
 		}
@@ -1456,6 +1624,7 @@ static int __init kgsl_shadow_iso_init(void)
 	INIT_WORK(&free_work, free_mm_shadow_fn);
 	INIT_DEFERRABLE_WORK(&reap_work, reap_dead_mm_fn);
 	timer_setup(&sync_timer, sync_timer_fn, 0);
+	WRITE_ONCE(geometry_frozen, true);
 
 	fallback_zero_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
 	if (!fallback_zero_page) {
@@ -1497,7 +1666,10 @@ static int __init kgsl_shadow_iso_init(void)
 	}
 	krp_vm_ins_page_ok = true;
 
-	/* 4. Enable sync_timer ONLY after all probes have succeeded */
+	if (READ_ONCE(sync_own_ctx) && !isolation_ready())
+		pr_warn(MOD_NAME ": own-context probes unavailable; mapping isolation inactive\n");
+
+	/* 4. Enable sync timer only after probe registration is complete. */
 	smp_wmb();
 	WRITE_ONCE(timer_ready, true);
 	kick_sync_timer();

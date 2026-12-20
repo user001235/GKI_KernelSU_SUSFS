@@ -71,6 +71,18 @@ exec "$@"
         (d/'config.conf').write_text('MODE=whitelist\nTARGET_PACKAGES="com.test com.example"\n')
         sync()
         assert 'rules=2,' in (d/'logs/boot.log').read_text().splitlines()[-1]
+        # Simulate previous transaction pausing the module before a failure.
+        status.write_text("mode: whitelist (1)\nenabled: 0\nshadow_pgoff: 0xeffff\nshadow_size: 32768\n")
+        mark=d/'logs/.sync-paused'
+        mark.touch()
+        sync()
+        assert ctl.read_text().strip() == 'enable 1' and not mark.exists()
+        old=ctl.read_bytes()
+        with (d/'config.conf').open('a') as f:
+            f.write('SHADOW_SIZE=16384\n')
+        sync(False)
+        assert ctl.read_bytes()==old
+    (d/'logs/.watcher-active').write_text('test-generation\n')
     # Hold the query open so a second change arrives after the snapshot.
     put(d/'sync_exempt.sh', '''#!/bin/sh
 echo pass >> "$INPUT.calls"
@@ -92,6 +104,24 @@ sleep 0.20
     event('packages.list')
     wait_calls(2)
     time.sleep(0.25)
+    # A failed query must be retried without a new package event.
+    put(d/'sync_exempt.sh', """#!/bin/sh
+echo pass >> "$INPUT.calls"
+if [ ! -f "$INPUT.failed" ]; then
+    touch "$INPUT.failed"
+    exit 1
+fi
+exit 0
+""")
+    event('packages.list')
+    wait_calls(4)
+    time.sleep(0.15)
+    assert not (d/'logs/.refresh-pending').exists()
+    # Stop marker cancels pending retry work.
+    (d/'logs/.watcher-active').unlink()
+    event('packages.list')
+    time.sleep(0.15)
+    assert len((d/'input.calls').read_text().splitlines()) == 4
     print(src.name,'sync and watcher PASS')
 
 def sync_failed_write(d,env):
@@ -112,6 +142,7 @@ def check_c(tmp):
 #include <string.h>
 #include <sys/types.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 typedef uint8_t u8;
 #define READ_ONCE(x) (x)
 #define CPUCLOCK_MAX 3
@@ -121,6 +152,7 @@ typedef uint8_t u8;
 struct page { u8 bytes[PAGE_SIZE]; };
 #define page_address(p) ((p)->bytes)
 static unsigned long shadow_size=32768;
+static bool memstore_changed;
 '''
     code+=define(cpu,'BOGUS_CPUCLOCK')
     for name in ('KGSL_MEMSTORE_SLOT_SIZE','KGSL_MAX_SHADOW_PAGES','KGSL_CTX_BITS'):
@@ -131,6 +163,9 @@ struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
 '''
     code+=extract(path,'static size_t normalize_path_inplace','/* ---------------- UID')
     code+=extract(kg,'static bool sync_single_slot_locked','/* All membership')
+    code+=extract(cpu,'static bool inherit_sdk_sandbox;', 'module_param(inherit_sdk_sandbox')
+    code+=extract(cpu,'static inline u32 rule_appid', 'static __always_inline bool is_appid_exempt')
+    code+=extract(kg,'static bool epoch_matches','static u64 next_epoch_locked')
     code+=r'''
 #include <stdlib.h>
 #include <errno.h>
@@ -175,8 +210,8 @@ struct pt_regs {int err;};
 #define atomic64_inc(p) (++*(p))
 static bool unloading;
 static struct fake_task { void *mm; } task, *current=&task;
-static int hits_ctx_destroy, destroy_errors;
-static bool mm_del_owned_ctx(void *mm, u32 id) { return id==24; }
+static int hits_ctx_destroy, destroy_errors, stale_destroy_rets;
+static bool mm_del_owned_ctx(void *mm, u32 id, u64 epoch) { return id==24 && epoch_matches(epoch,7); }
 '''
     code+=extract(kg,'struct destroy_data {','static int krp_destroy_entry')
     code+=extract(kg,'static int krp_destroy_ret','/*\n * Ultra-lightweight')
@@ -194,19 +229,32 @@ int main(void) {
     assert(!send_cmd("begin") && !send_cmd("+10001,10002,10003"));
     assert(!send_cmd("commit") && active.count==3);
     assert(!send_cmd("clear") && active.count==0);
-    struct destroy_data d={24};
+    struct destroy_data d={24,7};
     struct kretprobe_instance ri={&d};
     struct pt_regs r={-1};
     krp_destroy_ret(&ri,&r);
     assert(destroy_errors==1 && !hits_ctx_destroy);
     r.err=0; krp_destroy_ret(&ri,&r);
     assert(destroy_errors==1 && hits_ctx_destroy==1);
+    d.epoch=6; krp_destroy_ret(&ri,&r);
+    assert(hits_ctx_destroy==1 && stale_destroy_rets==1);
+    d.epoch=0; krp_destroy_ret(&ri,&r);
+    assert(hits_ctx_destroy==1 && stale_destroy_rets==2);
+    assert(rule_appid(23456)==23456 && rule_appid(99001)==99001);
+    inherit_sdk_sandbox=true;
+    assert(rule_appid(20000)==10000 && rule_appid(29999)==19999);
+    assert(rule_appid(19999)==19999 && rule_appid(30000)==30000);
+    assert(rule_appid(99001)==99001 && rule_appid(1000)==1000);
     assert((uint32_t)BOGUS_CPUCLOCK == 0x80000003U);
     assert(normalize_path_inplace("//a/./b//",dst,sizeof(dst)) == 4);
     assert(!strcmp(dst,"/a/b"));
     memset(raw,'a',sizeof(raw)); raw[0]='/'; raw[519]=0;
     assert(normalize_path_inplace(raw,dst,sizeof(dst))==256);
     raw[255]=0; assert(normalize_path_inplace(raw,dst,sizeof(dst))==255);
+    char full[4096], longpath[4096];
+    memset(longpath,'x',sizeof(longpath)); longpath[0]='/'; longpath[4095]=0;
+    assert(normalize_path_inplace(longpath,full,sizeof(full))==4095);
+    assert(!strcmp(full,longpath));
     struct kgsl_mm_shadow entry = {0};
     struct page a[8], b[8];
     memset(a,0x7b,sizeof a); memset(b,0,sizeof b);
@@ -218,6 +266,10 @@ int main(void) {
         for(unsigned j=i*40;j<(i+1)*40;j++) assert(b[j/4096].bytes[j%4096]==0x7b);
         assert(sync_single_slot_locked(&entry,i,true));
     }
+    memstore_changed=true;
+    assert(!sync_single_slot_locked(&entry,7,false));
+    assert(!sync_single_slot_locked(&entry,819,false));
+    memstore_changed=false;
     assert(!sync_single_slot_locked(&entry,819,false));
     assert(!sync_single_slot_locked(&entry,UINT32_MAX,false));
     for(int i=0;i<8;i++)for(int j=0;j<4096;j++)assert(!b[i].bytes[j]);
@@ -227,7 +279,7 @@ int main(void) {
     (tmp/'check.c').write_text(code)
     run('cc','-Wall','-Werror','-fsanitize=undefined','-fno-sanitize-recover=all',tmp/'check.c','-o',tmp/'check')
     run(tmp/'check')
-    print('clock encoding, bitmap transactions, destroy result, path bounds, 819 GPU slots PASS')
+    print('clock encoding, bitmap transactions, UID mapping, context epoch, memstore guard, path bounds, 819 GPU slots PASS')
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as t:

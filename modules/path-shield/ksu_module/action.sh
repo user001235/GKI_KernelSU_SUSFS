@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# action.sh (v3.5.0) - 失败保护热重载（含系统应用位图刷新）
+# action.sh (v3.5.1) - 失败保护热重载（含系统应用位图刷新）
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/rules.conf"

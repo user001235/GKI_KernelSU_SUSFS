@@ -26,7 +26,8 @@ EXEMPT_SYSTEM_APPS=1
 [ -f "$CONF" ] && . "$CONF"
 
 # 1. 实时查询 cmd package list packages -s -U 并原子同步内核位图
-if sh "$MODDIR/sync_exempt.sh" live; then
+. "$MODDIR/watcher_lib.sh" || exit 1
+if retry_live_sync; then
     printf '%s\n' "$ENABLED" > "$PARAM_DIR/enabled" 2>/dev/null || exit 1
 else
     log_i "ERROR: live sync failed; keeping enabled=0 for safety"
@@ -34,7 +35,6 @@ else
     exit 0
 fi
 
-. "$MODDIR/watcher_lib.sh" || exit 1
 [ "$EXEMPT_SYSTEM_APPS" = 1 ] || [ -n "$EXEMPT_PKGS" ] || { stop_watcher; exit 0; }
 start_watcher || { log_i "ERROR: watcher startup failed"; exit 1; }
 log_i "inotifyd active (pid=$child)"

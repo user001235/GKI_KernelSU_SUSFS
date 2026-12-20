@@ -1,11 +1,12 @@
 #!/system/bin/sh
-# sync_exempt.sh (v1.7.0) - 带信号安全事务锁、分批校验与零反转模式切换的位图同步脚本
+# sync_exempt.sh (v1.7.1) - 带信号安全事务锁、分批校验与零反转模式切换的位图同步脚本
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/config.conf"
 CTL="${CTL:-/proc/kgsl_shadow_iso/ctl}"
 STATUS="${STATUS:-/proc/kgsl_shadow_iso/status}"
 CACHE="$MODDIR/logs/sys_appids.cache"
+PAUSE_MARK="$MODDIR/logs/.sync-paused"
 PKG_LIST_FILE="${PKG_LIST_FILE:-/data/system/packages.list}"
 LOGFILE="$MODDIR/logs/boot.log"
 
@@ -184,6 +185,14 @@ fi
 CUR_MODE=""
 CUR_ENABLED=""
 if [ -r "$STATUS" ]; then
+    CUR_PGOFF=$("$BB" awk '/^shadow_pgoff:/ {print $2; exit}' "$STATUS")
+    CUR_SIZE=$("$BB" awk '/^shadow_size:/ {print $2; exit}' "$STATUS")
+    if [ -n "$CUR_PGOFF" ] && [ -n "$CUR_SIZE" ]; then
+        if [ "$((CUR_PGOFF))" -ne "$((SHADOW_PGOFF))" ] || [ "$CUR_SIZE" != "$SHADOW_SIZE" ]; then
+            log "ERROR: shadow geometry changed; reboot to apply"
+            exit 1
+        fi
+    fi
     CUR_MODE=$("$BB" awk '/^mode:/ { print $2; exit }' "$STATUS" 2>/dev/null)
     CUR_ENABLED=$("$BB" awk '/^enabled:/ { print $2; exit }' "$STATUS" 2>/dev/null)
 fi
@@ -193,8 +202,12 @@ if [ -n "$CUR_MODE" ] && [ "$CUR_MODE" != "$MODE" ]; then
     MODE_CHANGING=1
 fi
 
+# Remember a pause across a failed mode transaction and its later retry.
+# A successful retry may restore only the configured enabled state.
 PAUSED_FOR_MODE=0
+[ ! -f "$PAUSE_MARK" ] || PAUSED_FOR_MODE=1
 if [ "$MODE_CHANGING" -eq 1 ] && [ "$CUR_ENABLED" = "1" ]; then
+    : > "$PAUSE_MARK" || exit 1
     "$BB" printf 'enable 0\n' > "$CTL" || exit 1
     PAUSED_FOR_MODE=1
 fi
@@ -228,11 +241,12 @@ if [ "$FAIL" -eq 0 ]; then
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-    if [ "$PAUSED_FOR_MODE" -eq 1 ]; then
-        "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || exit 1
-    fi
     if [ -s "$SYS_TMP" ]; then
         "$BB" mv -f "$SYS_TMP" "$CACHE" || exit 1
+    fi
+    if [ "$PAUSED_FOR_MODE" -eq 1 ]; then
+        "$BB" printf 'enable %s\n' "$ENABLED" > "$CTL" 2>/dev/null || exit 1
+        "$BB" rm -f "$PAUSE_MARK" || exit 1
     fi
     log "sync_exempt($SYNC_MODE): ok (mode=$MODE, rules=$CNT, exempt_sys=$EXEMPT_SYSTEM_APPS)"
     exit 0

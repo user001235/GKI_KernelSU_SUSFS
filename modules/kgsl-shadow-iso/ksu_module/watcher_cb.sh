@@ -1,9 +1,17 @@
 #!/system/bin/sh
-# A new event during the live query requests one more pass.
+# Retain a failed refresh until it succeeds, even without another package event.
 [ "$3" = packages.list ] || exit 0
 MODDIR=${0%/*}
 BB=${BB:-/data/adb/ksu/bin/busybox}
 PENDING="$MODDIR/logs/.refresh-pending"
+ACTIVE="$MODDIR/logs/.watcher-active"
+generation=$("$BB" cat "$ACTIVE" 2>/dev/null) || exit 0
+[ -n "$generation" ] || exit 0
+running() {
+    [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] &&
+    [ "$("$BB" cat "$ACTIVE" 2>/dev/null)" = "$generation" ]
+}
+running || exit 0
 : > "$PENDING" || exit 1
 (
     exec 9>"$MODDIR/logs/.refresh-flock" || exit 1
@@ -11,17 +19,30 @@ PENDING="$MODDIR/logs/.refresh-pending"
     if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
         use_flock=1
     fi
-    while [ -f "$PENDING" ]; do
+    delay=3
+    failures=0
+    while running && [ -f "$PENDING" ]; do
         if [ "$use_flock" = 1 ]; then
             "$BB" flock -n 9 || exit 0
         fi
-        if [ -f "$PENDING" ]; then
+        if running && [ -f "$PENDING" ]; then
             "$BB" sleep 2
+            running || exit 0
             "$BB" rm -f "$PENDING" || exit 1
-            sh "$MODDIR/sync_exempt.sh" live 9>&- || {
-                "$BB" sleep 3
-                sh "$MODDIR/sync_exempt.sh" live 9>&- || exit 1
-            }
+            if sh "$MODDIR/sync_exempt.sh" live 9>&-; then
+                delay=3
+                failures=0
+            else
+                running || exit 0
+                : > "$PENDING" || exit 1
+                failures=$((failures + 1))
+                # Limit workers on legacy BusyBox builds without flock; leave
+                # the pending marker for the next package event.
+                [ "$use_flock" = 1 ] || [ "$failures" -lt 5 ] || exit 1
+                "$BB" sleep "$delay"
+                delay=$((delay * 2))
+                [ "$delay" -le 60 ] || delay=60
+            fi
         fi
         [ "$use_flock" = 0 ] || "$BB" flock -u 9 || exit 1
     done

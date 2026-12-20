@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU post-fs-data.sh (v1.7.0): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
+# KernelSU post-fs-data.sh (v1.7.1): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 KO="$MODDIR/kgsl_shadow_iso.ko"
@@ -14,7 +14,7 @@ log() {
 }
 
 : > "$LOGFILE"
-log "post-fs-data start (v1.7.0)"
+log "post-fs-data start (v1.7.1)"
 
 KVER=$("$BB" uname -r 2>/dev/null)
 IS_66=0
@@ -62,6 +62,7 @@ if ! "$BB" grep -q '^kgsl_shadow_iso ' /proc/modules 2>/dev/null; then
         shadow_size="$SHADOW_SIZE" 2>&1)"
     RC=$?
     if [ "$RC" -eq 0 ]; then
+        "$BB" rm -f "$LOGDIR/.sync-paused"
         log "insmod OK (enabled=0 init, mode=$MODE min_uid=$MIN_UID)"
     else
         log "insmod FAILED (rc=$RC): $OUT"

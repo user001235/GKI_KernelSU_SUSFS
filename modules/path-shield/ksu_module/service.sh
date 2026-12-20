@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v3.5.0) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v3.5.1) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -54,7 +54,8 @@ if ! "$BB" grep -q '^path_shield ' /proc/modules 2>/dev/null; then
     fi
     log "INFO: loaded $KO (enabled=0) on kernel $(uname -r)"
 else
-    echo "enable 0" > "$PROC" 2>>"$LOG"
+    echo "enable 0" > "$PROC" 2>>"$LOG" || exit 1
+    echo "clear" > "$PROC" 2>>"$LOG" || exit 1
     log "INFO: path_shield already loaded, paused for config apply"
 fi
 
@@ -88,7 +89,8 @@ else
     log "ERROR: config file not found: $CONF"
 fi
 
-if ! sh "$MODDIR/sync_exempt.sh"; then
+. "$MODDIR/watcher_lib.sh" || exit 1
+if ! retry_live_sync; then
     FAIL_CNT=$((FAIL_CNT + 1))
 fi
 
@@ -105,7 +107,6 @@ fi
 
 log "INFO: config applied cleanly (0 errors), enable=$FINAL_ENABLE"
 
-. "$MODDIR/watcher_lib.sh" || exit 1
 start_watcher || { log "ERROR: watcher startup failed"; exit 1; }
 log "inotifyd active (pid=$child)"
 exit 0
