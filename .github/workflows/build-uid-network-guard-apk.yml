@@ -5,7 +5,8 @@ on:
     branches: [gki-6.6-378-modules-v2]
     paths:
       - 'modules/uid-network-guard/manager/**'
-      - 'modules/uid-network-guard/tests/PolicyTest.java'
+      - 'modules/uid-network-guard/tests/**'
+      - 'modules/uid-network-guard/ksu_module/**'
       - '.github/workflows/build-uid-network-guard-apk.yml'
 permissions:
   contents: read

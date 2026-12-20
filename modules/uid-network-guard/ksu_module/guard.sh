@@ -8,14 +8,30 @@ SYS=/sys/module/uid_network_guard/parameters
 BB=/data/adb/ksu/bin/busybox
 KEY=uid_network_guard_v1
 mode=${1:-list}
+run_awk() {
+    if "$BB" awk 'BEGIN {exit 0}' </dev/null 2>/dev/null; then
+        "$BB" awk "$@"
+    else
+        awk "$@"
+    fi
+}
 mkdir -p "$BASE"
-exec 9>"$BASE/lock"
-"$BB" flock -x 9
-work=$("$BB" mktemp -d "$BASE/tmp.XXXXXX")
-trap 'rm -rf "$work"' EXIT
-trap 'exit 1' HUP INT TERM
 bootid=$(cat /proc/sys/kernel/random/boot_id)
 test -n "$bootid"
+# BusyBox builds can omit flock. Atomic mkdir works on all supported shells.
+lock="$BASE/write.$bootid"
+tries=0
+while ! mkdir "$lock" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 12 ]; then
+        echo '规则写入忙，请稍后重试。如进程异常退出，请重启以清除锁。' >&2
+        exit 14
+    fi
+    sleep 1
+done
+work=$lock
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
 cfg="$BASE/config"
 current=off
 if [ -s "$cfg" ]; then
@@ -40,13 +56,13 @@ valid "$old" || exit 5
 printf '%s\n' "$bootid" > "$work/new"
 cat "$work/saved" >> "$work/new"
 if [ "$mode" = off ]; then
-    mask=$("$BB" awk 'BEGIN {for(i=0;i<2500;i++)printf "0"}')
+    mask=$(run_awk 'BEGIN {for(i=0;i<2500;i++)printf "0"}')
 else
     cmd package list packages -s -U --user 0 > "$work/system"
     cmd package list packages -3 -U --user 0 > "$work/third"
     cmd package query-services --components --user 0 -a android.net.VpnService > "$work/vpn"
     : > "$work/rows"
-    mask=$("$BB" awk -v cfg="$work/new" -v vpn="$work/vpn" -v sys="$work/system" \
+    mask=$(run_awk -v cfg="$work/new" -v vpn="$work/vpn" -v sys="$work/system" \
         -v third="$work/third" -v rows="$work/rows" -v removed="$work/removed" -v mode="$mode" \
         -f "$MODDIR/policy.awk" "$work/new" "$work/vpn" "$work/system" "$work/third") || {
         echo '系统应用或 VPN 清单校验失败，已保留原规则' >&2; exit 6; }
