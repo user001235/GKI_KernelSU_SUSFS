@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Path Shield 4.0.1 - final filesystem syscall errno normalization.
+ * Path Shield 4.0.2 - final filesystem syscall errno normalization and diagnostics.
  * Android GKI 6.6 arm64, with separate AArch32 syscall table coverage.
  *
  * No LSM decisions, path resolution, directory data, FD contents, credentials
  * or successful syscall results are changed. Only final -EACCES, -EPERM or
  * -ENOTDIR from the existing filesystem syscall scope become -ENOENT.
+ * EEXIST/EISDIR/ENOTEMPTY/EBUSY/EOVERFLOW are aggregate read-only diagnostics;
+ * these ordinary filesystem return values are never rewritten.
  */
 
 #include <linux/module.h>
@@ -172,6 +174,38 @@ enum probe_kind {
 };
 enum probe_abi { ABI_NATIVE, ABI_COMPAT, ABI_BOTH };
 
+enum diagnostic_errno {
+	DIAG_EEXIST, DIAG_EISDIR, DIAG_ENOTEMPTY, DIAG_EBUSY,
+	DIAG_EOVERFLOW, DIAG_COUNT
+};
+
+static atomic64_t stat_observed_errno[DIAG_COUNT] = {
+	[DIAG_EEXIST] = ATOMIC64_INIT(0),
+	[DIAG_EISDIR] = ATOMIC64_INIT(0),
+	[DIAG_ENOTEMPTY] = ATOMIC64_INIT(0),
+	[DIAG_EBUSY] = ATOMIC64_INIT(0),
+	[DIAG_EOVERFLOW] = ATOMIC64_INIT(0),
+};
+
+/* Read-only diagnostic classification, intentionally separate from shield_errno. */
+static int observed_errno_index(long result)
+{
+	switch (result) {
+	case -EEXIST:
+		return DIAG_EEXIST;
+	case -EISDIR:
+		return DIAG_EISDIR;
+	case -ENOTEMPTY:
+		return DIAG_ENOTEMPTY;
+	case -EBUSY:
+		return DIAG_EBUSY;
+	case -EOVERFLOW:
+		return DIAG_EOVERFLOW;
+	default:
+		return -1;
+	}
+}
+
 struct managed_probe {
 	struct kretprobe rp;
 	const char *sym;
@@ -278,7 +312,16 @@ static int direct_return(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	long orig = (long)regs->regs[0];
 	long result;
+	int diagnostic;
 
+	if (orig >= 0)
+		return 0;
+	diagnostic = observed_errno_index(orig);
+	if (diagnostic >= 0) {
+		if (should_apply())
+			atomic64_inc(&stat_observed_errno[diagnostic]);
+		return 0; /* Diagnostics never write to the syscall return register. */
+	}
 	if (shield_errno(orig, true) == orig)
 		return 0;
 	result = shield_errno(orig, should_apply());
@@ -305,13 +348,16 @@ static int scoped_return(struct kretprobe_instance *ri, struct pt_regs *regs)
 	unsigned int i;
 	long orig = (long)regs->regs[0];
 
-	if (shield_errno(orig, true) == orig || !should_apply())
+	if (orig >= 0 ||
+	    (shield_errno(orig, true) == orig && observed_errno_index(orig) < 0) ||
+	    !should_apply())
 		return 0;
 	if (data->count < 1 || data->count > ARRAY_SIZE(data->fds))
 		return 0;
 	for (i = 0; i < data->count; i++) {
 		if (!same_fd(&data->fds[i])) {
-			atomic64_inc(&stat_fd_scope_skipped);
+			if (shield_errno(orig, true) != orig)
+				atomic64_inc(&stat_fd_scope_skipped);
 			return 0;
 		}
 	}
@@ -612,7 +658,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	bool ready = smp_load_acquire(&probe_init_done);
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v4.0.1 ===\npolicy: errno_only\nerrno_mask: EACCES EPERM ENOTDIR\n");
+	seq_puts(m, "=== path_shield LKM v4.0.2 ===\npolicy: errno_only\nerrno_mask: EACCES EPERM ENOTDIR\ndiagnostic_mask: EEXIST EISDIR ENOTEMPTY EBUSY EOVERFLOW\n");
 	seq_printf(m, "compat_enabled:  %d\n", IS_ENABLED(CONFIG_COMPAT));
 	seq_printf(m, "sdk_sandbox_inherit: %d\n", READ_ONCE(inherit_sdk_sandbox));
 	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled));
@@ -655,6 +701,12 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 		   (long long)atomic64_read(&stat_eperm_rewritten),
 		   (long long)atomic64_read(&stat_enotdir_rewritten),
 		   (long long)atomic64_read(&stat_fd_scope_skipped));
+	seq_printf(m, "diagnostics:     eexist=%lld, eisdir=%lld, enotempty=%lld, ebusy=%lld, eoverflow=%lld\n",
+		   (long long)atomic64_read(&stat_observed_errno[DIAG_EEXIST]),
+		   (long long)atomic64_read(&stat_observed_errno[DIAG_EISDIR]),
+		   (long long)atomic64_read(&stat_observed_errno[DIAG_ENOTEMPTY]),
+		   (long long)atomic64_read(&stat_observed_errno[DIAG_EBUSY]),
+		   (long long)atomic64_read(&stat_observed_errno[DIAG_EOVERFLOW]));
 
 	seq_puts(m, "\n[active_gates]\n");
 	for (i = 0; i < ARRAY_SIZE(probes); i++) {
@@ -831,6 +883,10 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 			publish_exempt_staging_locked();
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "reset_stats") == 0) {
+		unsigned int i;
+
+		for (i = 0; i < DIAG_COUNT; i++)
+			atomic64_set(&stat_observed_errno[i], 0);
 		atomic64_set(&stat_eacces_rewritten, 0);
 		atomic64_set(&stat_eperm_rewritten, 0);
 		atomic64_set(&stat_enotdir_rewritten, 0);
@@ -925,7 +981,7 @@ static int __init path_shield_init(void)
 	if (active != expected)
 		pr_warn(MODULE_TAG ": DEGRADED: %u/%u probes registered; disabled; inspect /proc/%s\n",
 			active, expected, PROC_ENTRY_NAME);
-	pr_info(MODULE_TAG ": v4.0.1 loaded: %u/%u applicable gates, errno_only\n",
+	pr_info(MODULE_TAG ": v4.0.2 loaded: %u/%u applicable gates, errno_only\n",
 		active, expected);
 	return 0;
 }
@@ -943,7 +999,7 @@ static void __exit path_shield_exit(void)
 	clear_exempt_uids_locked();
 	mutex_unlock(&cfg_mutex);
 	synchronize_rcu();
-	pr_info(MODULE_TAG ": v4.0.1 unloaded\n");
+	pr_info(MODULE_TAG ": v4.0.2 unloaded\n");
 }
 
 module_init(path_shield_init);
@@ -951,4 +1007,4 @@ module_exit(path_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
 MODULE_DESCRIPTION("Android GKI 6.6 filesystem syscall EACCES/EPERM/ENOTDIR errno normalization");
-MODULE_VERSION("4.0.1");
+MODULE_VERSION("4.0.2");
