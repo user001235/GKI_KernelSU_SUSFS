@@ -1,0 +1,1 @@
+<resources><string name="description">真实网络访问控制；仅在启用的 UID 上限制主动网络请求，保留原有网络状态。</string></resources>

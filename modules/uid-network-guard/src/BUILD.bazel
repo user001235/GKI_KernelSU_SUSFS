@@ -1,0 +1,7 @@
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+kernel_module(
+    name = "uid_network_guard_lkm",
+    srcs = ["Kbuild", "Makefile", "uid_network_guard.c"],
+    outs = ["uid_network_guard.ko"],
+    kernel_build = "//common:kernel_aarch64",
+)

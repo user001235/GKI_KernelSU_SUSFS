@@ -21,6 +21,10 @@ inputs:
     description: 'Also build the POSIX CPU Clock Shield external module with Kleaf'
     required: false
     default: 'false'
+  build_uid_network_guard:
+    description: 'Also build the UID Network Guard external module with Kleaf'
+    required: false
+    default: 'false'
   allow_version_mismatch:
     description: 'Whether to force-load version-mismatched modules'
     required: false
@@ -36,6 +40,9 @@ outputs:
   cpuclock_shield_ko:
     description: 'Absolute path of the POSIX CPU Clock Shield module when built'
     value: ${{ steps.kleaf.outputs.cpuclock_shield_ko }}
+  uid_network_guard_ko:
+    description: 'Absolute path of UID Network Guard when built'
+    value: ${{ steps.kleaf.outputs.uid_network_guard_ko }}
 runs:
   using: composite
   steps:
@@ -103,6 +110,7 @@ runs:
         BUILD_PATH_SHIELD: ${{ inputs.build_path_shield }}
         BUILD_KGSL_SHADOW_ISO: ${{ inputs.build_kgsl_shadow_iso }}
         BUILD_CPUCLOCK_SHIELD: ${{ inputs.build_cpuclock_shield }}
+        BUILD_UID_NETWORK_GUARD: ${{ inputs.build_uid_network_guard }}
       run: |
         set -euo pipefail
         # Kleaf evaluates build.config.gki.aarch64 in its own environment, so the
@@ -141,6 +149,11 @@ runs:
           cp -r "$GITHUB_WORKSPACE/modules/cpuclock-shield/src/." cpuclock_shield/
           TARGETS+=(//cpuclock_shield:cpuclock_shield_lkm)
         fi
+        if [ "$BUILD_UID_NETWORK_GUARD" = "true" ]; then
+          mkdir -p uid_network_guard
+          cp -r "$GITHUB_WORKSPACE/modules/uid-network-guard/src/." uid_network_guard/
+          TARGETS+=(//uid_network_guard:uid_network_guard_lkm)
+        fi
         tools/bazel build \
           --config=fast \
           "${PAGE_SIZE_FLAGS[@]}" \
@@ -170,6 +183,14 @@ runs:
             exit 1
           fi
           echo "cpuclock_shield_ko=$ko" >> "$GITHUB_OUTPUT"
+        fi
+        if [ "$BUILD_UID_NETWORK_GUARD" = "true" ]; then
+          ko="$PWD/bazel-bin/uid_network_guard/uid_network_guard_lkm/uid_network_guard.ko"
+          if [ ! -s "$ko" ]; then
+            echo "::error::Kleaf did not produce $ko"
+            exit 1
+          fi
+          echo "uid_network_guard_ko=$ko" >> "$GITHUB_OUTPUT"
         fi
     - name: 'Verify Page Size in Generated .config'
       shell: bash
@@ -266,3 +287,4 @@ runs:
         fi
 
         exit 1
+
