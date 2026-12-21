@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU service.sh (v1.7.4): 尽早启动监听，PMS 暂未就绪时由工作器重试
+# KernelSU service.sh (v1.7.5): 尽早启动监听，PMS 暂未就绪时由工作器重试
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/config.conf"
@@ -19,8 +19,8 @@ if [ ! -w "$CTL" ]; then
     exit 0
 fi
 
-if ! "$BB" grep -q '^version: 1\.7\.4$' /proc/kgsl_shadow_iso/status 2>/dev/null; then
-    log "service.sh: reboot required to load KGSL v1.7.4"
+if ! "$BB" grep -q '^version: 1\.7\.5$' /proc/kgsl_shadow_iso/status 2>/dev/null; then
+    log "service.sh: reboot required to load KGSL v1.7.5"
     exit 0
 fi
 

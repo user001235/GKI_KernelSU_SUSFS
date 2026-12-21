@@ -2,7 +2,7 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.7.4 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
+ * Version: 1.7.5 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
  *                 init timer_ready gate + fail-closed OOM zero-page fallback)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
@@ -74,7 +74,7 @@
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.7.4"
+#define MOD_VER  "1.7.5"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
@@ -1736,6 +1736,35 @@ static const struct proc_ops status_proc_ops = {
 	.proc_release = single_release,
 };
 
+/* Root-only exact policy readback. Keep the human-readable status bounded.
+ * One RCU snapshot covers both the header and the strictly ordered AppIDs. */
+static int policy_show(struct seq_file *m, void *v)
+{
+	struct kgsl_appid_bitmap *bm;
+	unsigned long bit;
+
+	rcu_read_lock();
+	bm = rcu_dereference(active_uid_bm);
+	seq_printf(m, "policy %s %u %u %u\n", mode_to_str(bm->mode),
+		   bm->min_uid, bm->enabled ? 1 : 0, bm->count);
+	for_each_set_bit(bit, bm->bits, KGSL_APPID_BITMAP_BITS)
+		seq_printf(m, "%lu\n", bit + KGSL_AID_APP_START);
+	rcu_read_unlock();
+	return 0;
+}
+
+static int policy_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, policy_show, NULL);
+}
+
+static const struct proc_ops policy_proc_ops = {
+	.proc_open = policy_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
 static int parse_mode(const char *str, u32 *out)
 {
 	if (!strcmp(str, "all_untrusted"))
@@ -2034,6 +2063,7 @@ static int __init kgsl_shadow_iso_init(void)
 
 	proc_dir = proc_mkdir_mode(MOD_NAME, 0500, NULL);
 	if (!proc_dir || !proc_create("status", 0400, proc_dir, &status_proc_ops) ||
+	    !proc_create("policy", 0400, proc_dir, &policy_proc_ops) ||
 	    !proc_create("ctl", 0200, proc_dir, &ctl_proc_ops)) {
 		pr_err(MOD_NAME ": control nodes unavailable; disabling isolation\n");
 		mutex_lock(&uid_write_mutex);

@@ -10,6 +10,42 @@ def put(p, text):
     p.write_text(text)
     p.chmod(0o755)
 
+# Model procfs's one-command write and separate authoritative kernel snapshot.
+# stdout is redirected by the real shell script, and errors return nonzero.
+KGSL_CTL_FIXTURE = r'''
+import os, pathlib, sys
+p=pathlib.Path(os.environ['STATUS'])
+policy=p.parent/'policy'
+staged=p.parent/'staged'
+interval=p.parent/'interval'
+command=pathlib.Path(next(x[3:] for x in sys.argv[1:] if x.startswith('if='))).read_text()
+assert command.endswith('\n') and len(command.encode()) <= 4096
+sys.stdout.write(command)
+args=command.strip().split()
+kind=args[0]
+if os.environ.get('FAIL_CTL')==kind:
+    print('simulated proc write failure',file=sys.stderr)
+    sys.exit(1)
+if kind=='uids_begin':
+    staged.write_text('')
+elif kind=='uids_add_csv':
+    with staged.open('a') as f:
+        f.write(args[1].replace(',','\n')+'\n')
+elif kind=='sync_interval_ms':
+    interval.write_text(args[1])
+elif kind=='uids_commit':
+    if os.environ.get('DROP_COMMIT')=='1':
+        sys.exit(0)
+    assert len(args)==5
+    ids=sorted(set(map(int,staged.read_text().split())))
+    n,mode,min_uid,enabled=args[1:]
+    assert len(ids)==int(n)
+    policy.write_text(f'policy {mode} {min_uid} {enabled} {n}\n'+''.join(f'{i}\n' for i in ids))
+    effective='0' if os.environ.get('BAD_EFFECTIVE')=='1' else enabled
+    index={'all_untrusted':0,'whitelist':1,'blacklist':2}[mode]
+    p.write_text(f'version: 1.7.5\nisolation_ready: 1\neffective_enabled: {effective}\nmode: {mode} ({index})\nenabled: {enabled}\nmin_uid: {min_uid}\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1 (interval_ms={interval.read_text()}, timer_active=0)\nuid_rules ({n}):\n')
+'''
+
 def check_sync(src, tmp):
     cpu = src.name == 'cpuclock-shield'
     kg = src.name == 'kgsl-shadow-iso'
@@ -20,6 +56,9 @@ def check_sync(src, tmp):
     put(bb, """#!/bin/sh
 case "$1" in
 sleep) exec sleep 0.03 ;;
+dd) if [ -n "$KGSL_CTL_FIXTURE" ] && [ "$CTL" != /dev/full ]; then
+    shift; exec python3 "$KGSL_CTL_FIXTURE" "$@"
+    fi ;;
 flock) if [ "$2" = --help ]; then echo 'Usage: flock'; exit; fi ;;
 esac
 exec "$@"
@@ -31,13 +70,18 @@ exec "$@"
     ctl.touch()
     (d/'exempt_uids').touch()
     status = d/'status'
-    status.write_text(("version: 1.7.4\n" if kg else "")+"mode: all_untrusted (0)\nenabled: 1\n")
+    status.write_text(("version: 1.7.5\nisolation_ready: 1\neffective_enabled: 0\n" if kg else "")+"mode: all_untrusted (0)\nenabled: " + ("0" if kg else "1")+"\n")
+    if kg:
+        (d/'policy').write_text('policy all_untrusted 10000 0 0\n')
+        put(d/'ctl_fixture.py', KGSL_CTL_FIXTURE)
     inp = d/'input'
     env = dict(os.environ, PATH=str(d)+':'+os.environ['PATH'], BB=str(bb),
                INPUT=str(inp), PARAM_DIR=str(d), PROC=str(ctl), CTL=str(ctl),
                STATUS=str(status), PKG_LIST=str(pkg), PKG_LIST_FILE=str(pkg))
-    def sync(ok=True, mode='live'):
-        result = sp.run(['sh',d/'sync_exempt.sh',mode],env=env)
+    if kg:
+        env.update(KGSL_CTL_FIXTURE=str(d/'ctl_fixture.py'))
+    def sync(ok=True, mode='live', **overrides):
+        result = sp.run(['sh',d/'sync_exempt.sh',mode],env=dict(env,**overrides))
         assert (result.returncode == 0) == ok, (src, mode, result)
     target = d/'exempt_uids' if cpu else ctl
     cache = d/'logs/sys_appids.cache'
@@ -68,11 +112,35 @@ exec "$@"
         cache.write_text('12345\ncorrupt\n')
         sync(False,mode='cache')
     if kg:
+        # Simulate real write errors and a false-success write, including
+        # an equal-sized but different active rule set.
+        inp.write_text('package:a uid:10000\npackage:b uid:10001\n')
+        sync()
+        before=(d/'policy').read_bytes()
+        cache_before=cache.read_bytes()
+        inp.write_text('package:a uid:10002\npackage:b uid:10003\n')
+        for failure in ('uids_add_csv','uids_commit'):
+            sync(False,FAIL_CTL=failure)
+            assert (d/'policy').read_bytes()==before
+            assert cache.read_bytes()==cache_before
+            assert 'control write '+failure+' failed' in (d/'logs/boot.log').read_text()
+        sync(False,DROP_COMMIT='1')
+        assert (d/'policy').read_bytes()==before
+        assert cache.read_bytes()==cache_before
+        assert 'policy readback mismatch' in (d/'logs/boot.log').read_text()
+        sync(False,BAD_EFFECTIVE='1')
+        assert cache.read_bytes()==cache_before
+        assert 'effective state/interval readback mismatch' in (d/'logs/boot.log').read_text()
+        sync()
+        sync() # idempotent re-submit
+        assert (d/'policy').read_text()=='policy all_untrusted 10000 1 2\n10002\n10003\n'
+        assert cache.read_text()=='10002\n10003\n'
+        print('KGSL real /dev/full write rejection, staged/commit errors, false success, equal-count mismatch, effective readback and no-op PASS')
         (d/'config.conf').write_text('MODE=whitelist\nTARGET_PACKAGES="com.test com.example"\n')
         sync()
         assert 'rules=2,' in (d/'logs/boot.log').read_text().splitlines()[-1]
         # Atomic full policy, old pause marker removed only on success.
-        status.write_text("version: 1.7.4\nmode: whitelist (1)\nenabled: 0\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1\n")
+        status.write_text("version: 1.7.5\nmode: whitelist (1)\nenabled: 0\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1\n")
         mark=d/'logs/.sync-paused'
         mark.touch()
         sync()
@@ -86,7 +154,7 @@ exec "$@"
             f.write('SYNC_OWN_CTX=1\nSHADOW_SIZE=16384\n')
         sync(False)
         assert ctl.read_bytes()==old
-        status.write_text("version: 1.7.3\n")
+        status.write_text("version: 1.7.4\n")
         sync(False)
         assert ctl.read_bytes()==old
     (d/'logs/.watcher-active').write_text('test-generation\n')

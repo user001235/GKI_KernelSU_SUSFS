@@ -1,6 +1,14 @@
-# KGSL 私有影子页隔离 v1.7.4（Android GKI 6.6 LKM + KernelSU）
+# KGSL 私有影子页隔离 v1.7.5（Android GKI 6.6 LKM + KernelSU）
 
 面向 SM8750、4 KiB 页和已核对的 msm_kgsl memstore ABI，默认 32768 字节、819 个完整 40 字节槽位。保留原有五个探针、AppID 规则、自身上下文同步、跨页处理、引用计数、上下文 epoch、内存储备与 memstore 变化检测。
+
+## v1.7.5：控制事务真实校验
+
+- 设备反馈：配置 `ENABLED=1`，日志报告 273 条规则已同步，但 `effective_enabled=0`、`policy_updates=0`、`uid_rules=0`。设备 BusyBox printf 对 /dev/full 写入失败仍返回 0。
+- 控制命令先写入普通临时文件，再以单一、受限的 4096 字节 dd 块写入 proc 节点。写入失败记录具体命令类别及错误；不继续提交未完成的事务。
+- 新增 root-only `/proc/kgsl_shadow_iso/policy` 精确读取已发布的策略与全部 AppID；提交后逐字节对比预期内容，并校验 effective_enabled 和同步周期。只有校验通过才更新缓存、清理暂停标记、打印成功。
+- 保留 v1.7.4 的映射、同步、锁、上下文及资源释放机制。没有增加探针或改变隔离范围。启动期已存在的映射仍需要对应应用重新启动后应用新策略。
+- 宿主覆盖 /dev/full 真写入失败、模拟分批/提交失败、虚假成功、规则数量相同但内容不同、effective 状态不符及幂等提交。尚待设备验证具体原始写入错误及新版本实际状态。
 
 ## v1.7.4：完整同步优先
 
@@ -18,7 +26,7 @@
 
 ## 构建与验证
 
-选择 Android 15 GKI 6.6 LTS、KernelSU 和 4 KiB 页，由 Kleaf 随内核构建 Path Shield、KGSL、CPU Clock Shield。CI 核对 vermagic 并上传 `kgsl_shadow_iso.ko` 与 `kgsl_shadow_iso_ksu_v1.7.4.zip`。
+选择 Android 15 GKI 6.6 LTS、KernelSU 和 4 KiB 页，由 Kleaf 随内核构建 Path Shield、KGSL、CPU Clock Shield。CI 核对 vermagic 并上传 `kgsl_shadow_iso.ko` 与 `kgsl_shadow_iso_ksu_v1.7.5.zip`。
 
 - `python3 modules/tests/check_perf.py`：262080 次槽位操作、3838 次完整同步缺页、非相交页、跨页、批间创建及删除的顺序模型、两类同步 32 槽锁内批次。
 - `python3 modules/tests/check_three.py`：三模块规则事务与监听。

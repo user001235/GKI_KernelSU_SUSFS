@@ -1,10 +1,11 @@
 #!/system/bin/sh
-# sync_exempt.sh (v1.7.4) - 原子发布位图与策略；配置不完整时保留上一次成功结果
+# sync_exempt.sh (v1.7.5) - 原子发布位图与策略；配置不完整时保留上一次成功结果
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/config.conf"
 CTL="${CTL:-/proc/kgsl_shadow_iso/ctl}"
 STATUS="${STATUS:-/proc/kgsl_shadow_iso/status}"
+POLICY="${POLICY:-${STATUS%/*}/policy}"
 CACHE="$MODDIR/logs/sys_appids.cache"
 PKG_LIST_FILE="${PKG_LIST_FILE:-/data/system/packages.list}"
 LOGFILE="$MODDIR/logs/boot.log"
@@ -14,6 +15,11 @@ SORTED="$MODDIR/logs/.kgsl_appids.sorted.$$"
 CHUNKS="$MODDIR/logs/.kgsl_appids.chunks.$$"
 PARSED="$MODDIR/logs/.kgsl_appids.parsed.$$"
 SYS_TMP="$CACHE.new.$$"
+EXPECTED="$MODDIR/logs/.kgsl_policy.expected.$$"
+ACTUAL="$MODDIR/logs/.kgsl_policy.actual.$$"
+STATE="$MODDIR/logs/.kgsl_status.$$"
+COMMAND_FILE="$MODDIR/logs/.kgsl_command.$$"
+WRITE_ERR="$MODDIR/logs/.kgsl_write_error.$$"
 
 log() {
     "$BB" printf '[%s] %s\n' "$("$BB" date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOGFILE"
@@ -21,15 +27,19 @@ log() {
 
 [ -w "$CTL" ] || exit 1
 "$BB" mkdir -p "$MODDIR/logs"
-if [ -r "$STATUS" ] && ! "$BB" grep -q '^version: 1\.7\.4$' "$STATUS"; then
-    log "ERROR: please reboot to load v1.7.4 KO"
+if [ ! -r "$STATUS" ] || ! "$BB" grep -q '^version: 1\.7\.5$' "$STATUS"; then
+    log "ERROR: please reboot to load v1.7.5 KO"
     exit 2
+fi
+if [ ! -r "$POLICY" ]; then
+    log "ERROR: kernel policy readback unavailable"
+    exit 1
 fi
 
 LOCKDIR="$MODDIR/logs/.tx.lock"
 LOCK_HELD=0
 cleanup_tx() {
-    "$BB" rm -f "$TMP_IDS" "$SORTED" "$CHUNKS" "$PARSED" "$SYS_TMP" 2>/dev/null || true
+    "$BB" rm -f "$TMP_IDS" "$SORTED" "$CHUNKS" "$PARSED" "$SYS_TMP" "$EXPECTED" "$ACTUAL" "$STATE" "$COMMAND_FILE" "$WRITE_ERR" 2>/dev/null || true
     if [ "$LOCK_HELD" -eq 1 ]; then
         LOCK_HELD=0
         "$BB" rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -164,7 +174,10 @@ fi
 
 "$BB" awk '/^[0-9]+$/ && $1 >= 10000 && $1 <= 19999 { print $1 }' "$TMP_IDS" > "$PARSED" || exit 1
 "$BB" sort -nu "$PARSED" > "$SORTED" || exit 1
-CNT=$("$BB" wc -l < "$SORTED") || exit 1
+CNT=$("$BB" awk 'END {print NR+0}' "$SORTED") || exit 1
+# Emit canonical decimal numbers, including on BusyBox builds with padded wc output.
+MIN_UID=$("$BB" awk -v n="$MIN_UID" 'BEGIN {printf "%.0f", n+0}') || exit 1
+SYNC_INTERVAL_MS=$("$BB" awk -v n="$SYNC_INTERVAL_MS" 'BEGIN {printf "%.0f", n+0}') || exit 1
 
 if [ "$MODE" != "whitelist" ] && [ "$EXEMPT_SYSTEM_APPS" = "1" ] && [ "$CNT" -eq 0 ]; then
     log "sync_exempt($SYNC_MODE): ERROR computed 0 exempt AppIDs while EXEMPT_SYSTEM_APPS=1; aborting"
@@ -208,19 +221,46 @@ if [ -r "$STATUS" ]; then
     fi
 fi
 
+# Do not use BusyBox printf directly on procfs: some versions report 0
+# when the final buffered write fails (also reproducible with /dev/full).
+# Stage in a regular file and use one 4096-byte dd block: a proc command
+# must not be split by a multi-buffer copy. dd reports write syscall errors.
+write_ctl() {
+    local command="$1" kind="${1%% *}" rc=0 actual_len
+    printf '%s\n' "$command" > "$COMMAND_FILE" || return 1
+    actual_len=$("$BB" wc -c < "$COMMAND_FILE") || return 1
+    if [ "$actual_len" -ne $((${#command} + 1)) ] ||
+       [ "$actual_len" -gt 4096 ]; then
+        log "sync_exempt($SYNC_MODE): ERROR invalid control command length ($kind)"
+        return 1
+    fi
+    "$BB" dd if="$COMMAND_FILE" bs=4096 count=1 > "$CTL" 2> "$WRITE_ERR" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        "$BB" cat "$WRITE_ERR" >> "$LOGFILE" 2>/dev/null
+        log "sync_exempt($SYNC_MODE): ERROR control write $kind failed (rc=$rc)"
+        return 1
+    fi
+    return 0
+}
+
+# Exact readback from the same RCU policy snapshot: even equal-sized but
+# different rule sets are detected. A successful no-op is also valid.
+{ printf 'policy %s %s %s %s\n' "$MODE" "$MIN_UID" "$ENABLED" "$CNT" &&
+  "$BB" cat "$SORTED"; } > "$EXPECTED" || exit 1
+
 FAIL=0
-"$BB" printf 'sync_own_ctx %s\n' "$SYNC_OWN_CTX" > "$CTL" || FAIL=1
-[ "$FAIL" -eq 0 ] && { "$BB" printf 'shadow %s %s\n' "${SHADOW_PGOFF#0x}" "$SHADOW_SIZE" > "$CTL" || FAIL=1; }
-[ "$FAIL" -eq 0 ] && { "$BB" printf 'sync_interval_ms %s\n' "$SYNC_INTERVAL_MS" > "$CTL" || FAIL=1; }
+write_ctl "sync_own_ctx $SYNC_OWN_CTX" || FAIL=1
+[ "$FAIL" -eq 0 ] && { write_ctl "shadow ${SHADOW_PGOFF#0x} $SHADOW_SIZE" || FAIL=1; }
+[ "$FAIL" -eq 0 ] && { write_ctl "sync_interval_ms $SYNC_INTERVAL_MS" || FAIL=1; }
 
 if [ "$FAIL" -eq 0 ]; then
-    "$BB" printf 'uids_begin\n' > "$CTL" || FAIL=1
+    write_ctl "uids_begin" || FAIL=1
 fi
 CHUNKS_WRITTEN=0
 if [ "$FAIL" -eq 0 ] && [ "$CNT" -gt 0 ]; then
     while IFS= read -r cmdline; do
         [ -z "$cmdline" ] && continue
-        if ! "$BB" printf '%s\n' "$cmdline" > "$CTL"; then
+        if ! write_ctl "$cmdline"; then
             FAIL=1
             break
         fi
@@ -234,7 +274,27 @@ if [ "$FAIL" -eq 0 ] && [ -n "${KGSL_REFRESH_GENERATION:-}" ]; then
         [ "$("$BB" cat "$MODDIR/logs/.watcher-active" 2>/dev/null)" = "$KGSL_REFRESH_GENERATION" ] || FAIL=1
 fi
 if [ "$FAIL" -eq 0 ]; then
-    "$BB" printf 'uids_commit %s %s %s %s\n' "$CNT" "$MODE" "$MIN_UID" "$ENABLED" > "$CTL" || FAIL=1
+    write_ctl "uids_commit $CNT $MODE $MIN_UID $ENABLED" || FAIL=1
+fi
+if [ "$FAIL" -eq 0 ]; then
+    if ! "$BB" cat "$POLICY" > "$ACTUAL" ||
+       ! "$BB" cmp -s "$EXPECTED" "$ACTUAL"; then
+        log "sync_exempt($SYNC_MODE): ERROR policy readback mismatch (expected mode=$MODE rules=$CNT enabled=$ENABLED)"
+        FAIL=1
+    elif ! "$BB" cat "$STATUS" > "$STATE" ||
+         ! "$BB" awk -v enabled="$ENABLED" -v interval="$SYNC_INTERVAL_MS" '
+             /^effective_enabled:/ {e=$2; have_e=1}
+             /^sync_own_ctx:/ {
+                 for(i=1;i<=NF;i++) if($i ~ /^\(interval_ms=/) {
+                     x=$i; sub(/^\(interval_ms=/,"",x); sub(/,$/,"",x)
+                     t=x; have_t=1
+                 }
+             }
+             END {exit !(have_e && have_t && e==enabled && t==interval)}
+         ' "$STATE"; then
+        log "sync_exempt($SYNC_MODE): ERROR policy committed but effective state/interval readback mismatch"
+        FAIL=1
+    fi
 fi
 
 if [ "$FAIL" -eq 0 ]; then
@@ -242,7 +302,7 @@ if [ "$FAIL" -eq 0 ]; then
         "$BB" mv -f "$SYS_TMP" "$CACHE" || log "WARN: policy committed but cache update failed"
     fi
     "$BB" rm -f "$MODDIR/logs/.sync-paused" || true
-    log "sync_exempt($SYNC_MODE): ok (mode=$MODE, rules=$CNT, exempt_sys=$EXEMPT_SYSTEM_APPS)"
+    log "sync_exempt($SYNC_MODE): ok (mode=$MODE, rules=$CNT, exempt_sys=$EXEMPT_SYSTEM_APPS, enabled=$ENABLED, readback=verified)"
     exit 0
 else
     log "sync_exempt($SYNC_MODE): FAILED"

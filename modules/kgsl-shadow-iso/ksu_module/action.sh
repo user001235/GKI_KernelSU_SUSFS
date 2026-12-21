@@ -1,12 +1,12 @@
 #!/system/bin/sh
-# KernelSU Manager Action button (v1.7.4): 热刷新系统应用位图与配置并打印运行状态
+# KernelSU Manager Action button (v1.7.5): 热刷新系统应用位图与配置并打印运行状态
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 STATUS="${STATUS:-/proc/kgsl_shadow_iso/status}"
 CTL="${CTL:-/proc/kgsl_shadow_iso/ctl}"
 CONF="$MODDIR/config.conf"
 
-echo "=== KGSL Shadow Page Isolation (v1.7.4) ==="
+echo "=== KGSL Shadow Page Isolation (v1.7.5) ==="
 if [ ! -r "$STATUS" ]; then
     echo "Status: NOT LOADED"
     [ -f "$MODDIR/logs/boot.log" ] && "$BB" cat "$MODDIR/logs/boot.log"
@@ -24,7 +24,8 @@ if sh "$MODDIR/sync_exempt.sh" live; then
         exit 1
     fi
 else
-    echo "[!] 同步失败，保留上一次成功的策略。变更 SYNC_OWN_CTX 或影子页几何需重启。"
+    echo "[!] 同步失败或读回校验异常，请查看当前内核状态和 boot.log。变更 SYNC_OWN_CTX 或影子页几何需重启。"
+    "$BB" cat "$STATUS"
     exit 1
 fi
 "$BB" cat "$STATUS"
