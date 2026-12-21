@@ -1,4 +1,4 @@
-"""Host regressions for KGSL v1.7.3 policy transitions and watcher restart.
+"""Host regressions for KGSL policy transitions and watcher restart (extended for v1.7.4).
 This runs extracted pure/control helpers, not a kernel or GPU simulation.
 """
 from pathlib import Path
@@ -19,6 +19,7 @@ def check_policy(tmp):
 #include <errno.h>
 #include <limits.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 enum iso_mode { MODE_ALL_UNTRUSTED, MODE_WHITELIST, MODE_BLACKLIST };
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v,x) ((v)=(x))
@@ -60,37 +61,114 @@ static bool stage_invalid, stage_open;
 '''
     code+=extract(kg,'static inline u32 rule_appid','/* Whole-policy RCU snapshot')
     code+=extract(kg,'static void publish_uid_policy_locked','static int stage_uids_csv_locked')
-    code+=extract(kg,'static bool should_isolate_uid','static bool is_kgsl_file')
+    code+=extract(kg,'static inline bool uid_policy_matches','static bool is_kgsl_file')
     code+=extract(kg,'static int parse_mode','static ssize_t ctl_write')
     code+=r'''
+#define KGSL_CTX_BITS 64
 struct mm_struct {int key, refs;};
-struct kgsl_mm_shadow {struct mm_struct *mm;u32 uid;bool isolated;int free_list,node;};
+struct kgsl_mm_shadow {
+    struct mm_struct *mm;u32 uid;bool policy_pinned,isolated,fallback_used;
+    int free_list,node;
+    bool owned_ctx[KGSL_CTX_BITS],mapped[KGSL_CTX_BITS];
+    unsigned owned_ctx_count,syncable_ctx_count;
+};
+struct ctx_owner {struct kgsl_mm_shadow *entry;u64 epoch;};
+static struct ctx_owner ctx_owners[KGSL_CTX_BITS];
+static bool syncable_ctx[KGSL_CTX_BITS];
+static u64 next_ctx_epoch,reused_ctxs,invalid_ctxs;
 static struct kgsl_mm_shadow *table[8];
-static int mm_ht_lock, active_mm_count, active_private_mm_count, reap_work;
-static bool fail_alloc;
+static int mm_ht_lock,active_mm_count,active_private_mm_count,pending_policy_mm_count;
+static int active_ctx_count,active_sync_ctx_count,fallback_mm_count,reap_work;
+static bool fail_alloc,unloading,memstore_changed,sync_own_ctx=true;
+static u32 fake_uid;
+static unsigned kicks,initial_syncs;
 #define HZ 250
 #define spin_lock_irqsave(l,f) do {(void)(l);(f)=0;} while(0)
 #define spin_unlock_irqrestore(l,f) do {(void)(l);(void)(f);} while(0)
 #define mmgrab(p) (++(p)->refs)
+#define atomic_read(p) (*(p))
 #define atomic_inc(p) (++*(p))
 #define atomic_inc_return(p) (++*(p))
+#define atomic_dec(p) (--*(p))
+#define atomic_sub(v,p) (*(p)-=(v))
 #define hash_add(ht,n,k) (table[entry->mm->key]=entry)
+#define hash_del(n) (table[entry->mm->key]=NULL)
 #define schedule_delayed_work(w,d) ((void)(w),(void)(d))
 #define INIT_LIST_HEAD(p) (*(p)=0)
 #define kfree(p) free(p)
+#define bitmap_zero(b,n) memset(b,0,sizeof(b))
+#define __set_bit(i,b) ((b)[i]=true)
+#define __clear_bit(i,b) ((b)[i]=false)
+#define for_each_set_bit(i,b,n) for((i)=0;(i)<(n);(i)++) if((b)[i])
+static unsigned configured_slot_limit(void){return KGSL_CTX_BITS;}
+static void set_syncable_locked(struct kgsl_mm_shadow *e,u32 id,bool set) {
+    if(syncable_ctx[id]==set)return;
+    syncable_ctx[id]=set;
+    if(set) {e->syncable_ctx_count++;active_sync_ctx_count++;}
+    else {e->syncable_ctx_count--;active_sync_ctx_count--;}
+}
+static bool slot_has_mapping(struct kgsl_mm_shadow *e,u32 id){return e->mapped[id];}
+static bool sync_single_slot_locked(struct kgsl_mm_shadow *e,u32 id,bool zero){
+    if(e->mapped[id] && !zero)initial_syncs++;
+    return e->mapped[id];
+}
+static void kick_sync_timer(void){if(active_sync_ctx_count>0)kicks++;}
+static u32 get_current_uid_val(void){return fake_uid;}
 static struct kgsl_mm_shadow *find_mm_shadow_locked(struct mm_struct *mm) {return table[mm->key];}
 static struct kgsl_mm_shadow *pool_pop_entry_atomic(void) {
     return fail_alloc?NULL:calloc(1,sizeof(struct kgsl_mm_shadow));
 }
 '''
-    code+=extract(kg,'static void publish_mm_locked','static void detach_mm_locked')
+    code+=extract(kg,'static void publish_mm_locked','/* A deferrable backstop')
+    code+=extract(kg,'static void drop_slot_locked','/* Preserve contexts created before')
+    code+=extract(kg,'static bool gpu_submit_needs_wake','static int kp_gpu_cmd_pre')
     code+=extract(kg,'static int mm_mapping_policy','/* The last-resort')
     code+=r'''
 static int commit(const char *s) { char arg[100]; strcpy(arg,s); return commit_policy_locked(arg); }
 int main(void) {
     bool isolate;
-    struct mm_struct a={0,0}, b={1,0}, c={2,0}, d={3,0}, e={4,0};
-    uid_tables[0].enabled=true;uid_tables[0].min_uid=10000;
+    struct mm_struct a={0,0}, b={1,0}, c={2,0}, d={3,0}, e={4,0}, pending={5,0}, exempt={6,0};
+    /* Actual create handler helper while startup policy is OFF. The first
+       fault later uses the then-current policy, not the old disabled value. */
+    uid_tables[0].enabled=false;uid_tables[0].min_uid=10000;
+    fake_uid=10001;
+    mm_add_owned_ctx(&pending,7);
+    assert(table[5] && !table[5]->policy_pinned && pending_policy_mm_count==1);
+    assert(table[5]->owned_ctx[7] && ctx_owners[7].entry==table[5]);
+    assert(active_ctx_count==1 && !active_sync_ctx_count);
+    fake_uid=1000;
+    mm_add_owned_ctx(&exempt,8);
+    assert(table[6] && !table[6]->policy_pinned && pending_policy_mm_count==2);
+    assert(active_ctx_count==2);
+    uid_tables[0].enabled=true;
+    assert(mm_mapping_policy(&pending,10001,&isolate)==0 && isolate);
+    assert(table[5]->owned_ctx[7] && ctx_owners[7].entry==table[5]);
+    assert(mm_mapping_policy(&exempt,1000,&isolate)==0 && !isolate);
+    assert(!ctx_owners[8].entry && table[6]->owned_ctx_count==0 && !pending_policy_mm_count);
+    assert(active_ctx_count==1);
+    /* Legacy UID wake also covers submits with no tracked local mapping;
+       a private already-mapped session continues waking after policy change. */
+    assert(gpu_submit_needs_wake(NULL,10001));
+    assert(!gpu_submit_needs_wake(NULL,1000));
+    table[5]->mapped[7]=true;set_syncable_locked(table[5],7,true);
+    assert(gpu_submit_needs_wake(&pending,10001));
+    uid_tables[0].enabled=false;
+    assert(!gpu_submit_needs_wake(NULL,10001));
+    assert(gpu_submit_needs_wake(&pending,10001));
+    uid_tables[0].enabled=true;
+    /* Reuse the ID, then deliver a stale destroy return. The new owner
+       survives and its immediate timestamp copy occurs. */
+    u64 old_epoch=current_ctx_epoch(&pending,7);
+    fake_uid=10001;
+    mm_add_owned_ctx(&pending,7);
+    assert(ctx_owners[7].epoch!=old_epoch && initial_syncs==1);
+    assert(!mm_del_owned_ctx(&pending,7,old_epoch));
+    assert(mm_del_owned_ctx(&pending,7,ctx_owners[7].epoch));
+    assert(!active_ctx_count && !active_sync_ctx_count);
+    struct kgsl_mm_shadow *p5=table[5], *p6=table[6];
+    detach_mm_locked(p5);detach_mm_locked(p6);free(p5);free(p6);
+    assert(!active_mm_count && !active_private_mm_count);
+
     assert(mm_mapping_policy(&a,10000,&isolate)==0 && isolate);
     assert(mm_mapping_policy(&b,1000,&isolate)==0 && !isolate);
     assert(active_mm_count==2 && active_private_mm_count==1);
@@ -123,7 +201,7 @@ int main(void) {
     assert(commit("1 whitelist 10000 0")==0);
     assert(grace_periods==2 && policy_updates==2); /* no-op commit */
     for(unsigned i=0;i<5;i++){assert(table[i]->mm->refs==1);free(table[i]);}
-    puts("KGSL atomic policy, immutable existing sessions, invalid/no-op commit and metadata OOM PASS");
+    puts("KGSL early contexts, first-fault policy, stale destroy, cross-mm legacy wake, atomic policy and metadata OOM PASS");
 }
 '''
     compile_run(tmp,'kgsl_policy',code)

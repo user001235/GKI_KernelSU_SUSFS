@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# sync_exempt.sh (v1.7.3) - 原子发布位图与策略；配置不完整时保留上一次成功结果
+# sync_exempt.sh (v1.7.4) - 原子发布位图与策略；配置不完整时保留上一次成功结果
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/config.conf"
@@ -21,8 +21,8 @@ log() {
 
 [ -w "$CTL" ] || exit 1
 "$BB" mkdir -p "$MODDIR/logs"
-if [ -r "$STATUS" ] && ! "$BB" grep -q '^version: 1\.7\.3$' "$STATUS"; then
-    log "ERROR: please reboot to load v1.7.3 KO"
+if [ -r "$STATUS" ] && ! "$BB" grep -q '^version: 1\.7\.4$' "$STATUS"; then
+    log "ERROR: please reboot to load v1.7.4 KO"
     exit 2
 fi
 

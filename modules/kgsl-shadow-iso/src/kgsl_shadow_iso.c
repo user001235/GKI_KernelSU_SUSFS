@@ -2,7 +2,7 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.7.3 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
+ * Version: 1.7.4 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
  *                 init timer_ready gate + fail-closed OOM zero-page fallback)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
@@ -20,8 +20,9 @@
  *      - Both kick_sync_timer() and sync_timer_fn() use timer_reduce(), so a
  *        concurrent GPU submit pulling expiry to 4ms can NEVER be overwritten
  *        back to 250ms by an overlapping timer callback.
- *   3. Bounded 32-slot timer batches, page-local fault synchronization,
- *      separate emergency reserves and sticky per-mm policy snapshots.
+ *   3. Bounded 32-slot timer/fault batches, complete synchronous own-slot
+ *      refresh on every memstore fault, emergency reserves, and policy
+ *      snapshots pinned at the first memstore fault.
  *   4. Lifecycle and teardown:
  *      - timer_ready is enabled ONLY after all probes finish registering.
  *      - Cached orig_shadow_pages[] hold explicit get_page() refs released ONLY
@@ -73,7 +74,7 @@
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.7.3"
+#define MOD_VER  "1.7.4"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
@@ -209,7 +210,8 @@ struct kgsl_mm_shadow {
 	u32 uid;
 	struct page *pages[KGSL_MAX_SHADOW_PAGES];
 	DECLARE_BITMAP(owned_ctx, KGSL_CTX_BITS);
-	bool isolated; /* pinned at the first KGSL use of this mm */
+	bool policy_pinned; /* first memstore fault, not first context create */
+	bool isolated;
 	bool fallback_used;
 	unsigned int owned_ctx_count;
 	unsigned int syncable_ctx_count;
@@ -236,6 +238,7 @@ static atomic_t active_mm_count  = ATOMIC_INIT(0);
 static atomic_t active_ctx_count = ATOMIC_INIT(0);
 static atomic_t active_sync_ctx_count = ATOMIC_INIT(0);
 static atomic_t active_private_mm_count = ATOMIC_INIT(0);
+static atomic_t pending_policy_mm_count = ATOMIC_INIT(0);
 static atomic_t fallback_mm_count = ATOMIC_INIT(0);
 static atomic64_t policy_updates = ATOMIC64_INIT(0);
 static atomic64_t timer_callbacks = ATOMIC64_INIT(0);
@@ -670,21 +673,51 @@ static inline unsigned int page_end_slot(unsigned int page_idx)
 		     KGSL_MEMSTORE_SLOT_SIZE, configured_slot_limit());
 }
 
-static bool sync_fault_page_locked(struct kgsl_mm_shadow *entry, unsigned int page_idx)
+/* A newly installed page can make additional owned slots eligible.
+ * Mark only the intersection; the subsequent fault sync still services
+ * ALL of this mm's mapped slots before returning to the original driver. */
+static void mark_fault_page_syncable_locked(struct kgsl_mm_shadow *entry,
+					   unsigned int page_idx)
 {
 	unsigned long id = page_first_slot(page_idx);
-	unsigned int end = page_end_slot(page_idx);
-	bool eligible = false;
+	unsigned int end = page_end_slot(page_idx), added = 0;
 
 	if (!READ_ONCE(sync_own_ctx) || READ_ONCE(memstore_changed) ||
 	    !entry->owned_ctx_count)
-		return false;
+		return;
 	for_each_set_bit_from(id, entry->owned_ctx, end) {
-		set_syncable_locked(entry, id, true);
-		sync_slot_copy_locked(entry, id, false);
-		eligible = true;
+		if (!test_bit(id, syncable_ctx)) {
+			__set_bit(id, syncable_ctx);
+			added++;
+		}
 	}
-	return eligible;
+	/* New-page membership is installed under one lock; publish the counter
+	 * once instead of performing an atomic RMW for every eligible slot. */
+	if (added) {
+		entry->syncable_ctx_count += added;
+		atomic_add(added, &active_sync_ctx_count);
+	}
+}
+
+/* Limit a lock hold to at most 32 owned slot visits. Small entries complete
+ * in the first lock hold; large entries continue in the SAME fault call.
+ * No deferred sync or timer wait is introduced by page-local eligibility. */
+static unsigned long sync_owned_batch_locked(struct kgsl_mm_shadow *entry,
+					     unsigned long id)
+{
+	unsigned int limit = configured_slot_limit(), n;
+
+	if (!READ_ONCE(sync_own_ctx) || READ_ONCE(memstore_changed) ||
+	    READ_ONCE(unloading) || !entry->syncable_ctx_count)
+		return limit;
+	for (n = 0; n < KGSL_SYNC_BATCH && id < limit; n++, id++) {
+		id = find_next_bit(entry->owned_ctx, limit, id);
+		if (id >= limit)
+			break;
+		if (test_bit(id, syncable_ctx))
+			sync_slot_copy_locked(entry, id, false);
+	}
+	return id;
 }
 
 /* A slot is considered only while its current owner is locked. Drop the
@@ -835,22 +868,39 @@ static int stage_uids_csv_locked(const char *csv)
 	return err;
 }
 
+static inline bool uid_policy_matches(const struct kgsl_appid_bitmap *bm, u32 uid)
+{
+	u32 app_id = uid % KGSL_AID_USER_OFFSET;
+	u32 rule = rule_appid(app_id);
+	bool match = rule >= KGSL_AID_APP_START && rule <= KGSL_AID_APP_END &&
+		test_bit(rule - KGSL_AID_APP_START, bm->bits);
+
+	return bm->mode == MODE_WHITELIST ? match :
+	       app_id >= bm->min_uid && !match;
+}
+
+static bool should_track_uid(u32 uid)
+{
+	struct kgsl_appid_bitmap *bm;
+	bool match;
+
+	rcu_read_lock();
+	bm = rcu_dereference(active_uid_bm);
+	match = uid_policy_matches(bm, uid);
+	rcu_read_unlock();
+	return match;
+}
+
 static bool should_isolate_uid(u32 uid)
 {
 	struct kgsl_appid_bitmap *bm;
-	u32 app_id = uid % KGSL_AID_USER_OFFSET;
-	u32 rule = rule_appid(app_id);
-	bool match, isolate = false;
+	bool isolate;
 
 	if (!isolation_ready())
 		return false;
 	rcu_read_lock();
 	bm = rcu_dereference(active_uid_bm);
-	match = rule >= KGSL_AID_APP_START && rule <= KGSL_AID_APP_END &&
-		test_bit(rule - KGSL_AID_APP_START, bm->bits);
-	if (bm->enabled)
-		isolate = bm->mode == MODE_WHITELIST ? match :
-			  app_id >= bm->min_uid && !match;
+	isolate = bm->enabled && uid_policy_matches(bm, uid);
 	rcu_read_unlock();
 	return isolate;
 }
@@ -931,6 +981,23 @@ static struct kgsl_mm_shadow *find_mm_shadow_locked(struct mm_struct *mm)
 	return NULL;
 }
 
+static void sync_remaining_mm_slots(struct mm_struct *mm, unsigned long id)
+{
+	unsigned int limit = configured_slot_limit();
+	struct kgsl_mm_shadow *entry;
+	unsigned long flags;
+
+	while (id < limit) {
+		spin_lock_irqsave(&mm_ht_lock, flags);
+		entry = find_mm_shadow_locked(mm);
+		if (!entry || !entry->isolated)
+			id = limit;
+		else
+			id = sync_owned_batch_locked(entry, id);
+		spin_unlock_irqrestore(&mm_ht_lock, flags);
+	}
+}
+
 static struct page *pin_fallback_zero_page(void)
 {
 	if (likely(fallback_zero_page)) {
@@ -948,15 +1015,16 @@ static struct page *pin_fallback_zero_page(void)
 static void publish_mm_locked(struct kgsl_mm_shadow *entry)
 {
 	mmgrab(entry->mm);
-	entry->isolated = should_isolate_uid(entry->uid);
-	if (entry->isolated)
-		atomic_inc(&active_private_mm_count);
+	atomic_inc(&pending_policy_mm_count);
 	hash_add(mm_shadow_ht, &entry->node, (unsigned long)entry->mm);
 	if (atomic_inc_return(&active_mm_count) == 1)
 		schedule_delayed_work(&reap_work, 60 * HZ);
 }
 
-static void detach_mm_locked(struct kgsl_mm_shadow *entry)
+/* Pending contexts may be created while disabled, or under a now obsolete
+ * policy. If the FIRST mapping is pass-through, discard this bookkeeping.
+ * No private pages exist yet. Detach uses the same ownership cleanup. */
+static void clear_owned_ctx_locked(struct kgsl_mm_shadow *entry)
 {
 	unsigned long id;
 
@@ -966,13 +1034,36 @@ static void detach_mm_locked(struct kgsl_mm_shadow *entry)
 			ctx_owners[id].entry = NULL;
 		}
 	}
+	atomic_sub((int)entry->owned_ctx_count, &active_ctx_count);
+	bitmap_zero(entry->owned_ctx, KGSL_CTX_BITS);
+	entry->owned_ctx_count = 0;
+}
+
+static void pin_mm_policy_locked(struct kgsl_mm_shadow *entry, u32 uid)
+{
+	if (entry->policy_pinned)
+		return;
+	entry->uid = uid;
+	entry->isolated = should_isolate_uid(uid);
+	entry->policy_pinned = true;
+	atomic_dec(&pending_policy_mm_count);
+	if (entry->isolated)
+		atomic_inc(&active_private_mm_count);
+	else
+		clear_owned_ctx_locked(entry);
+}
+
+static void detach_mm_locked(struct kgsl_mm_shadow *entry)
+{
+	clear_owned_ctx_locked(entry);
 	hash_del(&entry->node);
 	atomic_dec(&active_mm_count);
-	if (entry->isolated)
+	if (!entry->policy_pinned)
+		atomic_dec(&pending_policy_mm_count);
+	else if (entry->isolated)
 		atomic_dec(&active_private_mm_count);
 	if (entry->fallback_used)
 		atomic_dec(&fallback_mm_count);
-	atomic_sub((int)entry->owned_ctx_count, &active_ctx_count);
 }
 
 /* A deferrable backstop for missed exits. Scan one bucket per lock hold. */
@@ -1075,7 +1166,7 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 			publish_mm_locked(entry);
 		}
 	}
-	if (!entry->isolated) {
+	if (entry->policy_pinned && !entry->isolated) {
 		spin_unlock_irqrestore(&mm_ht_lock, flags);
 		kfree(fresh);
 		return;
@@ -1086,11 +1177,14 @@ static void mm_add_owned_ctx(struct mm_struct *mm, u32 ctx_id)
 		entry->owned_ctx_count++;
 		atomic_inc(&active_ctx_count);
 	}
-	if (READ_ONCE(sync_own_ctx) && slot_has_mapping(entry, ctx_id)) {
+	if (entry->isolated && READ_ONCE(sync_own_ctx) && slot_has_mapping(entry, ctx_id)) {
 		set_syncable_locked(entry, ctx_id, true);
 		sync_single_slot_locked(entry, ctx_id, false);
-		need_kick = true;
 	}
+	/* Match the 1.7.2 wake condition for eligible creates, even if
+	 * their own memstore page has not been installed yet. */
+	need_kick = atomic_read(&active_sync_ctx_count) > 0 &&
+		(entry->isolated || should_track_uid(entry->uid));
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 	kfree(fresh);
 	if (need_kick)
@@ -1128,9 +1222,9 @@ static bool mm_del_owned_ctx(struct mm_struct *mm, u32 id, u64 epoch)
 	return removed;
 }
 
-/* Pin the policy at the first KGSL context create or memstore fault, even
- * for a pass-through mm. Later policy transactions affect new sessions only;
- * never mix private and original pages in one existing mapping. */
+/* Preserve contexts created before the first memstore fault, including
+ * during disabled startup. Pin only when the first mapping is attempted.
+ * Once pinned, do not mix private and original pages in an existing mm. */
 static int mm_mapping_policy(struct mm_struct *mm, u32 uid, bool *isolated)
 {
 	struct kgsl_mm_shadow *entry, *fresh = NULL;
@@ -1156,6 +1250,7 @@ static int mm_mapping_policy(struct mm_struct *mm, u32 uid, bool *isolated)
 			publish_mm_locked(entry);
 		}
 	}
+	pin_mm_policy_locked(entry, uid);
 	*isolated = entry->isolated;
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 	kfree(fresh);
@@ -1185,8 +1280,7 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 {
 	struct kgsl_mm_shadow *entry;
 	struct page *new_page, *ret_page;
-	unsigned long flags;
-	bool need_kick;
+	unsigned long flags, next_id;
 
 	if (page_idx >= KGSL_MAX_SHADOW_PAGES || !mm)
 		return fallback_for_mm(mm);
@@ -1194,11 +1288,12 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 	entry = find_mm_shadow_locked(mm);
 	if (entry && entry->isolated && entry->pages[page_idx]) {
 		ret_page = entry->pages[page_idx];
-		need_kick = sync_fault_page_locked(entry, page_idx);
+		next_id = sync_owned_batch_locked(entry, 0);
 		get_page(ret_page);
 		spin_unlock_irqrestore(&mm_ht_lock, flags);
-		if (need_kick)
-			kick_sync_timer();
+		/* The page and caller's mm remain live, but not the entry pointer. */
+		sync_remaining_mm_slots(mm, next_id);
+		kick_sync_timer();
 		return ret_page;
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
@@ -1216,16 +1311,19 @@ static struct page *get_or_alloc_priv_page_pinned(struct mm_struct *mm,
 	if (!entry->pages[page_idx]) {
 		entry->pages[page_idx] = new_page;
 		new_page = NULL;
+		mark_fault_page_syncable_locked(entry, page_idx);
 	}
-	need_kick = sync_fault_page_locked(entry, page_idx);
+	/* Re-synchronize ALL currently mapped owned slots before mapping the
+	 * faulted page, as in 1.7.2. Do not wait for a backed-off timer. */
+	next_id = sync_owned_batch_locked(entry, 0);
 	ret_page = entry->pages[page_idx];
 	get_page(ret_page);
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 
 	if (new_page)
 		put_page(new_page);
-	if (need_kick)
-		kick_sync_timer();
+	sync_remaining_mm_slots(mm, next_id);
+	kick_sync_timer();
 	return ret_page;
 }
 
@@ -1343,7 +1441,7 @@ static int krp_drawctxt_create_ret(struct kretprobe_instance *ri,
 	if (ret == 0 && data->kdata && current->mm && !READ_ONCE(unloading)) {
 		u32 ctx_id = READ_ONCE(data->kdata->drawctxt_id);
 
-		if (READ_ONCE(krp_drawctxt_destroy_ok) && isolation_ready()) {
+		if (READ_ONCE(krp_drawctxt_destroy_ok)) {
 			mm_add_owned_ctx(current->mm, ctx_id);
 			atomic64_inc(&hits_ctx_create);
 		}
@@ -1389,30 +1487,37 @@ static int krp_destroy_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
 }
 
 /*
- * Ultra-lightweight demand-wakeup hook on kgsl_ioctl_gpu_command():
- * When an isolated app submits GPU work after idle sleep, wake sync_timer
- * immediately at 4ms without touching any userspace buffers or locks.
+ * Demand wake: preserve the legacy UID eligibility path on idle submits
+ * (including submissions using another mm's shared GPU fd). Also wake for
+ * an existing private session whose live policy was changed since mapping.
+ * The steady-state fast path does no UID lookup or mm table locking.
  */
-static int kp_gpu_cmd_pre(struct kprobe *p, struct pt_regs *regs)
+static bool gpu_submit_needs_wake(struct mm_struct *mm, u32 uid)
 {
 	struct kgsl_mm_shadow *entry;
 	unsigned long flags;
 	bool needed;
 
+	if (should_isolate_uid(uid))
+		return true;
+	if (!mm)
+		return false;
+	spin_lock_irqsave(&mm_ht_lock, flags);
+	entry = find_mm_shadow_locked(mm);
+	needed = entry && entry->isolated && entry->syncable_ctx_count;
+	spin_unlock_irqrestore(&mm_ht_lock, flags);
+	return needed;
+}
+
+static int kp_gpu_cmd_pre(struct kprobe *p, struct pt_regs *regs)
+{
 	if (!READ_ONCE(timer_ready) || READ_ONCE(unloading) ||
 	    READ_ONCE(memstore_changed) || !READ_ONCE(sync_own_ctx) ||
 	    atomic_read(&active_sync_ctx_count) <= 0)
 		return 0;
-	/* The steady-state fast path avoids even taking the mm table lock. */
 	if (timer_pending(&sync_timer) && !atomic_read(&sync_idle_ticks))
 		return 0;
-	if (!current->mm)
-		return 0;
-	spin_lock_irqsave(&mm_ht_lock, flags);
-	entry = find_mm_shadow_locked(current->mm);
-	needed = entry && entry->syncable_ctx_count;
-	spin_unlock_irqrestore(&mm_ht_lock, flags);
-	if (needed) {
+	if (gpu_submit_needs_wake(current->mm, get_current_uid_val())) {
 		atomic64_inc(&hits_gpu_kick);
 		kick_sync_timer();
 	}
@@ -1557,7 +1662,7 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "enabled: %d\n", cur_enabled ? 1 : 0);
 	seq_printf(m, "mode: %s (%u)\n", mode_to_str(cur_mode), cur_mode);
 	seq_printf(m, "min_uid: %u\n", cur_min_uid);
-	seq_printf(m, "policy_scope: new_kgsl_sessions (restart running apps to apply)\n");
+	seq_printf(m, "policy_scope: first_memstore_fault (restart apps with existing mappings to apply)\n");
 	seq_printf(m, "policy_updates: %lld\n", atomic64_read(&policy_updates));
 	seq_printf(m, "sync_own_ctx: %d (interval_ms=%u, timer_active=%d)\n",
 		   READ_ONCE(sync_own_ctx) ? 1 : 0, READ_ONCE(sync_interval_ms),
@@ -1570,6 +1675,7 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "active_isolated_mms: %d (owned_ctxs=%d)\n",
 		   atomic_read(&active_private_mm_count), atomic_read(&active_ctx_count));
 	seq_printf(m, "tracked_mms: %d\n", atomic_read(&active_mm_count));
+	seq_printf(m, "pending_policy_mms: %d\n", atomic_read(&pending_policy_mm_count));
 	seq_printf(m, "syncable_ctxs: %d\n", atomic_read(&active_sync_ctx_count));
 	seq_printf(m, "timer_callbacks: %lld\n", atomic64_read(&timer_callbacks));
 	seq_printf(m, "fallback_mms: %d (restart affected app if needed)\n",
@@ -1893,16 +1999,17 @@ static int __init kgsl_shadow_iso_init(void)
 	}
 	krp_exit_mmap_ok = true;
 
-	/* 2. Register optional kernel-side drawctxt & gpu_command kick probes */
-	if (register_kretprobe(&krp_drawctxt_create) == 0)
-		krp_drawctxt_create_ok = true;
-	else
-		pr_warn(MOD_NAME ": kgsl_ioctl_drawctxt_create probe skipped\n");
-
+	/* 2. Register destroy before create so early pending contexts can be
+	 * observed without an extra gap in the cleanup path. */
 	if (register_kretprobe(&krp_drawctxt_destroy) == 0)
 		krp_drawctxt_destroy_ok = true;
 	else
 		pr_warn(MOD_NAME ": kgsl_ioctl_drawctxt_destroy probe skipped\n");
+
+	if (register_kretprobe(&krp_drawctxt_create) == 0)
+		krp_drawctxt_create_ok = true;
+	else
+		pr_warn(MOD_NAME ": kgsl_ioctl_drawctxt_create probe skipped\n");
 
 	if (register_kprobe(&kp_gpu_cmd) == 0)
 		kp_gpu_cmd_ok = true;
@@ -1950,13 +2057,13 @@ err_probes:
 		unregister_kprobe(&kp_gpu_cmd);
 		kp_gpu_cmd_ok = false;
 	}
-	if (krp_drawctxt_destroy_ok) {
-		unregister_kretprobe(&krp_drawctxt_destroy);
-		krp_drawctxt_destroy_ok = false;
-	}
 	if (krp_drawctxt_create_ok) {
 		unregister_kretprobe(&krp_drawctxt_create);
 		krp_drawctxt_create_ok = false;
+	}
+	if (krp_drawctxt_destroy_ok) {
+		unregister_kretprobe(&krp_drawctxt_destroy);
+		krp_drawctxt_destroy_ok = false;
 	}
 	if (krp_exit_mmap_ok) {
 		unregister_kretprobe(&krp_exit_mmap);
@@ -1994,10 +2101,10 @@ static void __exit kgsl_shadow_iso_exit(void)
 		unregister_kretprobe(&krp_vm_ins_page);
 	if (kp_gpu_cmd_ok)
 		unregister_kprobe(&kp_gpu_cmd);
-	if (krp_drawctxt_destroy_ok)
-		unregister_kretprobe(&krp_drawctxt_destroy);
 	if (krp_drawctxt_create_ok)
 		unregister_kretprobe(&krp_drawctxt_create);
+	if (krp_drawctxt_destroy_ok)
+		unregister_kretprobe(&krp_drawctxt_destroy);
 	if (krp_exit_mmap_ok)
 		unregister_kretprobe(&krp_exit_mmap);
 

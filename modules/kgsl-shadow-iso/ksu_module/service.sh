@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU service.sh (v1.7.3): 等待 PMS 就绪后实时同步系统应用位图并启动 inotifyd 监听
+# KernelSU service.sh (v1.7.4): 尽早启动监听，PMS 暂未就绪时由工作器重试
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/config.conf"
@@ -11,20 +11,16 @@ log() {
     "$BB" printf '[%s] %s\n' "$("$BB" date '+%Y-%m-%d %H:%M:%S')" "$1" >> "$LOGFILE"
 }
 
-i=0
-while [ "$(getprop sys.boot_completed)" != "1" ] && [ "$i" -lt 120 ]; do
-    "$BB" sleep 1
-    i=$((i + 1))
-done
-"$BB" sleep 3
-
+# post-fs-data loads the KO and may already have installed a valid cache.
+# Start the supervisor at late-start rather than delaying until boot_completed.
+# Only a successful, validated PMS query can publish a replacement policy.
 if [ ! -w "$CTL" ]; then
     log "service.sh: $CTL unavailable (module not loaded?)"
     exit 0
 fi
 
-if ! "$BB" grep -q '^version: 1\.7\.3$' /proc/kgsl_shadow_iso/status 2>/dev/null; then
-    log "service.sh: reboot required to load KGSL v1.7.3"
+if ! "$BB" grep -q '^version: 1\.7\.4$' /proc/kgsl_shadow_iso/status 2>/dev/null; then
+    log "service.sh: reboot required to load KGSL v1.7.4"
     exit 0
 fi
 

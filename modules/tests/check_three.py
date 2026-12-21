@@ -31,7 +31,7 @@ exec "$@"
     ctl.touch()
     (d/'exempt_uids').touch()
     status = d/'status'
-    status.write_text(("version: 1.7.3\n" if kg else "")+"mode: all_untrusted (0)\nenabled: 1\n")
+    status.write_text(("version: 1.7.4\n" if kg else "")+"mode: all_untrusted (0)\nenabled: 1\n")
     inp = d/'input'
     env = dict(os.environ, PATH=str(d)+':'+os.environ['PATH'], BB=str(bb),
                INPUT=str(inp), PARAM_DIR=str(d), PROC=str(ctl), CTL=str(ctl),
@@ -72,7 +72,7 @@ exec "$@"
         sync()
         assert 'rules=2,' in (d/'logs/boot.log').read_text().splitlines()[-1]
         # Atomic full policy, old pause marker removed only on success.
-        status.write_text("version: 1.7.3\nmode: whitelist (1)\nenabled: 0\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1\n")
+        status.write_text("version: 1.7.4\nmode: whitelist (1)\nenabled: 0\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1\n")
         mark=d/'logs/.sync-paused'
         mark.touch()
         sync()
@@ -86,7 +86,7 @@ exec "$@"
             f.write('SYNC_OWN_CTX=1\nSHADOW_SIZE=16384\n')
         sync(False)
         assert ctl.read_bytes()==old
-        status.write_text("version: 1.7.2\n")
+        status.write_text("version: 1.7.3\n")
         sync(False)
         assert ctl.read_bytes()==old
     (d/'logs/.watcher-active').write_text('test-generation\n')
@@ -225,7 +225,7 @@ static int hits_ctx_destroy, destroy_errors, stale_destroy_rets;
 static bool mm_del_owned_ctx(void *mm, u32 id, u64 epoch) { return id==24 && epoch_matches(epoch,7); }
 '''
     code+=extract(kg,'struct destroy_data {','static int krp_destroy_entry')
-    code+=extract(kg,'static int krp_destroy_ret','/*\n * Ultra-lightweight')
+    code+=extract(kg,'static int krp_destroy_ret','/*\n * Demand wake')
     code+=r'''
 int main(void) {
     assert(!send_cmd("10005,110005") && active.count==1);

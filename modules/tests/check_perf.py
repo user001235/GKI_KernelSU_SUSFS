@@ -232,7 +232,8 @@ struct kgsl_mm_shadow {
     bool owned_ctx[KGSL_CTX_BITS];
     unsigned owned_ctx_count, syncable_ctx_count;
     bool has_pages;
-    struct fake_mm {int mm_users;} *mm;
+    bool isolated;
+    struct mm_struct {int mm_users;} *mm;
 };
 struct ctx_owner {struct kgsl_mm_shadow *entry;};
 static struct ctx_owner ctx_owners[KGSL_CTX_BITS];
@@ -240,6 +241,10 @@ static struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
 static bool syncable_ctx[KGSL_CTX_BITS];
 static int active_sync_ctx_count;
 static bool unloading;
+static struct kgsl_mm_shadow *fake_entry;
+static struct kgsl_mm_shadow *find_mm_shadow_locked(struct mm_struct *mm) {
+    return fake_entry && fake_entry->mm==mm?fake_entry:NULL;
+}
 static unsigned locked, batch_slots, max_batch_slots;
 static int mm_ht_lock;
 #define spin_lock_irqsave(l,f) do {(void)(l);(f)=0;assert(!locked++);batch_slots=0;} while(0)
@@ -247,6 +252,7 @@ static int mm_ht_lock;
 #define atomic_read(p) (*(p))
 #define atomic_inc(p) (++*(p))
 #define atomic_dec(p) (--*(p))
+#define atomic_add(v,p) (*(p)+=(v))
 #define test_bit(i,b) ((b)[i])
 #define __set_bit(i,b) ((b)[i]=true)
 #define __clear_bit(i,b) ((b)[i]=false)
@@ -260,6 +266,7 @@ static unsigned long find_next_bit(bool *bits, unsigned n, unsigned long from) {
 '''
     code+=extract(kg,'static inline unsigned int configured_slot_limit','/* All membership')
     code+=extract(kg,'/* All membership changes','static void sync_timer_fn')
+    code+=extract(kg,'static void sync_remaining_mm_slots','static struct page *pin_fallback_zero_page')
     code+=r'''
 /* Previous version's loop, including split chunks and zero-on-destroy. */
 static bool legacy(struct kgsl_mm_shadow *e,u32 id,bool zero) {
@@ -291,41 +298,59 @@ static bool legacy_all(struct kgsl_mm_shadow *e) {
 }
 static struct page a[KGSL_MAX_SHADOW_PAGES], b[KGSL_MAX_SHADOW_PAGES], origin[KGSL_MAX_SHADOW_PAGES];
 static struct kgsl_mm_shadow x,y;
+static void complete_fault(struct kgsl_mm_shadow *e,unsigned page,bool first) {
+    unsigned long flags,next;
+    spin_lock_irqsave(&mm_ht_lock,flags);
+    if(first)mark_fault_page_syncable_locked(e,page);
+    next=sync_owned_batch_locked(e,0);
+    spin_unlock_irqrestore(&mm_ht_lock,flags);
+    sync_remaining_mm_slots(e->mm,next);
+}
 int main(void) {
     static const unsigned sizes[]={1,39,40,4095,4096,4097,32767,32768,65535,65536};
-    unsigned operations=0;
+    unsigned operations=0,faults=0;
     for(unsigned round=0;round<160;round++){
         shadow_size=round<10?sizes[round]:1+rnd()%65536;
         memset(&x,0,sizeof x);memset(&y,0,sizeof y);
         memset(syncable_ctx,0,sizeof syncable_ctx); memset(ctx_owners,0,sizeof ctx_owners);
         active_sync_ctx_count=0;
-        static struct fake_mm mm={1}; y.mm=&mm;
+        static struct mm_struct mm={1}; y.mm=&mm; y.isolated=true; fake_entry=&y;
         for(unsigned i=0;i<KGSL_MAX_SHADOW_PAGES;i++){
             memset(a[i].bytes,(int)rnd(),PAGE_SIZE);
             b[i]=a[i]; memset(origin[i].bytes,(int)rnd(),PAGE_SIZE);
             orig_shadow_pages[i]=rnd()%4?&origin[i]:NULL;
-            if(rnd()%4){x.pages[i]=&a[i];y.pages[i]=&b[i];}
+            if(rnd()%4 || round==7){x.pages[i]=&a[i];y.pages[i]=&b[i];}
         }
         for(unsigned i=0;i<KGSL_CTX_BITS;i++){
             bool zero=(rnd()%5)==0;
             memstore_changed=(rnd()%17)==0;
-            if(rnd()%4==0){x.owned_ctx[i]=y.owned_ctx[i]=true;x.owned_ctx_count++;y.owned_ctx_count++;}
+            if(rnd()%4==0 || round==7){x.owned_ctx[i]=y.owned_ctx[i]=true;x.owned_ctx_count++;y.owned_ctx_count++;}
             assert(legacy(&x,i,zero)==sync_single_slot_locked(&y,i,zero));operations++;
         }
         assert(!memcmp(a,b,sizeof a));
         assert(!sync_single_slot_locked(&y,UINT32_MAX,false));
         memstore_changed=false;
         x.has_pages=y.has_pages=true;
-        /* First fault only visits the slots intersecting that page, including
-           crossing chunks. Compare bytes with the previous slot function. */
-        for(unsigned page=0;page<KGSL_MAX_SHADOW_PAGES;page++) if(y.pages[page]){
-            unsigned start=page*PAGE_SIZE, end=start+PAGE_SIZE;
-            for(unsigned id=0;id<configured_slot_limit();id++) if(x.owned_ctx[id] &&
-                id*KGSL_MEMSTORE_SLOT_SIZE<end &&
-                (id+1)*KGSL_MEMSTORE_SLOT_SIZE>start)
-                legacy(&x,id,false);
-            sync_fault_page_locked(&y,page);
+        /* Simulate pages installed in order. A source write on an already
+           mapped unrelated page must be copied during this fault, not later
+           in the timer. Compare against the complete 1.7.2 sync at EVERY
+           intermediate fault (including repeat faults). */
+        bool planned[KGSL_MAX_SHADOW_PAGES];
+        for(unsigned page=0;page<KGSL_MAX_SHADOW_PAGES;page++){
+            planned[page]=y.pages[page]!=NULL;
+            x.pages[page]=y.pages[page]=NULL;
+        }
+        for(unsigned page=0;page<KGSL_MAX_SHADOW_PAGES;page++) if(planned[page]){
+            x.pages[page]=&a[page]; y.pages[page]=&b[page];
+            for(unsigned i=0;i<KGSL_MAX_SHADOW_PAGES;i++) memset(origin[i].bytes,(int)rnd(),PAGE_SIZE);
+            legacy_all(&x);
+            complete_fault(&y,page,true); faults++;
             assert(!memcmp(a,b,sizeof a));
+            for(unsigned i=0;i<KGSL_MAX_SHADOW_PAGES;i++) memset(origin[i].bytes,(int)rnd(),PAGE_SIZE);
+            legacy_all(&x);
+            complete_fault(&y,page,false); faults++;
+            assert(!memcmp(a,b,sizeof a));
+            assert(max_batch_slots<=KGSL_SYNC_BATCH);
         }
         unsigned eligible=0;
         for(unsigned id=0;id<configured_slot_limit();id++) {
@@ -348,7 +373,47 @@ int main(void) {
     }
     shadow_size=32768;
     assert(configured_slot_limit()==819);
-    printf("KGSL legacy equivalence: %u slot operations; partial pages, 10+ geometries, page-local and bounded timer sync PASS\n",operations);
+    /* Deterministic disjoint fault: page 1 has NO owned slots. It must still
+       refresh page 0, where the GPU wrote a newer timestamp. */
+    memset(&x,0,sizeof x); memset(&y,0,sizeof y);
+    memset(a,0,sizeof a);memset(b,0,sizeof b);memset(origin,0,sizeof origin);
+    memset(syncable_ctx,0,sizeof syncable_ctx);
+    active_sync_ctx_count=0;
+    static struct mm_struct mm2={1}; y.mm=&mm2;y.isolated=true;fake_entry=&y;
+    x.has_pages=y.has_pages=true;
+    orig_shadow_pages[0]=&origin[0];
+    x.pages[0]=&a[0];y.pages[0]=&b[0];
+    x.owned_ctx[0]=y.owned_ctx[0]=true;x.owned_ctx_count=y.owned_ctx_count=1;
+    complete_fault(&y,0,true);
+    origin[0].bytes[0]=0x7f;
+    x.pages[1]=&a[1];y.pages[1]=&b[1];
+    legacy_all(&x);complete_fault(&y,1,true);
+    assert(b[0].bytes[0]==0x7f && !memcmp(a,b,sizeof a));
+    assert(max_batch_slots<=KGSL_SYNC_BATCH);
+    /* Model an interleaving at the first fault batch boundary: a new slot
+       behind the cursor gets its creation-time copy, while a destroyed slot
+       ahead of the cursor is zeroed and never recopied by the next batch. */
+    memset(&x,0,sizeof x);memset(&y,0,sizeof y);
+    memset(a,0,sizeof a);memset(b,0,sizeof b);memset(origin,0,sizeof origin);
+    memset(syncable_ctx,0,sizeof syncable_ctx);active_sync_ctx_count=0;
+    y.mm=&mm2;y.isolated=true;fake_entry=&y;x.has_pages=y.has_pages=true;
+    for(unsigned page=0;page<2;page++){
+        x.pages[page]=&a[page];y.pages[page]=&b[page];
+        orig_shadow_pages[page]=&origin[page];memset(origin[page].bytes,0xaa,PAGE_SIZE);
+    }
+    for(unsigned id=1;id<=96;id++){x.owned_ctx[id]=y.owned_ctx[id]=true;x.owned_ctx_count++;y.owned_ctx_count++;}
+    mark_fault_page_syncable_locked(&y,0);mark_fault_page_syncable_locked(&y,1);
+    unsigned long flags,cursor;
+    spin_lock_irqsave(&mm_ht_lock,flags);cursor=sync_owned_batch_locked(&y,0);spin_unlock_irqrestore(&mm_ht_lock,flags);
+    assert(cursor==33);
+    x.owned_ctx[0]=y.owned_ctx[0]=true;x.owned_ctx_count++;y.owned_ctx_count++;
+    set_syncable_locked(&y,0,true);sync_single_slot_locked(&y,0,false);
+    x.owned_ctx[80]=y.owned_ctx[80]=false;x.owned_ctx_count--;y.owned_ctx_count--;
+    set_syncable_locked(&y,80,false);sync_single_slot_locked(&x,80,true);sync_single_slot_locked(&y,80,true);
+    legacy_all(&x);sync_remaining_mm_slots(y.mm,cursor);
+    assert(!memcmp(a,b,sizeof a));
+    assert(max_batch_slots<=KGSL_SYNC_BATCH && !syncable_ctx[80] && syncable_ctx[0]);
+    printf("KGSL legacy equivalence: %u slot operations, %u full synchronous faults; disjoint pages, cross-page, inter-batch create/destroy and <=32 slots/lock PASS\n",operations,faults);
 }
 '''
     compile_run(tmp,'kgsl',code)
