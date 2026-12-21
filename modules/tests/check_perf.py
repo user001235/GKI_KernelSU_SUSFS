@@ -44,8 +44,46 @@ typedef uint64_t u64;
 static u32 rng=0x35d6b321;
 static inline u32 rnd(void) { rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng; }
 '''
+def check_path_upgrade(tmp):
+    """Run both config readers against a simulated proc file, never the host kernel."""
+    source = ROOT / 'path-shield' / 'ksu_module'
+    d = tmp / 'upgrade'
+    d.mkdir()
+    (d/'path_shield.ko').touch()
+    (d/'modules').write_text('path_shield 123\n')
+    (d/'sync_exempt.sh').write_text('exit 0\n')
+    (d/'watcher_lib.sh').write_text('retry_live_sync() { :; }\nstart_watcher() { :; }\n')
+    bb = d/'bb'
+    bb.write_text('#!/bin/sh\ncase "$1" in uname) echo 6.6.1;; sleep) :;; insmod) exit 1;; *) exec "$@";; esac\n')
+    bb.chmod(0o755)
+    conf = b'  add /private-test/one\r\nuid_mode 0\ndel\t/private-test/two\nclear\nexempt_pkg test.app\nenable 1\nadd /private-test/end'
+    (d/'rules.conf').write_bytes(conf)
+    for name in ('action.sh', 'service.sh'):
+        script = (source/name).read_text().replace('/data/adb/ksu/bin/busybox', '$MODDIR/bb')
+        script = script.replace('/proc/path_shield', '$MODDIR/status').replace('/proc/modules', '"$MODDIR/modules"')
+        script = script.replace('$(getprop sys.boot_completed)', '1').replace('> "$PROC"', '>> "$MODDIR/writes"')
+        (d/name).write_text(script)
+        for policy, expected in [('errno_only', 0), ('errno_and_custom_paths', 1)]:
+            (d/'status').write_text(f'policy: {policy}\nerrno_mask: EACCES EPERM ENOTDIR\nregistration_state: COMPLETE\n')
+            (d/'writes').write_text('')
+            result = sp.run(['sh', d/name], capture_output=True, text=True, timeout=10)
+            assert result.returncode == expected, (name, result)
+            written = (d/'writes').read_text().splitlines()
+            assert written == (['enable 0'] if expected else ['enable 0', 'uid_mode 0', 'enable 1']), written
+            output = result.stdout + result.stderr
+            if name == 'service.sh':
+                output += (d/'logs/service.log').read_text()
+            assert '/private-test/' not in output
+            assert (d/'rules.conf').read_bytes() == conf
+    print('Path Shield legacy config and old KO rejection PASS')
+
 def check_path(tmp):
     p=src('path-shield')
+    assert 'policy: errno_only' in p
+    for removed in ('getname_flags', 'custom_paths', 'hide_rule', 'strcmp(cmd, "add")',
+                    'strcmp(cmd, "del")', 'strcmp(cmd, "clear")'):
+        assert removed not in p, removed
+    check_path_upgrade(tmp)
     rows=re.findall(r'^\s*PROBE\((\w+), (ABI_\w+), (\w+), [01], .+\),$',p,re.M)
     assert len(rows)==125 and len({r[0] for r in rows})==125
     assert sum(a!='ABI_COMPAT' for _,a,_ in rows)==70
@@ -61,8 +99,7 @@ def check_path(tmp):
     assert kinds['sys_copy_file_range']=='FD_PAIR02'
     for excluded in ('security_', 'sys_ioctl','sys_fcntl','sys_mount','sys_mmap','sys_splice','sys_socket','sys_io_uring'):
         assert not any(sym.startswith(excluded) for sym,_,_ in rows)
-    assert 'getname_ret_handler' in p and 'vfs_gate_ret_handler' not in p
-    assert 'custom_path_probe.kp.symbol_name = "getname_flags"' in p
+    assert 'getname_ret_handler' not in p and 'vfs_gate_ret_handler' not in p
     code=COMMON+r'''
 #include <sys/stat.h>
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
@@ -177,202 +214,6 @@ int main(void) {
 }
 '''
     compile_run(tmp,'path',code)
-def check_custom_path_rules(tmp):
-    p=src('path-shield')
-    code=COMMON+r'''
-#define max(a,b) ((a)>(b)?(a):(b))
-#define PATH_MAX 4096
-#define GFP_KERNEL 0
-#define kmalloc(n,g) malloc(n)
-#define kzalloc(n,g) calloc(1,n)
-#define kfree free
-#define kfree_rcu(p,f) free(p)
-#define rcu_read_lock() ((void)0)
-#define rcu_read_unlock() ((void)0)
-struct list_head {struct list_head *next,*prev;};
-struct hlist_node {struct hlist_node *next,**pprev;};
-struct hlist_head {struct hlist_node *first;};
-struct rcu_head {void *dummy;};
-#define container_of(p,t,m) ((t*)((char*)(p)-offsetof(t,m)))
-#define LIST_HEAD(n) struct list_head n={&(n),&(n)}
-#define list_for_each_entry(r,h,m) \
-    for(struct list_head *x=(h)->next;x!=(h)&&((r=container_of(x,struct path_rule,m)),true);x=x->next)
-#define list_for_each_entry_rcu list_for_each_entry
-#define list_for_each_entry_safe(r,t,h,m) \
-    for(struct list_head *x=(h)->next,*nx=x->next;x!=(h)&&((r=container_of(x,struct path_rule,m)),(t=nx!=(h)?container_of(nx,struct path_rule,m):NULL),(void)t,true);x=nx,nx=x->next)
-#define hlist_for_each_entry_rcu(r,h,m) \
-    for(struct hlist_node *x=(h)->first;x&&((r=container_of(x,struct path_rule,m)),true);x=x->next)
-static void list_add_tail_rcu(struct list_head *n,struct list_head *h) {
-    n->next=h; n->prev=h->prev; h->prev->next=n; h->prev=n;
-}
-static void list_del_rcu(struct list_head *n) {n->prev->next=n->next; n->next->prev=n->prev;}
-static void hlist_add_head_rcu(struct hlist_node *n,struct hlist_head *h) {
-    n->next=h->first; n->pprev=&h->first;
-    if(n->next) n->next->pprev=&n->next;
-    h->first=n;
-}
-static void hlist_del_rcu(struct hlist_node *n) {
-    *n->pprev=n->next; if(n->next)n->next->pprev=n->pprev;
-}
-'''
-    for n in ('MAX_PATH_CHECK','MAX_RULES_COUNT','PATH_RULE_BUCKET_BITS','PATH_RULE_BUCKETS','PATH_RULE_LINEAR_MAX','PATH_HASH_INIT'):
-        code+=define(p,n)
-    code+=extract(p,'struct path_rule {','struct exempt_bitmap {')
-    code+=extract(p,'static LIST_HEAD(hide_list);','static struct exempt_bitmap exempt_tables')
-    code+='static int hide_count;\n'
-    code+=extract(p,'static size_t normalize_path_inplace','/* ---------------- UID')
-    code+=extract(p,'static inline u32 path_hash_step','static int normalize_rule')
-    code+=extract(p,'static int normalize_rule','/* Normalize only the three selected errors')
-    code+=r'''
-static bool probe_init_done, registration_complete, custom_path_registered, target;
-static bool is_target_process(void) { return target; }
-struct kretprobe_instance { void *data; };
-struct pt_regs { unsigned long regs[31]; };
-struct filename { const char *name; };
-static unsigned stat_getname_masked;
-#define atomic64_inc(p) (++*(p))
-#define IS_ERR_OR_NULL(x) (!(x) || (uintptr_t)(x)>=(uintptr_t)-4095)
-'''
-    code+=extract(p,'static bool custom_paths_ready','/* ---------------- /proc/path_shield')
-    code+=r'''
-static bool old_match(const char *norm) {
-    struct path_rule *r;
-    if (!norm || !*norm) return false;
-    list_for_each_entry(r,&hide_list,list)
-        if (!strncmp(norm,r->prefix,r->len) && (!norm[r->len] || norm[r->len]=='/'))
-            return true;
-    return false;
-}
-static unsigned checked;
-static void compare(const char *raw) {
-    char n[PATH_MAX];
-    size_t len=normalize_path_inplace(raw,n,sizeof n);
-    assert(old_match(n)==match_hide_prefix_rcu(n,len));
-    checked++;
-}
-static char rules[512][80];
-static void queries(unsigned n) {
-    char p[160];
-    for(unsigned i=0;i<2000;i++) {
-        unsigned k=rnd()%512;
-        switch(rnd()%8) {
-            case 0: snprintf(p,sizeof p,"%s",rules[k]); break;
-            case 1: snprintf(p,sizeof p,"%s//./child",rules[k]); break;
-            case 2: snprintf(p,sizeof p,"%sx",rules[k]); break;
-            case 3: snprintf(p,sizeof p,"/%s",rules[k]); break;
-            case 4: snprintf(p,sizeof p,"%s/../other",rules[k]); break;
-            case 5: snprintf(p,sizeof p,"/share/empty/%u",rnd()); break;
-            case 6: snprintf(p,sizeof p,"relative/%s",rules[k]); break;
-            default: snprintf(p,sizeof p,"/"); break;
-        }
-        compare(p);
-    }
-    for(unsigned k=0;k<n;k++) {
-        compare(rules[k]);
-        snprintf(p,sizeof p,"%s/child",rules[k]); compare(p);
-        snprintf(p,sizeof p,"%s-no-boundary",rules[k]); compare(p);
-    }
-}
-static u64 now_ns(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
-    return (u64)t.tv_sec*1000000000ULL+t.tv_nsec;
-}
-int main(void) {
-    char longpath[4096], child[4096];
-    for(unsigned i=0;i<512;i++)
-        snprintf(rules[i],sizeof rules[i],"/data/group%u/app_%03u",i%11,i);
-    assert(add_hide_rule_locked("/")==-EINVAL);
-    assert(add_hide_rule_locked("relative")==-EINVAL);
-    char scratch[PATH_MAX], input[PATH_MAX];
-    struct filename fname={.name=input};
-    struct kretprobe_instance ri={.data=scratch};
-    struct pt_regs regs={.regs={(unsigned long)&fname}};
-    assert(getname_entry_handler(&ri,&regs)==1);
-    assert(!add_hide_rule_locked("/sample/private"));
-    for (unsigned flags=0;flags<16;flags++) {
-        probe_init_done=flags&1; registration_complete=flags&2;
-        custom_path_registered=flags&4; target=flags&8;
-        strcpy(input,"/sample/private/file");
-        assert(!!getname_entry_handler(&ri,&regs)==(flags!=15));
-        getname_ret_handler(&ri,&regs);
-        assert(flags==15 ? input[0]=='/' && input[1]==0x7f && input[2]==0 :
-               !strcmp(input,"/sample/private/file"));
-    }
-    strcpy(input,"/sample/private-other"); getname_ret_handler(&ri,&regs);
-    assert(!strcmp(input,"/sample/private-other"));
-    strcpy(input,"relative/sample/private"); getname_ret_handler(&ri,&regs);
-    assert(!strcmp(input,"relative/sample/private"));
-    assert(stat_getname_masked==1);
-    regs.regs[0]=(unsigned long)-EFAULT; getname_ret_handler(&ri,&regs);
-    assert(stat_getname_masked==1);
-    clear_hide_rules_locked();
-    assert(getname_entry_handler(&ri,&regs)==1);
-    for(unsigned i=0;i<512;i++) {
-        assert(!add_hide_rule_locked(rules[i]));
-        if(i==0 || i==6 || i==7 || i==8 || i==9 || i==127 || i==255 || i==511)
-            queries(i+1);
-    }
-    assert(hide_count==512 && add_hide_rule_locked("/overflow")==-ENOSPC);
-    /* Same-bucket collisions and shared prefixes are deliberately common. */
-    unsigned collisions=0,bucket_counts[PATH_RULE_BUCKETS]={0};
-    for(unsigned i=0;i<512;i++) bucket_counts[path_rule_bucket(path_prefix_hash(rules[i],strlen(rules[i])))]++;
-    for(unsigned i=0;i<PATH_RULE_BUCKETS;i++) if(bucket_counts[i]>1) collisions++;
-    assert(collisions>0);
-    /* Mixed exact/prefix/miss workloads, without RCU & syscall overhead. */
-    char probes[1024][96];
-    size_t lens[1024];
-    for(unsigned i=0;i<1024;i++) {
-        if(i%3==0) snprintf(probes[i],sizeof probes[i],"%s/child",rules[i%512]);
-        else if(i%3==1) snprintf(probes[i],sizeof probes[i],"%sx",rules[i%512]);
-        else snprintf(probes[i],sizeof probes[i],"/absent/path/%u",i);
-        lens[i]=strlen(probes[i]);
-    }
-    volatile unsigned sink=0;
-    u64 a=now_ns();
-    for(unsigned k=0;k<100;k++) for(unsigned i=0;i<1024;i++) sink+=old_match(probes[i]);
-    u64 b=now_ns();
-    for(unsigned k=0;k<100;k++) for(unsigned i=0;i<1024;i++) sink+=match_hide_prefix_rcu(probes[i],lens[i]);
-    u64 c=now_ns();
-    assert(sink==2*100*342);
-    printf("Path 512-rule host benchmark (102400 each): old %.1f ns/query; new %.1f ns/query\n",
-           (b-a)/102400.0,(c-b)/102400.0);
-    /* Remove in both indexes, including both sides of the hybrid threshold. */
-    for(unsigned i=0;i<512;i++) {
-        assert(!del_hide_rule_locked(rules[i]));
-        compare(rules[i]);
-        if(i==0 || i==32 || i==503 || i==504 || i==511) queries(512);
-    }
-    assert(hide_count==0);
-    memset(longpath,'a',sizeof longpath); longpath[0]='/'; longpath[4095]=0;
-    assert(!add_hide_rule_locked(longpath));
-    compare(longpath);
-    strcpy(child,longpath); child[4094]='b'; compare(child);
-    assert(add_hide_rule_locked(longpath)==-EEXIST);
-    assert(!add_hide_rule_locked("/foo//./bar/"));
-    assert(add_hide_rule_locked("/foo/bar")==-EEXIST);
-    assert(!add_hide_rule_locked("/foo/bar/child"));
-    assert(!add_hide_rule_locked("/\303\251/\377"));
-    for(unsigned i=0;i<10;i++)assert(!add_hide_rule_locked(rules[i]));
-    /* Same complete 32-bit hash and same length, but different strings. */
-    const char *ha="/hash/03mc3l1oib",*hb="/hash/3rgsf7bxe6";
-    assert(strlen(ha)==strlen(hb) && path_prefix_hash(ha,strlen(ha))==path_prefix_hash(hb,strlen(hb)));
-    assert(!add_hide_rule_locked(ha));
-    compare(ha);compare(hb);
-    assert(match_hide_prefix_rcu(ha,strlen(ha)));
-    assert(!match_hide_prefix_rcu(hb,strlen(hb)));
-    compare(longpath); compare(child);
-    compare("/\303\251/\377/child");
-    compare("/foo/bar/child"); compare("/foo/barx");
-    assert(!del_hide_rule_locked("/foo//bar/"));
-    compare("/foo/bar"); compare("/foo/bar/child");
-    clear_hide_rules_locked();
-    assert(hide_count==0);
-    for(unsigned i=0;i<PATH_RULE_BUCKETS;i++) assert(!hide_buckets[i].first);
-    assert(hide_list.next==&hide_list);
-    printf("Path legacy equivalence: %u comparisons, collisions, mixed mutations PASS\n",checked);
-}
-'''
-    compile_run(tmp,'custom_path_rules',code)
 def check_kgsl(tmp):
     kg=src('kgsl-shadow-iso')
     code=COMMON+r'''
@@ -567,4 +408,4 @@ int main(void){
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as d:
         tmp=Path(d)
-        check_path(tmp);check_custom_path_rules(tmp);check_kgsl(tmp);check_cpu(tmp)
+        check_path(tmp);check_kgsl(tmp);check_cpu(tmp)

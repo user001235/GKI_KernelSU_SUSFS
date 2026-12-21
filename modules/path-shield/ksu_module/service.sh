@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v4.0.3) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v4.0.4) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -64,9 +64,9 @@ if [ ! -w "$PROC" ]; then
 fi
 
 # Refuse to enable an old KO or a partially registered profile.
-if ! "$BB" grep -q '^policy: errno_and_custom_paths$' "$PROC" ||
+if ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
    ! "$BB" grep -q '^errno_mask: EACCES EPERM ENOTDIR$' "$PROC"; then
-    log "ERROR: old path_shield.ko loaded; restart with v4.0.3"
+    log "ERROR: old path_shield.ko loaded; restart with v4.0.4"
     exit 1
 fi
 if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
@@ -78,13 +78,16 @@ fi
 FINAL_ENABLE="1"
 FAIL_CNT=0
 
-echo "clear" > "$PROC" 2>>"$LOG" || exit 1
-
+IGNORED_PATH_RULES=0
 if [ -f "$CONF" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
         trimmed=$(printf '%s\n' "$line" | "$BB" tr -d '\r' | "$BB" sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
         [ -z "$trimmed" ] && continue
         case "$trimmed" in
+            add|del|clear|add[[:space:]]*|del[[:space:]]*|clear[[:space:]]*)
+                IGNORED_PATH_RULES=$((IGNORED_PATH_RULES + 1))
+                continue
+                ;;
             \#*|exempt_system_apps\ *|exempt_pkg\ *|exempt\ *) continue ;;
             include_eperm\ *|include_enotdir\ *)
                 log "WARN: obsolete individual errno option ignored: $trimmed"
@@ -100,6 +103,9 @@ if [ -f "$CONF" ]; then
                 ;;
         esac
     done < "$CONF"
+    if [ "$IGNORED_PATH_RULES" -gt 0 ]; then
+        log "INFO: ignored $IGNORED_PATH_RULES obsolete path rule(s)"
+    fi
 else
     FAIL_CNT=$((FAIL_CNT + 1))
     log "ERROR: config file not found: $CONF"

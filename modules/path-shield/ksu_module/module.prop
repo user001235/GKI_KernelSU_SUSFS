@@ -1,6 +1,6 @@
 id=path_shield_lkm
 name=Path Shield LKM (GKI 6.6)
-version=v4.0.3
-versionCode=403
+version=v4.0.4
+versionCode=404
 author=User
-description=Android GKI 6.6：125 个 AArch64/AArch32 文件系统调用候选入口，仅将最终 EACCES/EPERM/ENOTDIR 转为 ENOENT；恢复可选自定义绝对路径规则（默认无规则），保留 UID 豁免；错误码探针注册不完整时停用。
+description=Android GKI 6.6：125 个 AArch64/AArch32 文件系统调用候选入口，仅将最终 EACCES/EPERM/ENOTDIR 转为 ENOENT；保留原权限、成功返回、目录内容与 UID 豁免；注册不完整时停用。
