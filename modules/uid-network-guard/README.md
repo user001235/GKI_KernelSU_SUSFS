@@ -1,4 +1,12 @@
-# UID Network Query Guard 0.3.0
+# UID Network Query Guard 0.3.1
+
+0.3.1 leaves the two HTTP proxy getters alone because application startup
+depends on reading the real default proxy. The manager reports disagreements
+between native and framework rules. Allow All attempts to clear both even if
+one is unavailable. A failed cleanup is retried by the KSU service while
+running. A matching stored mask does not attest that LSPosed hooks loaded.
+The 0.3.0 GKI patch and KO binary interface are unchanged. Use the 0.3.1
+manager and KSU scripts for the full fix, then reboot to reload system_server.
 
 This replaces the 0.2 firewall. Never pair the two versions. If the old
 firewall was in use, select All Allow there first, remove the old manager,
@@ -32,7 +40,7 @@ The new built-in access point is inert without its matching policy KO. The KO
 checks the UID bitmap and records denied queries. A denial returns EACCES.
 No traffic filtering or change to existing KMI allowlists is required.
 The module refuses to load without this dedicated check point. Install the
-inner uid_network_guard_ksu_v0.3.0.zip from the UIDNetworkGuard artifact.
+inner uid_network_guard_ksu_v0.3.1.zip from the UIDNetworkGuard artifact.
 The counter in the app tracks native denials only. LSPosed installation status
 is logged under UidNetworkQuery in system_server.
 

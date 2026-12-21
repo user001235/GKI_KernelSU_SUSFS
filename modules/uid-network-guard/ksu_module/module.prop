@@ -1,6 +1,6 @@
 id=uid_network_guard
 name=UID Network Query Guard
-version=0.3.0
-versionCode=3
+version=0.3.1
+versionCode=4
 author=Network Privacy Guard contributors
 description=主用户网络信息查询白名单，不拦截数据包。系统、管理器和 VPN 服务自动放行，手动确认后生效。

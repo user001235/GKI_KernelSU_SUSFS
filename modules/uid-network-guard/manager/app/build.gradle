@@ -2,7 +2,7 @@ plugins { id 'com.android.application' }
 android {
     namespace 'dev.local.uidnetworkguard'
     compileSdk 36
-    defaultConfig { applicationId 'dev.local.uidnetworkguard'; minSdk 31; targetSdk 36; versionCode 3; versionName '0.3.0' }
+    defaultConfig { applicationId 'dev.local.uidnetworkguard'; minSdk 31; targetSdk 36; versionCode 4; versionName '0.3.1' }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
 }
 dependencies { compileOnly 'io.github.libxposed:api:102.0.0' }

@@ -17,7 +17,7 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class MainActivity extends Activity {
-    private static final String RUN = "test -e /sys/module/uid_network_guard/parameters/query_mask || exit 15; /data/adb/ksu/bin/busybox sh /data/adb/modules/uid_network_guard/guard.sh query-v3 ";
+    private static final String RUN = "/data/adb/ksu/bin/busybox sh /data/adb/modules/uid_network_guard/guard.sh query-v3 ";
     private static final ExecutorService worker = Executors.newSingleThreadExecutor();
     private static final ExecutorService io = Executors.newCachedThreadPool();
     private final Map<Integer,Group> groups = new TreeMap<>();
@@ -124,7 +124,7 @@ public final class MainActivity extends Activity {
             try {
                 String[] lines=root("list","").split("\\r?\\n");
                 String[] h=lines[0].split(" ");
-                if (h.length!=4 || !h[0].equals("STATE") || !h[1].matches("on|off")
+                if (h.length!=4 || !h[0].equals("STATE") || !h[1].matches("on|off|drift")
                     || !h[2].matches("[0-9]+") || !Policy.valid(h[3])) throw new IOException("KO 返回的状态无效");
                 PackageManager pm=getPackageManager();
                 Map<String,ApplicationInfo> installed=new HashMap<>();
@@ -167,7 +167,8 @@ public final class MainActivity extends Activity {
                 }
                 int count=0;
                 for(int u=Policy.FIRST;u<Policy.END;u++) if(Policy.blocked(h[3],u)) count++;
-                String report=(h[1].equals("on")?"白名单已启用":"白名单未启用")+"  ·  限制查询 "+count+" 组  ·  内核拒绝查询 "+h[2]+" 次";
+                String report=(h[1].equals("drift")?"规则状态异常，请先点全放行":(h[1].equals("on")?"白名单规则已写入":"白名单未启用"))
+                    +"  ·  内核限制 "+count+" 组  ·  内核拒绝查询 "+h[2]+" 次";
                 runOnUiThread(()->{
                     if(isDestroyed() || isFinishing()) return;
                     groups.clear(); groups.putAll(next); allowed.clear(); allowed.addAll(white);
@@ -181,7 +182,7 @@ public final class MainActivity extends Activity {
         runOnUiThread(()->{
             if(isDestroyed() || isFinishing()) return;
             ready=false; setBusy(false);
-            status.setText("操作失败，请检查 KSU 授权和 0.3.0 模块，再刷新。"+e.getMessage());
+            status.setText("操作失败，请检查 KSU 授权和 0.3.1 模块，再刷新。"+e.getMessage());
         });
     }
     private void confirm(boolean enable) {
@@ -194,21 +195,31 @@ public final class MainActivity extends Activity {
             for(String p:extra) input.append("P ").append(p).append('\n');
         }
         String message=enable ? "将限制 "+blocked.size()+" 组第三方 UID 读取网络信息，白名单放行 "+allowed.size()+" 组。"
-             +"只限制查询，不拦截流量。部分应用可能因查询被拒而报错或暂停联网。重启后需再次启用。"
+             +"不拦截流量或系统代理读取。部分应用可能因其他查询被拒而报错或暂停联网。重启后需再次启用。"
              : "立即解除查询限制，保留上次应用的白名单。";
         new AlertDialog.Builder(this).setTitle(enable?"启用网络查询白名单？":"全部放行？").setMessage(message)
             .setNegativeButton("取消",null).setPositiveButton(enable?"确认启用":"全放行",(d,i)->{
                 setBusy(true); status.setText("正在写入并核对规则…");
                 worker.execute(()->{
                     try {
-                        if (!root(enable?"on":"off",input.toString()).trim().equals("OK")) throw new IOException("写入结果异常");
+                        String result=root(enable?"on":"off",input.toString()).trim();
+                        if (!enable && result.equals("OK_NO_KO")) {
+                            runOnUiThread(()->{
+                                if (isDestroyed() || isFinishing()) return;
+                                ready=false; groups.clear(); allowed.clear(); draw(); setBusy(false);
+                                status.setText("框架限制已清除。KO 未加载，请检查内核和模块。");
+                            });
+                            return;
+                        }
+                        if (!result.equals("OK")) throw new IOException("写入结果异常");
                         runOnUiThread(()->{ if(!isDestroyed() && !isFinishing()) load(); });
                     } catch(Exception e){ failed(e); }
                 });
             }).show();
     }
     private static String root(String command,String data) throws Exception {
-        Process proc=new ProcessBuilder("su","-c",RUN+command).redirectErrorStream(true).start();
+        String prefix=command.equals("off")?"":"test -e /sys/module/uid_network_guard/parameters/query_mask || exit 15; ";
+        Process proc=new ProcessBuilder("su","-c",prefix+RUN+command).redirectErrorStream(true).start();
         Future<String> reader=io.submit(()->{
             try (InputStream in=proc.getInputStream(); ByteArrayOutputStream bytes=new ByteArrayOutputStream()) {
                 byte[] b=new byte[8192]; int n;

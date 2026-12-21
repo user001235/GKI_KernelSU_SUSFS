@@ -14,7 +14,9 @@ final class Policy {
             case "getNetworkForType": case "getAllNetworkInfo": case "getAllNetworks":
             case "getDefaultNetworkCapabilitiesForUser": case "getNetworkCapabilities":
             case "getActiveLinkProperties": case "getLinkPropertiesForType": case "getLinkProperties":
-            case "getGlobalProxy": case "getProxyForNetwork": case "isActiveNetworkMetered":
+            // ActivityThread reads the default proxy while binding the application.
+            // All proxy lookups must run normally, including before Application.onCreate.
+            case "isActiveNetworkMetered":
                 return true;
             default: return false;
         }
