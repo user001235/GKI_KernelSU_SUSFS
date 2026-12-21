@@ -459,11 +459,6 @@ jobs:
           version: ${{ inputs.version }}
           allow_version_mismatch: true
 
-      - name: Install UID Network Guard read-only query checks
-        if: inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu'
-        shell: bash
-        run: python3 modules/uid-network-guard/scripts/install_query_gate.py kernel/common
-
       - name: Build Normal Kernel
         id: kernel-build
         env:
@@ -478,7 +473,6 @@ jobs:
           build_path_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
           build_kgsl_shadow_iso: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' && inputs.page_size == '4k' }}
           build_cpuclock_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
-          build_uid_network_guard: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
 
       - name: ABI gate
         # Compares Module.symvers CRCs against the stock ABI of the tree that was
@@ -624,30 +618,6 @@ jobs:
           path: ${{ runner.temp }}/cpuclock-shield/
           if-no-files-found: error
 
-      - name: Verify and pack UID Network Guard
-        if: steps.kernel-build.outputs.uid_network_guard_ko != ''
-        shell: bash
-        env:
-          UID_NETWORK_GUARD_KO: ${{ steps.kernel-build.outputs.uid_network_guard_ko }}
-        run: |
-          set -euo pipefail
-          expected_release="6.6.$SUBLEVEL"
-          kernel_release=$(LC_ALL=C strings AnyKernel3/Image | awk '/^Linux version / && !found {print $3; found = 1}')
-          if [[ "$kernel_release" != "$expected_release" && "$kernel_release" != "$expected_release"[-+]* ]]; then
-            echo "::error::Unexpected kernel image release '$kernel_release' for $expected_release."
-            exit 1
-          fi
-          bash modules/uid-network-guard/scripts/pack_ksu.sh \
-            "$UID_NETWORK_GUARD_KO" "$kernel_release" "$RUNNER_TEMP/uid-network-guard"
-
-      - name: Upload UID Network Guard artifacts
-        if: steps.kernel-build.outputs.uid_network_guard_ko != ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.extract.outputs.file_name }}-UIDNetworkGuard
-          path: ${{ runner.temp }}/uid-network-guard/
-          if-no-files-found: error
-
       - name: Write Build-verified only artifact metadata
         if: success() && inputs.root_flavor != '' && inputs.root_flavor != 'none'
         uses: ./.github/actions/build-metadata
@@ -673,4 +643,3 @@ jobs:
             ${{ github.workspace }}/build-reports/**
           if-no-files-found: warn
           compression-level: 9
-
