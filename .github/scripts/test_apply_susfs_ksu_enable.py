@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Regression tests for conditional SUSFS / KernelSU #4128 compatibility."""
+
+import difflib
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from apply_susfs_ksu_enable import (
+    FIXED_STATUS_OPEN, OLD_STATUS_OPEN, STATUS_FILE,
+    adapt_status_open_lock, apply_enable,
+)
+
+
+BEFORE = "/* status hook */\n" + OLD_STATUS_OPEN + "\nint untouched;\n"
+AFTER = "/* status hook */\nvoid ksu_selinux_hide_handle_second_stage(void)\n{\n"
+AFTER += "    initialize_fake_status();\n}\n\nint untouched;\n"
+
+
+def make_patch(old=BEFORE, new=AFTER, path=STATUS_FILE):
+    return f"diff --git a/{path} b/{path}\n" + "".join(difflib.unified_diff(
+        old.splitlines(keepends=True), new.splitlines(keepends=True),
+        fromfile=f"a/{path}", tofile=f"b/{path}", n=1000,
+    ))
+
+
+class EnableCompatTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "ksu"
+        self.source = self.root / STATUS_FILE
+        self.source.parent.mkdir(parents=True)
+        self.source.write_text(BEFORE.replace(OLD_STATUS_OPEN, FIXED_STATUS_OPEN))
+        self.upstream = Path(self.tmp.name) / "upstream.patch"
+        self.vendored = Path(self.tmp.name) / "vendored.patch"
+        self.upstream.write_text(make_patch())
+
+    def apply(self):
+        return apply_enable(self.root, self.upstream, self.vendored)
+
+    def test_known_lock_drift(self):
+        original_patch = self.upstream.read_bytes()
+        self.assertTrue(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER)
+        self.assertEqual(self.upstream.read_bytes(), original_patch)
+        self.assertFalse(list(self.root.rglob("*.rej")))
+        self.assertFalse(list(self.root.rglob("*.orig")))
+
+    def test_fixed_upstream_wins_and_never_calls_adapter(self):
+        # Distinct outputs show that the upstream patch, not the fallback, won.
+        import unittest.mock
+        fixed = self.source.read_text()
+        self.upstream.write_text(make_patch(fixed, AFTER + "/* upstream */\n"))
+        self.vendored.write_text(make_patch(fixed, AFTER + "/* fallback */\n"))
+        with unittest.mock.patch("apply_susfs_ksu_enable.adapt_status_open_lock",
+                                 side_effect=AssertionError("compatibility invoked")):
+            self.assertFalse(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER + "/* upstream */\n")
+
+    def test_older_ksu_needs_no_compatibility(self):
+        self.source.write_text(BEFORE)
+        self.assertFalse(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER)
+
+    def test_vendored_clean_fallback(self):
+        self.upstream.write_text(make_patch().replace("int untouched;", "int different;"))
+        self.vendored.write_text(make_patch(self.source.read_text(), AFTER))
+        self.assertFalse(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER)
+
+    def test_vendored_compatibility_fallback(self):
+        self.upstream.write_text(make_patch().replace("int untouched;", "int different;"))
+        self.vendored.write_text(make_patch())
+        self.assertTrue(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER)
+
+    def test_unrelated_drift_stops_before_any_write(self):
+        # A later file fails; the earlier matching file must remain unchanged.
+        other = self.root / "kernel/other.c"
+        other.write_text("int actual;\n")
+        self.upstream.write_text(make_patch() + make_patch(
+            "int expected;\n", "int changed;\n", "kernel/other.c"))
+        initial = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(initial, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_unknown_status_open_change_is_not_overwritten(self):
+        self.source.write_text(self.source.read_text().replace("return 0;", "return -EINVAL;"))
+        initial = self.source.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.source.read_bytes(), initial)
+
+    def test_already_applied_is_silent_and_keeps_mtime(self):
+        script = Path(__file__).with_name("apply_susfs_ksu_enable.py")
+        args = [sys.executable, str(script), str(self.root), str(self.upstream), str(self.vendored)]
+        first = subprocess.run(args, capture_output=True, text=True, check=True)
+        self.assertIn("#4128", first.stdout)
+        before = self.source.stat().st_mtime_ns
+        second = subprocess.run(args, capture_output=True, text=True, check=True)
+        self.assertEqual((second.stdout, second.stderr), ("", ""))
+        self.assertEqual(self.source.stat().st_mtime_ns, before)
+
+    def test_preexisting_reject_is_not_ignored(self):
+        self.source.with_suffix(".c.rej").write_text("unresolved")
+        initial = self.source.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "existing patch reject"):
+            self.apply()
+        self.assertEqual(self.source.read_bytes(), initial)
+
+    def test_adapter_leaves_fixed_unknown_or_other_file_alone(self):
+        self.assertIsNone(adapt_status_open_lock(make_patch(self.source.read_text())))
+        self.assertIsNone(adapt_status_open_lock(make_patch(path="kernel/other.c")))
+        self.assertIsNone(adapt_status_open_lock(make_patch().replace("return ret;", "return -1;")))
+        self.assertIsNone(adapt_status_open_lock(make_patch() + make_patch()))
+
+    def test_adapter_refuses_to_rewrite_a_retained_wrapper(self):
+        self.assertIsNone(adapt_status_open_lock(make_patch(BEFORE, BEFORE + "int added;\n")))
+
+    def test_adapter_keeps_later_hunks_valid(self):
+        # Real SUSFS patches also have later hunks in selinux_hide.c.
+        old = BEFORE + "int middle;\n" * 20 + "int tail;\n"
+        new = AFTER + "int middle;\n" * 20 + "int replaced_tail;\n"
+        self.upstream.write_text(f"diff --git a/{STATUS_FILE} b/{STATUS_FILE}\n" + "".join(
+            difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                 fromfile=f"a/{STATUS_FILE}", tofile=f"b/{STATUS_FILE}", n=3)))
+        self.source.write_text(old.replace(OLD_STATUS_OPEN, FIXED_STATUS_OPEN))
+        self.assertTrue(self.apply())
+        self.assertEqual(self.source.read_text(), new)
+
+    def test_adapter_preserves_an_unrelated_eof_marker(self):
+        # Upstream also deletes code at EOF without a final newline.
+        old = BEFORE + "int middle;\n" * 20 + "int tail;"
+        new = AFTER + "int middle;\n" * 20 + "int replaced_tail;\n"
+        diff = list(difflib.unified_diff(
+            old.splitlines(keepends=True), new.splitlines(keepends=True),
+            fromfile=f"a/{STATUS_FILE}", tofile=f"b/{STATUS_FILE}", n=3))
+        text = f"diff --git a/{STATUS_FILE} b/{STATUS_FILE}\n"
+        text += "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                        for line in diff)
+        self.upstream.write_text(text)
+        self.source.write_text(old.replace(OLD_STATUS_OPEN, FIXED_STATUS_OPEN))
+        self.assertTrue(self.apply())
+        self.assertEqual(self.source.read_text(), new)
+
+
+if __name__ == "__main__":
+    unittest.main()

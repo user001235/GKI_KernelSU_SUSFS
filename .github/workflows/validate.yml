@@ -31,3 +31,6 @@ jobs:
 
       - name: Validate Python syntax
         run: python3 .github/scripts/validate_python.py
+
+      - name: Test conditional SUSFS enable compatibility
+        run: python3 .github/scripts/test_apply_susfs_ksu_enable.py
