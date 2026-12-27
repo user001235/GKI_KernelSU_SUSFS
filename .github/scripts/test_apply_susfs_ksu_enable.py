@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from apply_susfs_ksu_enable import (
@@ -51,12 +52,11 @@ class EnableCompatTest(unittest.TestCase):
 
     def test_fixed_upstream_wins_and_never_calls_adapter(self):
         # Distinct outputs show that the upstream patch, not the fallback, won.
-        import unittest.mock
         fixed = self.source.read_text()
         self.upstream.write_text(make_patch(fixed, AFTER + "/* upstream */\n"))
         self.vendored.write_text(make_patch(fixed, AFTER + "/* fallback */\n"))
-        with unittest.mock.patch("apply_susfs_ksu_enable.adapt_status_open_lock",
-                                 side_effect=AssertionError("compatibility invoked")):
+        with mock.patch("apply_susfs_ksu_enable.adapt_status_open_lock",
+                        side_effect=AssertionError("compatibility invoked")):
             self.assertFalse(self.apply())
         self.assertEqual(self.source.read_text(), AFTER + "/* upstream */\n")
 
@@ -70,6 +70,13 @@ class EnableCompatTest(unittest.TestCase):
         self.vendored.write_text(make_patch(self.source.read_text(), AFTER))
         self.assertFalse(self.apply())
         self.assertEqual(self.source.read_text(), AFTER)
+
+    def test_adaptable_upstream_wins_over_older_clean_fallback(self):
+        fixed = self.source.read_text()
+        self.upstream.write_text(make_patch(BEFORE, AFTER + "/* current upstream */\n"))
+        self.vendored.write_text(make_patch(fixed, AFTER + "/* older fallback */\n"))
+        self.assertTrue(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER + "/* current upstream */\n")
 
     def test_vendored_compatibility_fallback(self):
         self.upstream.write_text(make_patch().replace("int untouched;", "int different;"))
@@ -87,6 +94,65 @@ class EnableCompatTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
             self.apply()
         self.assertEqual(initial, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+    def test_mixed_files_are_not_mistaken_for_already_applied(self):
+        # GNU patch --batch --reverse used to reverse the first file and
+        # automatically switch to forward on the second, returning success.
+        self.source.write_text(AFTER)
+        other = self.root / "kernel/other.c"
+        other.write_text("int expected;\n")
+        self.upstream.write_text(make_patch() + make_patch(
+            "int expected;\n", "int changed;\n", "kernel/other.c"))
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.source.read_text(), AFTER)
+        self.assertEqual(other.read_text(), "int expected;\n")
+        # Check the opposite ordering as well, with a known fixed KSU wrapper.
+        fixed = BEFORE.replace(OLD_STATUS_OPEN, FIXED_STATUS_OPEN)
+        self.source.write_text(fixed)
+        other.write_text("int changed;\n")
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.source.read_text(), fixed)
+        self.assertEqual(other.read_text(), "int changed;\n")
+
+    def test_mixed_hunks_in_one_file_are_rejected(self):
+        bridge = "int middle;\n" * 20
+        old = BEFORE + bridge + "int tail;\n"
+        new = AFTER + bridge + "int replaced_tail;\n"
+        self.upstream.write_text(f"diff --git a/{STATUS_FILE} b/{STATUS_FILE}\n" + "".join(
+            difflib.unified_diff(old.splitlines(keepends=True), new.splitlines(keepends=True),
+                                 fromfile=f"a/{STATUS_FILE}", tofile=f"b/{STATUS_FILE}", n=3)))
+        mixed = AFTER + bridge + "int tail;\n"
+        self.source.write_text(mixed)
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.source.read_text(), mixed)
+
+    def test_nested_snapshot_does_not_skip_paths(self):
+        # git apply normally filters paths by current prefix inside a repo.
+        # An untracked source snapshot must be treated as its own target root.
+        subprocess.run(["git", "init", "-q", str(self.root.parent)], check=True)
+        self.assertTrue(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER)
+        self.assertFalse(self.apply())
+
+    def test_real_checkout_does_not_modify_the_index(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(["git", "add", STATUS_FILE], cwd=self.root, check=True)
+        index = self.root / ".git/index"
+        before = index.read_bytes()
+        self.assertTrue(self.apply())
+        self.assertEqual(self.source.read_text(), AFTER)
+        self.assertEqual(index.read_bytes(), before)
+        self.assertFalse(self.apply())
+
+    def test_unrelated_code_does_not_trigger_adapter(self):
+        self.source.write_text(self.source.read_text().replace("return 0;", "return -EINVAL;"))
+        with mock.patch("apply_susfs_ksu_enable.adapt_status_open_lock",
+                        side_effect=AssertionError("compatibility invoked")):
+            with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+                self.apply()
 
     def test_unknown_status_open_change_is_not_overwritten(self):
         self.source.write_text(self.source.read_text().replace("return 0;", "return -EINVAL;"))

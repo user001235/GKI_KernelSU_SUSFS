@@ -2,6 +2,7 @@
 """Apply SUSFS enablement, adapting only the known KernelSU #4128 drift."""
 
 import difflib
+import os
 import re
 import subprocess
 import sys
@@ -100,11 +101,32 @@ def adapt_status_open_lock(patch):
 
 
 def run_patch(root, patch, *, dry_run=True, reverse=False):
-    command = ["patch", "-p1", "--batch", "--fuzz=0", "--no-backup-if-mismatch",
-               "--directory", str(root), "--reverse" if reverse else "--forward"]
+    # GNU patch --batch can silently switch directions *per file*, even with
+    # --reverse. A mixed partially applied tree can then pass its reverse test.
+    # Git applies a single direction to the whole patch; without --reject it
+    # also refuses the entire application if any hunk does not match.
+    command = ["git", "apply", "-p1", "--verbose", "--whitespace=nowarn",
+               "--no-ignore-whitespace"]
     if dry_run:
-        command.append("--dry-run")
-    return subprocess.run(command, input=patch, text=True, capture_output=True)
+        command.append("--check")
+    if reverse:
+        command.append("--reverse")
+
+    # A source snapshot may be nested under the workflow checkout without its
+    # own .git. Do not let Git discover the enclosing repo and silently skip
+    # patch paths outside the current subdirectory.
+    root = Path(root).resolve()
+    env = os.environ.copy()
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"):
+        env.pop(name, None)
+    env["GIT_CEILING_DIRECTORIES"] = str(root.parent)
+    env["LC_ALL"] = "C"
+    result = subprocess.run(command, input=patch, text=True, encoding="utf-8",
+                            capture_output=True, cwd=root, env=env)
+    if result.returncode == 0 and "Skipped patch" in result.stdout + result.stderr:
+        result.returncode = 1
+        result.stderr += "ERROR: Git skipped a patch path; refusing partial application\n"
+    return result
 
 
 def apply_enable(root, upstream, vendored):
@@ -114,20 +136,25 @@ def apply_enable(root, upstream, vendored):
     reject = next(root.rglob("*.rej"), None)
     if reject:
         raise RuntimeError(f"existing patch reject must be resolved first: {reject}")
-    candidates = [(str(upstream), Path(upstream).read_text())]
+    candidates = [(str(upstream), Path(upstream).read_text(encoding="utf-8"))]
     if Path(vendored).is_file():
-        candidates.append((str(vendored), Path(vendored).read_text()))
+        candidates.append((str(vendored), Path(vendored).read_text(encoding="utf-8")))
     failures = []
-    # A fixed upstream must win over any local fallback. Probe the entire patch
-    # before touching the checkout, so unrelated drift cannot half-apply it.
-    for compatible in (False, True):
-        for name, original in candidates:
+    # Prefer the selected upstream, including its known lock adaptation, over
+    # an older vendored patch. Probe the entire patch before touching the tree.
+    # Only a checkout containing the exact #4128 wrapper can need the adapter.
+    # For an already fully patched checkout, the original patch's postimage is
+    # identical, so its strict reverse check is sufficient.
+    source = (root / STATUS_FILE).read_text(encoding="utf-8")
+    attempts = (False, True) if source.count(FIXED_STATUS_OPEN) == 1 else (False,)
+    for name, original in candidates:
+        for compatible in attempts:
             patch = adapt_status_open_lock(original) if compatible else original
             if patch is None:
                 continue
             check = run_patch(root, patch)
             if check.returncode:
-                if run_patch(root, patch, reverse=True).returncode == 0:
+                if not compatible and run_patch(root, patch, reverse=True).returncode == 0:
                     return False
                 failures.append(f"{name} (lock compatibility={compatible}):\n"
                                 f"{check.stdout}{check.stderr}")

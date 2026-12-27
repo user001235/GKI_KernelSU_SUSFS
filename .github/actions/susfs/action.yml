@@ -76,9 +76,10 @@ runs:
         set -euo pipefail
         UPSTREAM="${{ github.workspace }}/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch"
         VENDORED="${{ github.workspace }}/.github/patches/susfs-ksu/10_enable_susfs_for_ksu.patch"
-        # Prefer a clean upstream patch. Only adapt the exact old removal hunk
+        # Prefer upstream, including its known adaptation, before the vendored
+        # fallback. Only adapt the exact old removal hunk
         # when KernelSU #4128 moved the status-open call to restore locking.
-        # The helper dry-runs the complete patch with zero fuzz before writing;
+        # The helper checks the complete patch in one direction before writing;
         # upstream-compatible and already-applied cases are silent.
         python3 "${{ github.workspace }}/.github/scripts/apply_susfs_ksu_enable.py" \
           . "$UPSTREAM" "$VENDORED"
