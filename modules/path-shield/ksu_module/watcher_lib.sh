@@ -10,14 +10,15 @@ stop_watcher() {
     [ -r "/proc/$old/cmdline" ] || return 0
     args=$("$BB" tr '\000' '\n' < "/proc/$old/cmdline") || return 0
     printf '%s\n' "$args" | "$BB" grep -Fxq "$MODDIR/watcher_cb.sh" || return 0
-    printf '%s\n' "$args" | "$BB" grep -Fxq inotifyd || return 0
+    printf '%s\n' "$args" | "$BB" grep -Eq '^(inotifyd|.*/inotifyd)$' || return 0
     "$BB" kill "$old" 2>/dev/null || true
 }
 start_watcher() {
     stop_watcher
     "$BB" mkdir -p "$MODDIR/logs" || return 1
-    # Each start has a generation; previous retry loops must exit.
-    printf '%s.%s\n' "$$" "$("$BB" date +%s)" > "$MODDIR/logs/.watcher-active" || return 1
+    # Each start has a unique generation; previous retry loops must exit.
+    WATCHER_GENERATION_SEQ=$((${WATCHER_GENERATION_SEQ:-0} + 1))
+    printf '%s.%s.%s\n' "$$" "$("$BB" date +%s)" "$WATCHER_GENERATION_SEQ" > "$MODDIR/logs/.watcher-active" || return 1
     "$BB" chmod 0755 "$MODDIR/watcher_cb.sh" || return 1
     "$BB" inotifyd "$MODDIR/watcher_cb.sh" /data/system:wy >/dev/null 2>&1 &
     child=$!

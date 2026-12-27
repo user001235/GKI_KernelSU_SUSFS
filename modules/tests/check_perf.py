@@ -63,8 +63,11 @@ def check_path_upgrade(tmp):
         script = script.replace('/proc/path_shield', '$MODDIR/status').replace('/proc/modules', '"$MODDIR/modules"')
         script = script.replace('$(getprop sys.boot_completed)', '1').replace('> "$PROC"', '>> "$MODDIR/writes"')
         (d/name).write_text(script)
-        for policy, expected in [('errno_only', 0), ('errno_and_custom_paths', 1)]:
-            (d/'status').write_text(f'policy: {policy}\nerrno_mask: EACCES EPERM ENOTDIR\nregistration_state: COMPLETE\n')
+        for policy, expected, state, strict, version in [
+            ('errno_only',0,'COMPLETE',1,'4.0.6'), ('errno_and_custom_paths',1,'COMPLETE',1,'4.0.6'),
+            ('errno_only',1,'DEGRADED',1,'4.0.6'), ('errno_only',1,'PARTIAL',1,'4.0.6'),
+            ('errno_only',0,'PARTIAL',0,'4.0.6'), ('errno_only',1,'COMPLETE',1,'4.0.4')]:
+            (d/'status').write_text(f'=== path_shield LKM v{version} ===\npolicy: {policy}\nerrno_mask: EACCES EPERM ENOTDIR\nregistration_state: {state}\nstrict_compat: {strict}\n')
             (d/'writes').write_text('')
             result = sp.run(['sh', d/name], capture_output=True, text=True, timeout=10)
             assert result.returncode == expected, (name, result)
@@ -75,7 +78,7 @@ def check_path_upgrade(tmp):
                 output += (d/'logs/service.log').read_text()
             assert '/private-test/' not in output
             assert (d/'rules.conf').read_bytes() == conf
-    print('Path Shield legacy config and old KO rejection PASS')
+    print('Path Shield legacy config, incompatible policy, old KO, COMPLETE/PARTIAL/DEGRADED PASS')
 
 def check_path(tmp):
     p=src('path-shield')
@@ -114,7 +117,9 @@ struct pt_regs { unsigned long regs[31]; };
 struct kretprobe { int dummy; };
 struct kretprobe_instance { struct kretprobe *rp; unsigned char *data; };
 static struct kretprobe *get_kretprobe(struct kretprobe_instance *ri) { return ri->rp; }
-struct inode { unsigned int i_mode; };
+#define TMPFS_MAGIC 0x01021994
+struct super_block { unsigned long s_magic; };
+struct inode { unsigned int i_mode; struct super_block *i_sb; unsigned i_nlink; unsigned long i_ino; u32 i_generation; };
 struct file { struct inode *inode; };
 static struct file *fdtable[16];
 static unsigned int refs;
@@ -142,7 +147,7 @@ static long run_return(struct kretprobe_instance *ri, struct pt_regs *r,
     return (long)r->regs[0];
 }
 int main(void) {
-    struct inode reg={S_IFREG}, dir={S_IFDIR}, sock={S_IFSOCK}, pipe={S_IFIFO}, dev={S_IFCHR};
+    struct inode reg={.i_mode=S_IFREG}, dir={.i_mode=S_IFDIR}, sock={.i_mode=S_IFSOCK}, pipe={.i_mode=S_IFIFO}, dev={.i_mode=S_IFCHR};
     struct file a={&reg}, b={&dir}, c={&sock}, d={&pipe}, e={&dev}, replacement={&reg};
     struct managed_probe mp={.kind=PROBE_FD_ONE,.configured=true,.abi=ABI_COMPAT};
     struct fd_probe_data data={0};
@@ -210,10 +215,57 @@ int main(void) {
     assert(run_return(&ri,&r,-EPERM,true)==-EPERM&&!refs);
     assert(run_return(&ri,&r,-ENOTDIR,true)==-ENOTDIR&&!refs);
     assert(stat_eacces_rewritten==3 && stat_eperm_rewritten==2 && stat_enotdir_rewritten==2);
+    struct super_block tmpfs={TMPFS_MAGIC};
+    struct fd_snapshot saved;
+    reg.i_sb=&tmpfs;reg.i_nlink=0;
+    assert(!snapshot_fd(2,&saved)&&!refs);
+    reg.i_nlink=1;
+    assert(snapshot_fd(2,&saved)&&same_fd(&saved)&&!refs);
+    reg.i_generation++;assert(!same_fd(&saved)&&!refs);
+    reg.i_generation--;reg.i_ino++;assert(!same_fd(&saved)&&!refs);
+    assert(!snapshot_fd(999,&saved)&&!refs);
     printf("Path final errno: %u exhaustive scoped decisions, 20000 randomized values, FD scope and registration checks PASS\n",cases);
 }
 '''
     compile_run(tmp,'path',code)
+
+def extra(tmp):
+    p=src('path-shield')
+    assert 'files_lookup_fd_rcu' not in p and '__KERNEL__' not in p
+    assert 'strict_compat = true' in p and 'strict_compat, bool, 0444' in p
+    assert 'io_uring_disabled' not in (ROOT/'path-shield/ksu_module/service.sh').read_text()
+    code=COMMON+r'''
+#define WRITE_ONCE(x,y) ((x)=(y))
+static bool stage_open,stage_invalid;
+struct bitmap {unsigned count;};
+static struct bitmap exempt_staging,live;
+static void exempt_begin_locked(void){exempt_staging.count=0;}
+static void publish_exempt_staging_locked(void){live=exempt_staging;}
+static int kstrtouint(const char*s,unsigned base,unsigned*out){
+    char *end; unsigned long x=strtoul(s,&end,base);
+    if(s==end||*end||x>UINT_MAX)return -EINVAL;
+    *out=x;return 0;
+}
+'''
+    code+=extract(p,'static u64 uid_range_packed;', 'static atomic64_t stat_eacces')
+    code+=extract(p,'static int commit_exempt_locked','static int add_exempt_uid_locked')
+    code+=r'''
+int main(void){
+    live.count=10; assert(commit_exempt_locked(NULL)&&live.count==10);
+    stage_open=true;exempt_staging.count=3;
+    assert(commit_exempt_locked("2")&&live.count==10);
+    assert(!commit_exempt_locked("3")&&live.count==3);
+    assert(commit_exempt_locked(NULL)&&live.count==3);
+    stage_open=true;stage_invalid=true;assert(commit_exempt_locked("0")&&live.count==3);
+    stage_invalid=false;assert(!commit_exempt_locked("0")&&!live.count);
+    sync_uid_range_packed(10000,19999);
+    assert(uid_range_packed==((10000ULL<<32)|19999));
+    sync_uid_range_packed(1,0);assert(uid_range_packed==(1ULL<<32));
+}
+'''
+    compile_run(tmp,'batch',code)
+    print('Batch commit guard, packed UID range, default strict mode and sysctl removal PASS')
+
 def check_kgsl(tmp):
     kg=src('kgsl-shadow-iso')
     code=COMMON+r'''
@@ -531,4 +583,4 @@ int main(void){
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as d:
         tmp=Path(d)
-        check_path(tmp);check_kgsl(tmp);check_cpu(tmp)
+        check_path(tmp);extra(tmp);check_kgsl(tmp);check_cpu(tmp)

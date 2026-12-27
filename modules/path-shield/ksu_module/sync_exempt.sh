@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# sync_exempt.sh (v3.5.2) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
+# sync_exempt.sh (v4.0.6) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/rules.conf"
@@ -23,7 +23,7 @@ log() {
 LOCKDIR="$MODDIR/logs/.tx.lock"
 LOCK_HELD=0
 cleanup_tx() {
-    "$BB" rm -f "$TMP_IDS" "$SORTED" "$CHUNKS" "$PARSED" "$SYS_TMP" 2>/dev/null || true
+    "$BB" rm -f "$MODDIR/logs/.ps_cmd.$$" "$TMP_IDS" "$SORTED" "$CHUNKS" "$PARSED" "$SYS_TMP" 2>/dev/null || true
     if [ "$LOCK_HELD" -eq 1 ]; then
         LOCK_HELD=0
         "$BB" rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -35,8 +35,13 @@ on_tx_signal() {
 }
 acquire_tx_lock() {
     local waited=0
-    # A kernel-owned lock disappears automatically on SIGKILL or reboot.
-    if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+    # Select by installed applets. Contention must never select a different lock.
+    applets=$("$BB" --list 2>/dev/null) || exit 1
+    [ -n "$applets" ] || exit 1
+    flock_rc=0
+    printf '%s\n' "$applets" | "$BB" grep -Fxq flock || flock_rc=$?
+    [ "$flock_rc" -le 1 ] || exit 1
+    if [ "$flock_rc" -eq 0 ]; then
         exec 8>"$MODDIR/logs/.tx-flock" || return 1
         until "$BB" flock -n 8; do
             waited=$((waited + 1))
@@ -168,13 +173,17 @@ if [ "$CNT" -gt 0 ]; then
     fi
 fi
 
+write_batch() {
+    printf '%s\n' "$1" > "$MODDIR/logs/.ps_cmd.$$" &&
+        "$BB" dd if="$MODDIR/logs/.ps_cmd.$$" bs=4096 count=1 > "$PROC" 2>>"$LOG"
+}
 FAIL=0
-echo "exempt_begin" > "$PROC" 2>>"$LOG" || FAIL=1
+write_batch exempt_begin || FAIL=1
 CHUNKS_WRITTEN=0
 if [ "$FAIL" -eq 0 ] && [ "$CNT" -gt 0 ]; then
     while IFS= read -r cmdline; do
         [ -z "$cmdline" ] && continue
-        if ! echo "$cmdline" > "$PROC" 2>>"$LOG"; then
+        if ! write_batch "$cmdline"; then
             FAIL=1
             break
         fi
@@ -183,7 +192,13 @@ if [ "$FAIL" -eq 0 ] && [ "$CNT" -gt 0 ]; then
     [ "$CHUNKS_WRITTEN" -eq $(((CNT + 199) / 200)) ] || FAIL=1
 fi
 if [ "$FAIL" -eq 0 ]; then
-    echo "exempt_commit $CNT" > "$PROC" 2>>"$LOG" || FAIL=1
+    write_batch "exempt_commit $CNT" || FAIL=1
+fi
+if [ "$FAIL" -eq 0 ]; then
+    if ! "$BB" grep -Fxq "[exempt_appids ($CNT)]" "$PROC" 2>/dev/null; then
+        log "ERROR: exempt_appids readback mismatch after commit (expected=$CNT)"
+        FAIL=1
+    fi
 fi
 
 if [ "$FAIL" -eq 0 ]; then

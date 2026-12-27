@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# service.sh (v4.0.4) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
+# service.sh (v4.0.6) - 失败保护 + 自动放行系统应用（含 /data/app 更新）+ inotifyd 监听
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 KO="$MODDIR/path_shield.ko"
@@ -54,6 +54,10 @@ if ! "$BB" grep -q '^path_shield ' /proc/modules 2>/dev/null; then
     fi
     log "INFO: loaded $KO (enabled=0) on kernel $(uname -r)"
 else
+    if [ ! -w "$PROC" ]; then
+        log "ERROR: $PROC not writable"
+        exit 0
+    fi
     echo "enable 0" > "$PROC" 2>>"$LOG" || exit 1
     log "INFO: path_shield already loaded, paused for config apply"
 fi
@@ -64,12 +68,16 @@ if [ ! -w "$PROC" ]; then
 fi
 
 # Refuse to enable an old KO or a partially registered profile.
-if ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
+if ! "$BB" grep -Fxq '=== path_shield LKM v4.0.6 ===' "$PROC" ||
+   ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
    ! "$BB" grep -q '^errno_mask: EACCES EPERM ENOTDIR$' "$PROC"; then
-    log "ERROR: old path_shield.ko loaded; restart with v4.0.4"
+    log "ERROR: old path_shield.ko loaded; restart with v4.0.6"
     exit 1
 fi
-if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
+if "$BB" grep -q '^registration_state: PARTIAL$' "$PROC" &&
+   "$BB" grep -q '^strict_compat: 0$' "$PROC"; then
+    log "WARN: partial compat registration (strict_compat=0)"
+elif ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
     log "ERROR: incomplete probe registration; module remains disabled; inspect $PROC"
     "$BB" cat "$PROC" >> "$LOG"
     exit 1

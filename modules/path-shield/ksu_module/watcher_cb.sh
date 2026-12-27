@@ -16,7 +16,13 @@ running || exit 0
 (
     exec 9>"$MODDIR/logs/.refresh-flock" || exit 1
     use_flock=0
-    if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+    # Select by installed applets. Contention must never select a different lock.
+    applets=$("$BB" --list 2>/dev/null) || exit 1
+    [ -n "$applets" ] || exit 1
+    flock_rc=0
+    printf '%s\n' "$applets" | "$BB" grep -Fxq flock || flock_rc=$?
+    [ "$flock_rc" -le 1 ] || exit 1
+    if [ "$flock_rc" -eq 0 ]; then
         use_flock=1
     fi
     delay=3

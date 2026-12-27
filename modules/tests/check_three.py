@@ -58,6 +58,13 @@ def check_sync(src, tmp):
     put(bb, """#!/bin/sh
 case "$1" in
 sleep) exec sleep 0.03 ;;
+grep) if [ "$PATH_FIXTURE" = 1 ] && [ "$2" = -Fxq ] && [ "$4" = "$PROC" ]; then
+    last=$(cat "$PROC")
+    case "$last" in
+      "exempt_commit "*) [ "$3" = "[exempt_appids (${last#* })]" ]; exit $?;;
+      *) exit 1;;
+    esac
+    fi ;;
 dd) if [ -n "$KGSL_CTL_FIXTURE" ] && [ "$CTL" != /dev/full ]; then
     shift; exec python3 "$KGSL_CTL_FIXTURE" "$@"
     fi ;;
@@ -85,6 +92,8 @@ exec "$@"
                STATUS=str(status), PKG_LIST=str(pkg), PKG_LIST_FILE=str(pkg))
     if kg:
         env.update(KGSL_CTL_FIXTURE=str(d/'ctl_fixture.py'))
+    if not kg and not cpu:
+        env.update(PATH_FIXTURE='1')
     def sync(ok=True, mode='live', **overrides):
         result = sp.run(['sh',d/'sync_exempt.sh',mode],env=dict(env,**overrides))
         assert (result.returncode == 0) == ok, (src, mode, result)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Path Shield 4.0.4 - final filesystem syscall errno normalization.
+ * Path Shield 4.0.6 - final filesystem syscall errno normalization.
  * Android GKI 6.6 arm64, with separate AArch32 syscall table coverage.
  *
  * No LSM decisions, path resolution, directory data, FD contents, credentials
@@ -19,6 +19,7 @@
 #include <linux/uaccess.h>
 #include <linux/fs.h>
 #include <linux/file.h>
+#include <linux/magic.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -37,8 +38,8 @@
 #define AID_APP_START       10000U
 #define AID_APP_END         19999U
 #define APPID_BITMAP_BITS   (AID_APP_END - AID_APP_START + 1U)
-#define PROC_WRITE_MAX_LEN  (PATH_MAX + 64)
-#define KRETPROBE_MAXACT_HI 512
+#define PROC_WRITE_MAX_LEN  4096
+#define KRETPROBE_MAXACT_HI 1024
 #define KRETPROBE_MAXACT_LO 128
 
 /* ---------------- 模块启动参数 ---------------- */
@@ -62,12 +63,23 @@ module_param(uid_mode, int, 0644);
 MODULE_PARM_DESC(uid_mode, "UID filter mode: 0=Android apps(>=10000), 1=range, 2=all non-root");
 
 static unsigned int min_uid = 10000;
-module_param(min_uid, uint, 0644);
+module_param(min_uid, uint, 0444);
 MODULE_PARM_DESC(min_uid, "Minimum UID when uid_mode=1");
 
 static unsigned int max_uid = 0;
-module_param(max_uid, uint, 0644);
+module_param(max_uid, uint, 0444);
 MODULE_PARM_DESC(max_uid, "Maximum UID when uid_mode=1 (0=unlimited)");
+
+static bool strict_compat = true;
+module_param(strict_compat, bool, 0444);
+MODULE_PARM_DESC(strict_compat, "Require all AArch32 compat probes for activation (load only, default: 1)");
+
+static u64 uid_range_packed;
+
+static inline void sync_uid_range_packed(u32 lo, u32 hi)
+{
+	WRITE_ONCE(uid_range_packed, ((u64)lo << 32) | (u64)hi);
+}
 
 static atomic64_t stat_eacces_rewritten = ATOMIC64_INIT(0);
 static atomic64_t stat_eperm_rewritten = ATOMIC64_INIT(0);
@@ -83,7 +95,7 @@ static struct exempt_bitmap exempt_staging;
 static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
 static DEFINE_MUTEX(cfg_mutex);
 
-static bool stage_invalid;
+static bool stage_invalid, stage_open;
 
 /* ---------------- UID 过滤与豁免判断 ---------------- */
 
@@ -142,8 +154,9 @@ static __always_inline bool is_target_process(void)
 	case 0:
 		return app_id >= AID_APP_START;
 	case 1: {
-		u32 lo = READ_ONCE(min_uid);
-		u32 hi = READ_ONCE(max_uid);
+		u64 packed = READ_ONCE(uid_range_packed);
+		u32 lo = (u32)(packed >> 32);
+		u32 hi = (u32)packed;
 
 		if (uid < lo)
 			return false;
@@ -180,6 +193,7 @@ struct managed_probe {
 	bool high_freq;
 	bool configured;
 	bool registered;
+	bool aliased;
 	bool attempted;
 	int reg_error;
 };
@@ -187,6 +201,8 @@ struct managed_probe {
 struct fd_snapshot {
 	unsigned int fd;
 	unsigned long file_cookie, inode_cookie;
+	unsigned long ino;
+	u32 gen;
 };
 struct fd_probe_data {
 	struct fd_snapshot fds[2];
@@ -194,7 +210,7 @@ struct fd_probe_data {
 };
 
 static bool probe_init_done;
-static bool registration_complete;
+static bool registration_complete; /* all required entries available */
 static atomic64_t stat_fd_scope_skipped = ATOMIC64_INIT(0);
 
 static __always_inline bool should_apply(void)
@@ -215,16 +231,25 @@ static bool snapshot_fd(unsigned int fd, struct fd_snapshot *out)
 	struct inode *inode;
 	bool ok = false;
 
+	/* Pin the file only during this snapshot. Never follow an unpinned
+	 * dentry or inspect a mutable filename from the probe. */
 	f = fget(fd);
 	if (!f)
 		return false;
 	inode = file_inode(f);
 	if (inode && (S_ISREG(inode->i_mode) || S_ISDIR(inode->i_mode))) {
+		/* Include anonymous shmem and unlinked tmpfs files in the exclusion. */
+		if (S_ISREG(inode->i_mode) && inode->i_sb &&
+		    inode->i_sb->s_magic == TMPFS_MAGIC && !READ_ONCE(inode->i_nlink))
+			goto put;
 		out->fd = fd;
 		out->file_cookie = (unsigned long)f;
 		out->inode_cookie = (unsigned long)inode;
+		out->ino = READ_ONCE(inode->i_ino);
+		out->gen = READ_ONCE(inode->i_generation);
 		ok = true;
 	}
+put:
 	fput(f);
 	return ok;
 }
@@ -235,7 +260,9 @@ static bool same_fd(const struct fd_snapshot *saved)
 
 	return snapshot_fd(saved->fd, &now) &&
 		now.file_cookie == saved->file_cookie &&
-		now.inode_cookie == saved->inode_cookie;
+		now.inode_cookie == saved->inode_cookie &&
+		now.ino == saved->ino &&
+		now.gen == saved->gen;
 }
 
 static int direct_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
@@ -546,6 +573,19 @@ static int exempt_stage_csv_locked(const char *csv)
 	return err;
 }
 
+static int commit_exempt_locked(const char *arg)
+{
+	u32 expected;
+
+	if (!stage_open || stage_invalid ||
+	    (arg && (kstrtouint(arg, 10, &expected) || expected != exempt_staging.count)))
+		return -EINVAL;
+	publish_exempt_staging_locked();
+	exempt_begin_locked();
+	stage_open = false;
+	return 0;
+}
+
 static int add_exempt_uid_locked(u32 uid)
 {
 	u32 app_id = uid % AID_USER_OFFSET;
@@ -604,6 +644,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	struct exempt_bitmap *bm;
 	unsigned long bit;
 	u32 shown = 0, total_ex = 0;
+	u64 range = READ_ONCE(uid_range_packed);
 	unsigned int group_total[PROBE_KIND_COUNT] = { 0 };
 	unsigned int group_active[PROBE_KIND_COUNT] = { 0 };
 	unsigned int abi_total[3] = { 0 }, abi_active[3] = { 0 };
@@ -612,7 +653,7 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	bool ready = smp_load_acquire(&probe_init_done);
 	int i;
 
-	seq_puts(m, "=== path_shield LKM v4.0.4 ===\npolicy: errno_only\nerrno_mask: EACCES EPERM ENOTDIR\n");
+	seq_puts(m, "=== path_shield LKM v4.0.6 ===\npolicy: errno_only\nerrno_mask: EACCES EPERM ENOTDIR\n");
 	seq_printf(m, "compat_enabled:  %d\n", IS_ENABLED(CONFIG_COMPAT));
 	seq_printf(m, "sdk_sandbox_inherit: %d\n", READ_ONCE(inherit_sdk_sandbox));
 	seq_printf(m, "enabled:         %d\n", READ_ONCE(enabled));
@@ -622,11 +663,13 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 	seq_printf(m, "uid_mode:        %d (0=apps>=10000, 1=range, 2=non-root)\n",
 		   READ_ONCE(uid_mode));
 	seq_printf(m, "uid_range:       %u..%u (0=unlimited)\n",
-		   READ_ONCE(min_uid), READ_ONCE(max_uid));
+		   (u32)(range >> 32), (u32)range);
 	for (i = 0; i < ARRAY_SIZE(probes); i++) {
 		struct managed_probe *mp = &probes[i];
 
 		if (!probe_applicable(mp))
+			continue;
+		if (READ_ONCE(mp->aliased))
 			continue;
 		expected++;
 		group_total[mp->kind]++;
@@ -643,7 +686,9 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 		   act, expected, ARRAY_SIZE(probes), missed);
 	seq_printf(m, "entry_nmissed:   %llu\n", entry_missed);
 	seq_printf(m, "registration_state: %s\n",
-		   !ready ? "PENDING" : act == expected ? "COMPLETE" : "DEGRADED");
+		   !ready ? "PENDING" : !READ_ONCE(registration_complete) ? "DEGRADED" :
+		   act == expected ? "COMPLETE" : "PARTIAL");
+	seq_printf(m, "strict_compat: %d\n", strict_compat);
 	seq_puts(m, "group_coverage: ");
 	for (i = 0; i < PROBE_KIND_COUNT; i++)
 		seq_printf(m, " %s=%u/%u", kind_names[i], group_active[i], group_total[i]);
@@ -664,7 +709,8 @@ static int path_shield_proc_show(struct seq_file *m, void *v)
 
 		seq_printf(m, "  %-39s : %s abi=%s group=%s nmissed=%d entry_nmissed=%lu errno=%d\n",
 			   mp->sym, !probe_applicable(mp) ? "N/A" :
-			   !attempted ? "PENDING" : active ? "ACTIVE" : "SKIPPED",
+			   !attempted ? "PENDING" : READ_ONCE(mp->aliased) ? "ALIASED" :
+			   active ? "ACTIVE" : "SKIPPED",
 			   abi_names[mp->abi], kind_names[mp->kind],
 			   active ? READ_ONCE(mp->rp.nmissed) : 0,
 			   active ? READ_ONCE(mp->rp.kp.nmissed) : 0UL,
@@ -740,10 +786,14 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 		return count;
 	}
 
-	arg = strchr(cmd, ' ');
-	if (arg) {
+	arg = cmd;
+	while (*arg && *arg != ' ' && *arg != '\t')
+		arg++;
+	if (*arg) {
 		*arg = '\0';
 		arg = skip_spaces(arg + 1);
+	} else {
+		arg = NULL;
 	}
 
 	if (strcmp(cmd, "enable") == 0 && arg) {
@@ -778,18 +828,25 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 	} else if (strcmp(cmd, "uid_range") == 0 && arg) {
 		unsigned int lo = 0, hi = 0;
 
-		if (sscanf(arg, "%u %u", &lo, &hi) != 2 || (hi && hi < lo)) {
+		char *first = strsep(&arg, " \t");
+
+		if (!arg || kstrtouint(first, 10, &lo) ||
+		    kstrtouint(skip_spaces(arg), 10, &hi) || (hi && hi < lo)) {
 			ret = -EINVAL;
 			goto out_free;
 		}
+		mutex_lock(&cfg_mutex);
 		WRITE_ONCE(min_uid, lo);
 		WRITE_ONCE(max_uid, hi);
+		sync_uid_range_packed(lo, hi);
+		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "exempt") == 0 && arg) {
 		if (kstrtouint(arg, 10, &uid_val)) {
 			ret = -EINVAL;
 			goto out_free;
 		}
 		mutex_lock(&cfg_mutex);
+		stage_open = false;
 		ret = add_exempt_uid_locked(uid_val);
 		mutex_unlock(&cfg_mutex);
 		if (ret == -EEXIST)
@@ -800,30 +857,30 @@ static ssize_t path_shield_proc_write(struct file *file, const char __user *ubuf
 			goto out_free;
 		}
 		mutex_lock(&cfg_mutex);
+		stage_open = false;
 		ret = del_exempt_uid_locked(uid_val);
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "clear_exempt") == 0) {
 		mutex_lock(&cfg_mutex);
+		stage_open = false;
 		clear_exempt_uids_locked();
 		mutex_unlock(&cfg_mutex);
-	} else if (strcmp(cmd, "exempt_begin") == 0) {
+	} else if (strcmp(cmd, "exempt_begin") == 0 && !arg) {
 		mutex_lock(&cfg_mutex);
 		exempt_begin_locked();
+		stage_open = true;
 		stage_invalid = false;
 		mutex_unlock(&cfg_mutex);
-	} else if (strcmp(cmd, "exempt_add_csv") == 0 && arg) {
+	} else if (strcmp(cmd, "exempt_add_csv") == 0) {
 		mutex_lock(&cfg_mutex);
-		ret = exempt_stage_csv_locked(arg);
+		ret = (!arg || !stage_open || stage_invalid) ? -EINVAL :
+			exempt_stage_csv_locked(arg);
 		if (ret)
 			stage_invalid = true;
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "exempt_commit") == 0) {
 		mutex_lock(&cfg_mutex);
-		if (stage_invalid || (arg && (kstrtouint(arg, 10, &uid_val) ||
-		    uid_val != exempt_staging.count)))
-			ret = -EINVAL;
-		else
-			publish_exempt_staging_locked();
+		ret = commit_exempt_locked(arg);
 		mutex_unlock(&cfg_mutex);
 	} else if (strcmp(cmd, "reset_stats") == 0) {
 		atomic64_set(&stat_eacces_rewritten, 0);
@@ -863,15 +920,24 @@ static void unregister_probes(void)
 static int __init path_shield_init(void)
 {
 	unsigned int expected = 0, active = 0;
+	unsigned int req_expected = 0, req_active = 0;
 	int i, j, ret;
 
 	BUILD_BUG_ON(sizeof(struct fd_probe_data) > KRETPROBE_MAX_DATA_SIZE);
+	if (max_uid && max_uid < min_uid)
+		return -EINVAL;
+	sync_uid_range_packed(min_uid, max_uid);
 	for (i = 0; i < ARRAY_SIZE(probes); i++) {
 		struct managed_probe *mp = &probes[i];
+		bool is_required;
+		bool is_alias = false;
 
 		if (!probe_applicable(mp))
 			continue;
+		is_required = (mp->abi != ABI_COMPAT) || READ_ONCE(strict_compat);
 		expected++;
+		if (is_required)
+			req_expected++;
 		mp->rp.kp.symbol_name = mp->sym;
 		mp->rp.maxactive = mp->high_freq ? KRETPROBE_MAXACT_HI : KRETPROBE_MAXACT_LO;
 		if (probe_scoped(mp)) {
@@ -884,24 +950,39 @@ static int __init path_shield_init(void)
 			mp->rp.handler = direct_return;
 		}
 		ret = register_kretprobe(&mp->rp);
-		/* Do not count aliases to the same entry address twice. */
+		/* Do not count aliases to the same entry address twice, and do not degrade on aliases. */
 		if (!ret) {
 			for (j = 0; j < i; j++) {
 				if (probes[j].registered &&
 				    probes[j].rp.kp.addr == mp->rp.kp.addr) {
 					unregister_kretprobe(&mp->rp);
-					ret = -EADDRINUSE;
+					/* A shared address only covers an equivalent handler. */
+					if (probes[j].kind == mp->kind ||
+					    (!probe_scoped(&probes[j]) && !probe_scoped(mp)))
+						is_alias = true;
+					else
+						ret = -EADDRINUSE;
 					break;
 				}
 			}
 		}
-		WRITE_ONCE(mp->reg_error, ret);
-		WRITE_ONCE(mp->registered, ret == 0);
+		WRITE_ONCE(mp->aliased, is_alias);
+		WRITE_ONCE(mp->reg_error, is_alias ? 0 : ret);
+		WRITE_ONCE(mp->registered, !is_alias && ret == 0);
 		smp_store_release(&mp->attempted, true);
-		if (ret)
-			pr_warn(MODULE_TAG ": register %s failed: %d\n", mp->sym, ret);
-		else
+		if (is_alias) {
+			expected--;
+			if (is_required)
+				req_expected--;
+			pr_info(MODULE_TAG ": probe %s aliases existing gate; deduplicated\n", mp->sym);
+		} else if (ret) {
+			pr_warn(MODULE_TAG ": register %s failed: %d (required=%d)\n",
+				mp->sym, ret, is_required);
+		} else {
 			active++;
+			if (is_required)
+				req_active++;
+		}
 	}
 	if (!active) {
 		pr_err(MODULE_TAG ": no applicable probes registered\n");
@@ -913,15 +994,15 @@ static int __init path_shield_init(void)
 		unregister_probes();
 		return -ENOMEM;
 	}
-	WRITE_ONCE(registration_complete, active == expected);
-	if (active != expected)
+	WRITE_ONCE(registration_complete, req_expected > 0 && req_active == req_expected);
+	if (!READ_ONCE(registration_complete))
 		WRITE_ONCE(enabled, false);
 	smp_store_release(&probe_init_done, true);
-	if (active != expected)
-		pr_warn(MODULE_TAG ": DEGRADED: %u/%u probes registered; disabled; inspect /proc/%s\n",
-			active, expected, PROC_ENTRY_NAME);
-	pr_info(MODULE_TAG ": v4.0.4 loaded: %u/%u applicable gates, errno_only\n",
-		active, expected);
+	if (!READ_ONCE(registration_complete))
+		pr_warn(MODULE_TAG ": DEGRADED: %u/%u required (%u/%u total) probes registered; disabled; inspect /proc/%s\n",
+			req_active, req_expected, active, expected, PROC_ENTRY_NAME);
+	pr_info(MODULE_TAG ": v4.0.6 loaded: %u/%u applicable gates (%u/%u required), errno_only\n",
+		active, expected, req_active, req_expected);
 	return 0;
 }
 
@@ -938,7 +1019,7 @@ static void __exit path_shield_exit(void)
 	clear_exempt_uids_locked();
 	mutex_unlock(&cfg_mutex);
 	synchronize_rcu();
-	pr_info(MODULE_TAG ": v4.0.4 unloaded\n");
+	pr_info(MODULE_TAG ": v4.0.6 unloaded\n");
 }
 
 module_init(path_shield_init);
@@ -946,4 +1027,4 @@ module_exit(path_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Android GKI Privacy Lab");
 MODULE_DESCRIPTION("Android GKI 6.6 filesystem syscall EACCES/EPERM/ENOTDIR errno normalization");
-MODULE_VERSION("4.0.4");
+MODULE_VERSION("4.0.6");

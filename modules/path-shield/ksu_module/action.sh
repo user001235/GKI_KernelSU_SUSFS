@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# action.sh (v4.0.4) - 失败保护热重载（含系统应用位图刷新）
+# action.sh (v4.0.6) - 失败保护热重载（含系统应用位图刷新）
 MODDIR=${0%/*}
 BB="/data/adb/ksu/bin/busybox"
 CONF="$MODDIR/rules.conf"
@@ -23,12 +23,16 @@ write_proc() {
 }
 
 write_proc "enable 0" || exit 1
-if ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
+if ! "$BB" grep -Fxq '=== path_shield LKM v4.0.6 ===' "$PROC" ||
+   ! "$BB" grep -q '^policy: errno_only$' "$PROC" ||
    ! "$BB" grep -q '^errno_mask: EACCES EPERM ENOTDIR$' "$PROC"; then
-    echo "[!] 当前仍是旧版 KO，请重启加载 v4.0.4。"
+    echo "[!] 当前仍是旧版 KO，请重启加载 v4.0.6。"
     exit 1
 fi
-if ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
+if "$BB" grep -q '^registration_state: PARTIAL$' "$PROC" &&
+   "$BB" grep -q '^strict_compat: 0$' "$PROC"; then
+    echo "WARN: partial compat registration (strict_compat=0)"
+elif ! "$BB" grep -q '^registration_state: COMPLETE$' "$PROC"; then
     "$BB" cat "$PROC"
     echo "[!] 探针注册不完整，保持原内核返回。"
     exit 1
@@ -82,5 +86,8 @@ write_proc "enable $FINAL_ENABLE" || exit 1
 echo ""
 "$BB" cat "$PROC"
 echo ""
+if "$BB" awk '/total_nmissed=[1-9]/ || /^entry_nmissed:[[:space:]]*[1-9]/ {found=1} END {exit !found}' "$PROC" 2>/dev/null; then
+    echo "[!] 警告：检测到非零 kretprobe nmissed，建议检查上方计数"
+fi
 echo "[+] 已全部成功重载配置与系统应用豁免位图: $CONF"
 exit 0
