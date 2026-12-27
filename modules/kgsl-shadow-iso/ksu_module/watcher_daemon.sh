@@ -5,11 +5,13 @@ generation="$1"
 ACTIVE="$MODDIR/logs/.watcher-active"
 LOGFILE="$MODDIR/logs/boot.log"
 child=
+sleep_pid=
 running() {
     [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] &&
         [ -n "$generation" ] && [ "$("$BB" cat "$ACTIVE" 2>/dev/null)" = "$generation" ]
 }
 onstop() {
+    [ -z "$sleep_pid" ] || { "$BB" kill "$sleep_pid" 2>/dev/null || true; wait "$sleep_pid" 2>/dev/null; }
     [ -z "$child" ] || { "$BB" kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null; }
     exit 0
 }
@@ -35,7 +37,10 @@ while running; do
     now=$("$BB" date +%s)
     [ "$((now - started))" -lt 60 ] || delay=2
     "$BB" printf '[%s] inotifyd exited; restarting in %ss\n' "$("$BB" date '+%Y-%m-%d %H:%M:%S')" "$delay" >> "$LOGFILE"
-    "$BB" sleep "$delay"
+    "$BB" sleep "$delay" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null
+    sleep_pid=
     delay=$((delay * 2))
     [ "$delay" -le 60 ] || delay=60
 done

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# sync_exempt.sh (v1.2.2) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
+# sync_exempt.sh (v1.2.5) - 带信号安全事务锁与分批校验的系统应用 AppID 位图同步脚本
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/config.conf"
@@ -19,12 +19,16 @@ log_i() {
 }
 
 [ -d "$PARAM_DIR" ] || exit 1
+[ "$("$BB" cat "$PARAM_DIR/policy_abi" 2>/dev/null)" = 2 ] || {
+    log_i "policy ABI mismatch, reboot with CPU Clock v1.2.5"
+    exit 2
+}
 "$BB" mkdir -p "$MODDIR/logs"
 
 LOCKDIR="$MODDIR/logs/.tx.lock"
 LOCK_HELD=0
 cleanup_tx() {
-    "$BB" rm -f "$TMP_IDS" "$SORTED" "$CHUNKS" "$PARSED" "$SYS_TMP" 2>/dev/null || true
+    "$BB" rm -f "$MODDIR/logs/.cpu-cmd.$$" "$TMP_IDS" "$SORTED" "$CHUNKS" "$PARSED" "$SYS_TMP" 2>/dev/null || true
     if [ "$LOCK_HELD" -eq 1 ]; then
         LOCK_HELD=0
         "$BB" rm -rf "$LOCKDIR" 2>/dev/null || true
@@ -37,7 +41,13 @@ on_tx_signal() {
 acquire_tx_lock() {
     local waited=0
     # A kernel-owned lock disappears automatically on SIGKILL or reboot.
-    if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+    # Select by installed applets. Contention must never select a different lock.
+    applets=$("$BB" --list 2>/dev/null) || exit 1
+    [ -n "$applets" ] || exit 1
+    flock_rc=0
+    printf '%s\n' "$applets" | "$BB" grep -Fxq flock || flock_rc=$?
+    [ "$flock_rc" -le 1 ] || exit 1
+    if [ "$flock_rc" -eq 0 ]; then
         exec 8>"$MODDIR/logs/.tx-flock" || return 1
         until "$BB" flock -n 8; do
             waited=$((waited + 1))
@@ -176,36 +186,30 @@ if [ "$TOTAL" -gt 0 ]; then
     fi
 fi
 
-SYNC_OK=1
-printf '%s\n' "$UID_MIN" > "$PARAM_DIR/uid_min" 2>/dev/null || SYNC_OK=0
-
-if [ "$SYNC_OK" -eq 1 ]; then
-    if [ "$TOTAL" -eq 0 ]; then
-        printf 'clear\n' > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
-    else
-        printf 'begin\n' > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
-        CHUNKS_WRITTEN=0
-        if [ "$SYNC_OK" -eq 1 ]; then
-            while IFS= read -r chunk; do
-                [ -z "$chunk" ] && continue
-                if ! printf '%s\n' "$chunk" > "$PARAM_DIR/exempt_uids" 2>/dev/null; then
-                    SYNC_OK=0
-                    break
-                fi
-                CHUNKS_WRITTEN=$((CHUNKS_WRITTEN + 1))
-            done < "$CHUNKS"
-        fi
-        if [ "$SYNC_OK" -eq 1 ] && [ "$CHUNKS_WRITTEN" -eq $(((TOTAL + 199) / 200)) ]; then
-            printf 'commit %s\n' "$TOTAL" > "$PARAM_DIR/exempt_uids" 2>/dev/null || SYNC_OK=0
-        else
-            SYNC_OK=0
-        fi
-    fi
+case "$UID_MIN" in ''|*[!0-9]*) log_i "invalid UID_MIN"; exit 1 ;; esac
+[ "$UID_MIN" -lt 100000 ] || exit 1
+# dd reports a failed kernel write even on shells that ignore printf flush errors.
+write_batch() {
+    printf '%s\n' "$1" > "$MODDIR/logs/.cpu-cmd.$$" &&
+        "$BB" dd if="$MODDIR/logs/.cpu-cmd.$$" bs=4096 count=1 > "$PARAM_DIR/exempt_uids" 2>/dev/null
+}
+write_batch begin || exit 1
+CHUNKS_WRITTEN=0
+if [ "$TOTAL" -gt 0 ]; then
+    while IFS= read -r chunk; do
+        [ -n "$chunk" ] || continue
+        write_batch "$chunk" || exit 1
+        CHUNKS_WRITTEN=$((CHUNKS_WRITTEN + 1))
+    done < "$CHUNKS"
 fi
-
-if [ "$SYNC_OK" -eq 1 ]; then
-    ACTUAL_CNT=$("$BB" cat "$PARAM_DIR/exempt_count" 2>/dev/null || echo "?")
-    [ "$ACTUAL_CNT" = "$TOTAL" ] || { log_i "count mismatch: $ACTUAL_CNT/$TOTAL"; exit 1; }
+[ "$CHUNKS_WRITTEN" -eq $(((TOTAL + 199) / 200)) ] || exit 1
+if write_batch "commit $TOTAL $UID_MIN"; then
+    ACTUAL_CNT=$("$BB" cat "$PARAM_DIR/exempt_count") || exit 1
+    ACTUAL_MIN=$("$BB" cat "$PARAM_DIR/uid_min") || exit 1
+    [ "$ACTUAL_CNT" = "$TOTAL" ] && [ "$ACTUAL_MIN" -eq "$UID_MIN" ] || {
+        log_i "policy readback mismatch count=$ACTUAL_CNT/$TOTAL minimum=$ACTUAL_MIN/$UID_MIN"
+        exit 1
+    }
     if [ -s "$SYS_TMP" ]; then
         "$BB" mv -f "$SYS_TMP" "$CACHE" || exit 1
     fi

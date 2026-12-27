@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# sync_exempt.sh (v1.7.5) - 原子发布位图与策略；配置不完整时保留上一次成功结果
+# sync_exempt.sh (v1.7.8) - 原子发布位图与策略；配置不完整时保留上一次成功结果
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 CONF="$MODDIR/config.conf"
@@ -27,8 +27,8 @@ log() {
 
 [ -w "$CTL" ] || exit 1
 "$BB" mkdir -p "$MODDIR/logs"
-if [ ! -r "$STATUS" ] || ! "$BB" grep -q '^version: 1\.7\.5$' "$STATUS"; then
-    log "ERROR: please reboot to load v1.7.5 KO"
+if [ ! -r "$STATUS" ] || ! "$BB" grep -q '^version: 1\.7\.8$' "$STATUS"; then
+    log "ERROR: please reboot to load v1.7.8 KO"
     exit 2
 fi
 if [ ! -r "$POLICY" ]; then
@@ -52,7 +52,13 @@ on_tx_signal() {
 acquire_tx_lock() {
     local waited=0
     # A kernel-owned lock disappears automatically on SIGKILL or reboot.
-    if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+    # Select by installed applets. Contention must never select a different lock.
+    applets=$("$BB" --list 2>/dev/null) || exit 1
+    [ -n "$applets" ] || exit 1
+    flock_rc=0
+    printf '%s\n' "$applets" | "$BB" grep -Fxq flock || flock_rc=$?
+    [ "$flock_rc" -le 1 ] || exit 1
+    if [ "$flock_rc" -eq 0 ]; then
         exec 8>"$MODDIR/logs/.tx-flock" || return 1
         until "$BB" flock -n 8; do
             waited=$((waited + 1))
@@ -227,7 +233,7 @@ fi
 # must not be split by a multi-buffer copy. dd reports write syscall errors.
 write_ctl() {
     local command="$1" kind="${1%% *}" rc=0 actual_len
-    printf '%s\n' "$command" > "$COMMAND_FILE" || return 1
+    "$BB" printf '%s\n' "$command" > "$COMMAND_FILE" || return 1
     actual_len=$("$BB" wc -c < "$COMMAND_FILE") || return 1
     if [ "$actual_len" -ne $((${#command} + 1)) ] ||
        [ "$actual_len" -gt 4096 ]; then
@@ -245,7 +251,7 @@ write_ctl() {
 
 # Exact readback from the same RCU policy snapshot: even equal-sized but
 # different rule sets are detected. A successful no-op is also valid.
-{ printf 'policy %s %s %s %s\n' "$MODE" "$MIN_UID" "$ENABLED" "$CNT" &&
+{ "$BB" printf 'policy %s %s %s %s\n' "$MODE" "$MIN_UID" "$ENABLED" "$CNT" &&
   "$BB" cat "$SORTED"; } > "$EXPECTED" || exit 1
 
 FAIL=0
@@ -281,19 +287,37 @@ if [ "$FAIL" -eq 0 ]; then
        ! "$BB" cmp -s "$EXPECTED" "$ACTUAL"; then
         log "sync_exempt($SYNC_MODE): ERROR policy readback mismatch (expected mode=$MODE rules=$CNT enabled=$ENABLED)"
         FAIL=1
-    elif ! "$BB" cat "$STATUS" > "$STATE" ||
-         ! "$BB" awk -v enabled="$ENABLED" -v interval="$SYNC_INTERVAL_MS" '
-             /^effective_enabled:/ {e=$2; have_e=1}
-             /^sync_own_ctx:/ {
-                 for(i=1;i<=NF;i++) if($i ~ /^\(interval_ms=/) {
-                     x=$i; sub(/^\(interval_ms=/,"",x); sub(/,$/,"",x)
-                     t=x; have_t=1
-                 }
-             }
-             END {exit !(have_e && have_t && e==enabled && t==interval)}
-         ' "$STATE"; then
-        log "sync_exempt($SYNC_MODE): ERROR policy committed but effective state/interval readback mismatch"
+    elif ! "$BB" cat "$STATUS" > "$STATE"; then
+        log "sync_exempt($SYNC_MODE): ERROR failed to read status after commit"
         FAIL=1
+    else
+        STATE_RC=0
+        "$BB" awk -v enabled="$ENABLED" -v interval="$SYNC_INTERVAL_MS" '
+            /^isolation_ready:/ {r=$2; have_r=1}
+            /^effective_enabled:/ {e=$2; have_e=1}
+            /^sync_own_ctx:/ {
+                for(i=1;i<=NF;i++) if($i ~ /^\(interval_ms=/) {
+                    x=$i; sub(/^\(interval_ms=/,"",x); sub(/,$/,"",x)
+                    t=x; have_t=1
+                }
+            }
+            END {
+                if (!(have_e && have_t) || t != interval) exit 1
+                if (e == enabled) exit 0
+                if (have_r && r == 0 && enabled == 1 && e == 0) exit 3
+                exit 1
+            }
+        ' "$STATE" || STATE_RC=$?
+        if [ "$STATE_RC" -eq 3 ]; then
+            if [ -s "$SYS_TMP" ]; then
+                "$BB" mv -f "$SYS_TMP" "$CACHE" || log "WARN: policy committed but cache update failed"
+            fi
+            log "sync_exempt($SYNC_MODE): WARN policy committed and verified, but isolation_ready=0 (check probes or memstore_changed)"
+            exit 3
+        elif [ "$STATE_RC" -ne 0 ]; then
+            log "sync_exempt($SYNC_MODE): ERROR policy committed but effective state/interval readback mismatch"
+            FAIL=1
+        fi
     fi
 fi
 

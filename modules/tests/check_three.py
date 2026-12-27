@@ -42,8 +42,10 @@ elif kind=='uids_commit':
     assert len(ids)==int(n)
     policy.write_text(f'policy {mode} {min_uid} {enabled} {n}\n'+''.join(f'{i}\n' for i in ids))
     effective='0' if os.environ.get('BAD_EFFECTIVE')=='1' else enabled
+    ready=os.environ.get('READY','1')
+    if ready=='0': effective='0'
     index={'all_untrusted':0,'whitelist':1,'blacklist':2}[mode]
-    p.write_text(f'version: 1.7.5\nisolation_ready: 1\neffective_enabled: {effective}\nmode: {mode} ({index})\nenabled: {enabled}\nmin_uid: {min_uid}\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1 (interval_ms={interval.read_text()}, timer_active=0)\nuid_rules ({n}):\n')
+    p.write_text(f'version: 1.7.8\nisolation_ready: {ready}\neffective_enabled: {effective}\nmode: {mode} ({index})\nenabled: {enabled}\nmin_uid: {min_uid}\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1 (interval_ms={interval.read_text()}, timer_active=0)\nuid_rules ({n}):\n')
 '''
 
 def check_sync(src, tmp):
@@ -59,6 +61,7 @@ sleep) exec sleep 0.03 ;;
 dd) if [ -n "$KGSL_CTL_FIXTURE" ] && [ "$CTL" != /dev/full ]; then
     shift; exec python3 "$KGSL_CTL_FIXTURE" "$@"
     fi ;;
+--list) echo flock; exit 0 ;;
 flock) if [ "$2" = --help ]; then echo 'Usage: flock'; exit; fi ;;
 esac
 exec "$@"
@@ -69,8 +72,10 @@ exec "$@"
     ctl = d/'ctl'
     ctl.touch()
     (d/'exempt_uids').touch()
+    (d/'policy_abi').write_text('2')
+    (d/'uid_min').write_text('10000')
     status = d/'status'
-    status.write_text(("version: 1.7.5\nisolation_ready: 1\neffective_enabled: 0\n" if kg else "")+"mode: all_untrusted (0)\nenabled: " + ("0" if kg else "1")+"\n")
+    status.write_text(("version: 1.7.8\nisolation_ready: 1\neffective_enabled: 0\n" if kg else "")+"mode: all_untrusted (0)\nenabled: " + ("0" if kg else "1")+"\n")
     if kg:
         (d/'policy').write_text('policy all_untrusted 10000 0 0\n')
         put(d/'ctl_fixture.py', KGSL_CTL_FIXTURE)
@@ -91,7 +96,7 @@ exec "$@"
         (d/'exempt_count').write_text(str(n)+'\n')
         sync()
         if not kg:
-            assert target.read_text().strip() == ('commit ' if cpu else 'exempt_commit ')+str(n)
+            assert target.read_text().strip() == (f'commit {n} 10000' if cpu else f'exempt_commit {n}')
         else:
             assert target.read_text().strip() == f'uids_commit {n} all_untrusted 10000 1'
         if kg or cpu:
@@ -132,15 +137,23 @@ exec "$@"
         assert cache.read_bytes()==cache_before
         assert 'effective state/interval readback mismatch' in (d/'logs/boot.log').read_text()
         sync()
+        assert sp.run(['sh',d/'sync_exempt.sh','live'],env=dict(env,READY='0')).returncode==3
+        assert 'isolation_ready=0' in (d/'logs/boot.log').read_text()
+        conf=d/'config.conf'
+        oldconf=conf.read_bytes()
+        conf.write_text('MODE=invalid\n')
+        r=sp.run(['sh',d/'action.sh'],env=env,capture_output=True,text=True)
+        assert r.returncode and 'rc=2' in r.stdout and '策略已提交' not in r.stdout
+        conf.write_bytes(oldconf)
         sync() # idempotent re-submit
         assert (d/'policy').read_text()=='policy all_untrusted 10000 1 2\n10002\n10003\n'
         assert cache.read_text()=='10002\n10003\n'
-        print('KGSL real /dev/full write rejection, staged/commit errors, false success, equal-count mismatch, effective readback and no-op PASS')
+        print('KGSL rc=3, invalid config rc=2, real /dev/full write rejection, staged/commit errors, false success, equal-count mismatch, effective readback and no-op PASS')
         (d/'config.conf').write_text('MODE=whitelist\nTARGET_PACKAGES="com.test com.example"\n')
         sync()
         assert 'rules=2,' in (d/'logs/boot.log').read_text().splitlines()[-1]
         # Atomic full policy, old pause marker removed only on success.
-        status.write_text("version: 1.7.5\nmode: whitelist (1)\nenabled: 0\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1\n")
+        status.write_text("version: 1.7.8\nmode: whitelist (1)\nenabled: 0\nshadow_pgoff: 0xeffff\nshadow_size: 32768\nsync_own_ctx: 1\n")
         mark=d/'logs/.sync-paused'
         mark.touch()
         sync()
@@ -222,9 +235,11 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint8_t u8;
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 #define likely(x) (x)
 #define unlikely(x) (x)
 #define CPUCLOCK_MAX 3
+#define CPUCLOCK_PROF 0
 #define PAGE_SIZE 4096
 #define PAGE_SHIFT 12
 #define min_t(t,a,b) ((t)(a)<(t)(b)?(t)(a):(t)(b))
@@ -234,12 +249,14 @@ static unsigned long shadow_size=32768;
 static bool memstore_changed;
 '''
     code+=define(cpu,'BOGUS_CPUCLOCK')
+    code+=define(cpu,'BOGUS_TIMER_CPUCLOCK')
     for name in ('KGSL_MEMSTORE_SLOT_SIZE','KGSL_MAX_SHADOW_PAGES','KGSL_CTX_BITS'):
         code+=define(kg,name)
     code+='''
 struct kgsl_mm_shadow { struct page *pages[KGSL_MAX_SHADOW_PAGES]; };
 struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
 '''
+
     code+=extract(path,'static long shield_errno','enum probe_kind')
     code+=extract(kg,'static inline unsigned int configured_slot_limit','/* All membership')
     code+=extract(cpu,'static bool inherit_sdk_sandbox;', 'module_param(inherit_sdk_sandbox')
@@ -261,11 +278,22 @@ struct page *orig_shadow_pages[KGSL_MAX_SHADOW_PAGES];
 #define bitmap_zero(x,n) memset(x,0,sizeof(x))
 #define test_bit(i,x) ((x)[(i)])
 #define __set_bit(i,x) ((x)[(i)]=1)
-static bool stage_invalid;
+static bool stage_invalid, stage_open;
+static unsigned uid_min=10000;
+static char *skip_spaces(char *s){while(isspace((unsigned char)*s))s++;return s;}
+#define rcu_dereference_protected(a,b) (a)
+#define rcu_dereference(a) (a)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
+#define scnprintf snprintf
+#include <stdio.h>
+#define rcu_assign_pointer(a,b) ((a)=(b))
+#define synchronize_rcu() ((void)0)
+#define bitmap_copy(a,b,n) memcpy(a,b,n)
 struct kernel_param {int dummy;};
-struct exempt_bitmap { unsigned char bits[10000]; unsigned count; };
-static struct exempt_bitmap staging_table, active;
-static void publish_staging_locked(void) {active=staging_table;}
+struct exempt_bitmap { unsigned char bits[10000]; unsigned count, minimum; };
+static struct exempt_bitmap staging_table, exempt_tables[2], *active_exempt=exempt_tables;
+#define active (*active_exempt)
 static int kstrtouint(const char *s,int base,unsigned *out){
     char *end;
     unsigned long n=strtoul(s,&end,base);
@@ -280,7 +308,7 @@ static char *strim(char *s){
 }
 #define send_cmd(s) exempt_uids_set(s,NULL)
 '''
-    code+=extract(cpu,'static int parse_csv_into_bitmap','static void publish_staging_locked')
+    code+=extract(cpu,'static int parse_csv_into_bitmap','static const struct kernel_param_ops minimum_ops')
     code+=extract(cpu,'static int exempt_uids_set','static int exempt_uids_get')
     code+=r'''
 struct kretprobe_instance {void *data;};
@@ -306,6 +334,14 @@ int main(void) {
     assert(send_cmd("commit") && active.count==2 && active.bits[8]);
     assert(!send_cmd("begin") && !send_cmd("+10001,10002,10003"));
     assert(!send_cmd("commit") && active.count==3);
+    assert(send_cmd("commit") && send_cmd("+10001") && active.count==3);
+    assert(!send_cmd("begin") && !send_cmd("+10005"));
+    assert(send_cmd("commit 1 100000") && active.count==3 && uid_min==10000);
+    assert(!send_cmd("commit\t1\t12345") && active.minimum==12345 && active.bits[5]);
+    char buf[PAGE_SIZE];
+    assert(minimum_get(buf,NULL)>0 && !strcmp(buf,"12345\n"));
+    assert(!send_cmd("begin") && !send_cmd("commit 0 11000") && active.count==0 && active.minimum==11000);
+    assert(!send_cmd("begin") && !minimum_set("10000",NULL) && send_cmd("commit"));
     assert(!send_cmd("clear") && active.count==0);
     struct destroy_data d={24,7};
     struct kretprobe_instance ri={&d};
@@ -324,6 +360,7 @@ int main(void) {
     assert(rule_appid(19999)==19999 && rule_appid(30000)==30000);
     assert(rule_appid(99001)==99001 && rule_appid(1000)==1000);
     assert((uint32_t)BOGUS_CPUCLOCK == 0x80000003U);
+    assert((uint32_t)BOGUS_TIMER_CPUCLOCK == 0x80000000U);
     for (long err=-4095;err<=4095;err++) {
         assert(shield_errno(err,false)==err);
         assert(shield_errno(err,true)==((err==-EACCES || err==-EPERM || err==-ENOTDIR) ? -ENOENT : err));
@@ -352,7 +389,7 @@ int main(void) {
     (tmp/'check.c').write_text(code)
     run('cc','-Wall','-Werror','-fsanitize=undefined','-fno-sanitize-recover=all',tmp/'check.c','-o',tmp/'check')
     run(tmp/'check')
-    print('clock encoding, bitmap transactions, UID mapping, context epoch, memstore guard, final errno invariants, 819 GPU slots PASS')
+    print('clock encoding, bitmap transactions, UID mapping, context epoch, memstore guard, 819 GPU slots PASS')
 
 if __name__=='__main__':
     with tempfile.TemporaryDirectory() as t:

@@ -10,14 +10,15 @@ stop_watcher() {
     [ -r "/proc/$old/cmdline" ] || return 0
     args=$("$BB" tr '\000' '\n' < "/proc/$old/cmdline") || return 0
     printf '%s\n' "$args" | "$BB" grep -Fxq "$MODDIR/watcher_cb.sh" || return 0
-    printf '%s\n' "$args" | "$BB" grep -Fxq inotifyd || return 0
+    printf '%s\n' "$args" | "$BB" grep -Eq '^(inotifyd|.*/inotifyd)$' || return 0
     "$BB" kill "$old" 2>/dev/null || true
 }
 start_watcher() {
     stop_watcher
     "$BB" mkdir -p "$MODDIR/logs" || return 1
-    # Each start has a generation; previous retry loops must exit.
-    printf '%s.%s\n' "$$" "$("$BB" date +%s)" > "$MODDIR/logs/.watcher-active" || return 1
+    # Each start has a unique generation; previous retry loops must exit.
+    WATCHER_GENERATION_SEQ=$((${WATCHER_GENERATION_SEQ:-0} + 1))
+    printf '%s.%s.%s\n' "$$" "$("$BB" date +%s)" "$WATCHER_GENERATION_SEQ" > "$MODDIR/logs/.watcher-active" || return 1
     "$BB" chmod 0755 "$MODDIR/watcher_cb.sh" || return 1
     "$BB" inotifyd "$MODDIR/watcher_cb.sh" /data/system:wy >/dev/null 2>&1 &
     child=$!
@@ -31,8 +32,12 @@ start_watcher() {
 
 # Allow PMS to recover from temporary startup/query failures.
 retry_live_sync() {
-    local attempt=1 delay=2
-    while ! sh "$MODDIR/sync_exempt.sh" live; do
+    local attempt=1 delay=2 rc=0
+    while true; do
+        rc=0
+        sh "$MODDIR/sync_exempt.sh" live || rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        [ "$rc" -eq 2 ] && return 2
         [ "$attempt" -lt 4 ] || return 1
         "$BB" sleep "$delay"
         attempt=$((attempt + 1))

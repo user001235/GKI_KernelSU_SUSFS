@@ -39,7 +39,13 @@ unlock() {
 }
 trap 'unlock' EXIT
 trap 'unlock; exit 0' INT TERM HUP
-if "$BB" flock --help 2>&1 | "$BB" grep -q 'Usage: flock'; then
+# Select by installed applets. Contention must never select a different lock.
+applets=$("$BB" --list 2>/dev/null) || exit 1
+[ -n "$applets" ] || exit 1
+flock_rc=0
+printf '%s\n' "$applets" | "$BB" grep -Fxq flock || flock_rc=$?
+[ "$flock_rc" -le 1 ] || exit 1
+if [ "$flock_rc" -eq 0 ]; then
     use_flock=1
     exec 9>"$MODDIR/logs/.refresh-flock.$generation" || exit 1
     "$BB" flock -n 9 || exit 0
@@ -64,10 +70,10 @@ while running && [ -f "$PENDING" ]; do
     KGSL_REFRESH_GENERATION="$generation" sh "$MODDIR/sync_exempt.sh" live 9>&- || rc=$?
     if [ "$rc" -eq 0 ]; then
         delay=3
-    elif [ "$rc" -eq 2 ]; then
+    elif [ "$rc" -eq 2 ] || [ "$rc" -eq 3 ]; then
         # Permanent configuration/reboot-required error: wait for next event
         # or Action; a time-based retry cannot change the configuration.
-        exit 0
+        break
     else
         running || exit 0
         : > "$PENDING" || exit 1

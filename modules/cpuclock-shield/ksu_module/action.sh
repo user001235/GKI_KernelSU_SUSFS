@@ -1,9 +1,18 @@
 #!/system/bin/sh
-# POSIX CPU Clock Shield v1.2.2 - KernelSU Action button（严格失败保护：同步失败时拒绝启用）
+# POSIX CPU Clock Shield v1.2.5 - KernelSU Action button（严格失败保护：同步失败时拒绝启用）
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 PARAM_DIR="${PARAM_DIR:-/sys/module/cpuclock_shield/parameters}"
 CONF="$MODDIR/config.conf"
+
+if [ ! -r "$MODDIR/watcher_lib.sh" ]; then
+    echo "[x] 监听库文件缺失: $MODDIR/watcher_lib.sh"
+    exit 1
+fi
+if [ -e "$CONF" ] && [ ! -r "$CONF" ]; then
+    echo "[x] 配置文件不可读"
+    exit 1
+fi
 
 if ! "$BB" grep -q '^cpuclock_shield ' /proc/modules 2>/dev/null; then
     echo "[!] cpuclock_shield 模块未加载，正在尝试加载..."
@@ -57,12 +66,37 @@ if ! printf '%s\n' "$ACTUAL_ENABLED" | "$BB" grep -Eq "$EXPECT_REGEX"; then
     exit 1
 fi
 
-if [ -f "$CONF" ]; then
-    if "$BB" grep -q '^ENABLED=' "$CONF"; then
-        "$BB" sed -i "s/^ENABLED=.*/ENABLED=${TARGET_VAL}/" "$CONF" 2>/dev/null
+# Always report partial success after the kernel has changed state.
+CONF_TMP="$CONF.tmp.$$"
+trap '"$BB" rm -f "$CONF_TMP"' EXIT
+save_config() {
+    if [ -r "$CONF" ]; then
+        "$BB" awk -v value="$TARGET_VAL" '
+            /^[[:space:]]*ENABLED=/ { if (!seen++) print "ENABLED=" value; next }
+            { print }
+            END { if (!seen) print "ENABLED=" value }
+        ' "$CONF" > "$CONF_TMP" || return 1
     else
-        printf '\nENABLED=%s\n' "$TARGET_VAL" >> "$CONF" 2>/dev/null
+        printf 'ENABLED=%s\n' "$TARGET_VAL" > "$CONF_TMP" || return 1
     fi
+    "$BB" mv -f "$CONF_TMP" "$CONF"
+}
+save_config || {
+    echo "[!] 内核状态已变更，但配置保存失败，重启后可能恢复旧值"
+    exit 1
+}
+EXEMPT_SYSTEM_APPS=1
+EXEMPT_PKGS=""
+. "$CONF"
+PIDFILE="$MODDIR/logs/watcher.pid"
+. "$MODDIR/watcher_lib.sh"
+if [ "$TARGET_VAL" = 1 ] && { [ "$EXEMPT_SYSTEM_APPS" = 1 ] || [ -n "$EXEMPT_PKGS" ]; }; then
+    start_watcher || {
+        echo "[!] 已启用并保存，但监听启动失败，应用变更后需手动刷新"
+        exit 1
+    }
+else
+    stop_watcher
 fi
 
 CUR_UID_MIN=$("$BB" cat "$PARAM_DIR/uid_min" 2>/dev/null)
@@ -70,7 +104,7 @@ CUR_EXEMPT_CNT=$("$BB" cat "$PARAM_DIR/exempt_count" 2>/dev/null)
 CUR_BLOCKED=$("$BB" cat "$PARAM_DIR/blocked_count" 2>/dev/null)
 
 echo "========================================"
-echo "POSIX CPU Clock Shield v1.2.2 状态切换成功"
+echo "POSIX CPU Clock Shield v1.2.5 状态切换成功"
 echo "----------------------------------------"
 echo "当前状态     : $NEW_STATE (内核实测: $ACTUAL_ENABLED)"
 echo "拦截 AppID ≥ : ${CUR_UID_MIN:-10000}"

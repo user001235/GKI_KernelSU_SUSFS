@@ -42,19 +42,32 @@
 #define APPID_BITMAP_BITS (AID_APP_END - AID_APP_START + 1U) /* 10000 bits = 1250 bytes */
 
 /*
- * Guaranteed-invalid dynamic CPU clock:
- *   - PID = 0x0fffffff (far above PID_MAX_LIMIT = 4194304)
- *   - WHICH = 3 (CPUCLOCK_MAX, fails kernel's first check immediately -> -EINVAL)
+ * Guaranteed-invalid dynamic CPU clocks:
+ *   - BOGUS_CPUCLOCK: PID = 0x0fffffff, WHICH = 3 (CPUCLOCK_MAX). Safe inside
+ *     posix_cpu_* (already dispatched to clock_posix_cpu -> -EINVAL).
+ *   - BOGUS_TIMER_CPUCLOCK: PID = 0x0fffffff, WHICH = CPUCLOCK_PROF (0). Used
+ *     by sys_timer_create so clockid_to_kclock() does NOT match CLOCKFD (3) and
+ *     route to clock_posix_dynamic (-EOPNOTSUPP instead of -EINVAL).
  */
-#define BOGUS_CPUCLOCK ((clockid_t)(((~0x0fffffffU) << 3) | CPUCLOCK_MAX))
+#ifndef CLOCKFD
+#define CLOCKFD 3
+#endif
+#ifndef CLOCKFD_MASK
+#define CLOCKFD_MASK (CPUCLOCK_PERTHREAD_MASK | CPUCLOCK_CLOCK_MASK)
+#endif
+#define BOGUS_CPUCLOCK       ((clockid_t)(((~0x0fffffffU) << 3) | CPUCLOCK_MAX))
+#define BOGUS_TIMER_CPUCLOCK ((clockid_t)(((~0x0fffffffU) << 3) | CPUCLOCK_PROF))
 
 /* Runtime-tunable parameters (root-only 0600 to prevent unprivileged probing) */
 static bool enabled = true;
 module_param(enabled, bool, 0600);
 MODULE_PARM_DESC(enabled, "Enable or disable POSIX CPU clock shielding (default: 1)");
 
+/* Userspace requires extended commit semantics before starting a batch. */
+static unsigned int policy_abi = 2;
+module_param(policy_abi, uint, 0400);
 static unsigned int uid_min = AID_APP_START;
-module_param(uid_min, uint, 0600);
+
 MODULE_PARM_DESC(uid_min, "Minimum Android AppID (uid % 100000) to shield (default: 10000)");
 
 /*
@@ -65,13 +78,14 @@ MODULE_PARM_DESC(uid_min, "Minimum Android AppID (uid % 100000) to shield (defau
 struct exempt_bitmap {
 	DECLARE_BITMAP(bits, APPID_BITMAP_BITS);
 	u32 count;
+	u32 minimum;
 };
 
-static struct exempt_bitmap exempt_tables[2];
+static struct exempt_bitmap exempt_tables[2] = { { .minimum = AID_APP_START } };
 static struct exempt_bitmap staging_table;
 static struct exempt_bitmap __rcu *active_exempt = &exempt_tables[0];
 static DEFINE_MUTEX(exempt_write_lock);
-static bool stage_invalid;
+static bool stage_invalid, stage_open;
 
 static int parse_csv_into_bitmap(const char *csv, struct exempt_bitmap *dst)
 {
@@ -108,24 +122,63 @@ static int parse_csv_into_bitmap(const char *csv, struct exempt_bitmap *dst)
 	return err;
 }
 
-static void publish_staging_locked(void)
+static void publish_staging_locked(unsigned int minimum)
 {
 	struct exempt_bitmap *cur, *next;
 
 	cur = rcu_dereference_protected(active_exempt,
 					lockdep_is_held(&exempt_write_lock));
 	/* Avoid a grace period when a package event leaves the bitmap unchanged. */
-	if (cur->count == staging_table.count &&
+	if (cur->minimum == minimum && cur->count == staging_table.count &&
 	    !memcmp(cur->bits, staging_table.bits, sizeof(cur->bits)))
 		return;
 	next = (cur == &exempt_tables[0]) ? &exempt_tables[1] : &exempt_tables[0];
 
 	bitmap_copy(next->bits, staging_table.bits, APPID_BITMAP_BITS);
 	next->count = staging_table.count;
+	next->minimum = minimum;
+	WRITE_ONCE(uid_min, minimum);
 
 	rcu_assign_pointer(active_exempt, next);
 	synchronize_rcu();
 }
+
+/* Preserve the standalone uid_min parameter. The hot path reads only the
+ * immutable RCU snapshot. A standalone write cancels any pending batch. */
+static int minimum_set(const char *val, const struct kernel_param *kp)
+{
+	struct exempt_bitmap *cur;
+	unsigned int minimum;
+
+	if (!val || kstrtouint(val, 0, &minimum) || minimum >= AID_USER_OFFSET)
+		return -EINVAL;
+	mutex_lock(&exempt_write_lock);
+	cur = rcu_dereference_protected(active_exempt,
+					lockdep_is_held(&exempt_write_lock));
+	stage_open = false;
+	staging_table = *cur;
+	publish_staging_locked(minimum);
+	mutex_unlock(&exempt_write_lock);
+	return 0;
+}
+
+static int minimum_get(char *buffer, const struct kernel_param *kp)
+{
+	struct exempt_bitmap *bm;
+	unsigned int minimum;
+
+	rcu_read_lock();
+	bm = rcu_dereference(active_exempt);
+	minimum = bm->minimum;
+	rcu_read_unlock();
+	return scnprintf(buffer, PAGE_SIZE, "%u\n", minimum);
+}
+
+static const struct kernel_param_ops minimum_ops = {
+	.set = minimum_set,
+	.get = minimum_get,
+};
+module_param_cb(uid_min, &minimum_ops, &uid_min, 0600);
 
 /*
  * Custom param handler for exempt_uids:
@@ -139,55 +192,82 @@ static int exempt_uids_set(const char *val, const struct kernel_param *kp)
 {
 	char *kbuf, *s;
 	int err = 0;
-	unsigned int expected;
+	unsigned int expected, minimum;
+	char *arg, *num;
 
 	mutex_lock(&exempt_write_lock);
 
 	if (!val) {
+		stage_open = false;
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
 		stage_invalid = false;
-		publish_staging_locked();
+		publish_staging_locked(uid_min);
 		mutex_unlock(&exempt_write_lock);
 		return 0;
 	}
 
 	kbuf = kstrdup(val, GFP_KERNEL);
 	if (!kbuf) {
+		stage_open = false;
 		mutex_unlock(&exempt_write_lock);
 		return -ENOMEM;
 	}
 
 	s = strim(kbuf);
 	if (!*s || strcmp(s, "clear") == 0) {
+		stage_open = false;
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
 		stage_invalid = false;
-		publish_staging_locked();
+		publish_staging_locked(uid_min);
 	} else if (strcmp(s, "begin") == 0) {
+		stage_open = true;
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
 		stage_invalid = false;
-	} else if (!strcmp(s, "commit") || !strncmp(s, "commit ", 7)) {
-		if (stage_invalid || (s[6] &&
-		    (kstrtouint(s + 7, 10, &expected) || expected != staging_table.count)))
+	} else if (!strcmp(s, "commit") || !strncmp(s, "commit ", 7) || !strncmp(s, "commit\t", 7)) {
+		/* commit [count [minimum]] publishes both fields at once. */
+		minimum = uid_min;
+		arg = s[6] ? skip_spaces(s + 7) : NULL;
+		if (!stage_open || stage_invalid) {
 			err = -EINVAL;
-		else
-			publish_staging_locked();
+			goto out;
+		}
+		if (arg) {
+			num = strsep(&arg, " \t");
+			if (kstrtouint(num, 10, &expected) ||
+			    expected != staging_table.count ||
+			    (arg && (kstrtouint(skip_spaces(arg), 10, &minimum) ||
+				     minimum >= AID_USER_OFFSET))) {
+				err = -EINVAL;
+				goto out;
+			}
+		}
+		publish_staging_locked(minimum);
+		stage_open = false;
+		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
+		staging_table.count = 0;
 	} else if (s[0] == '+') {
+		if (!stage_open || stage_invalid) {
+			err = -EINVAL;
+			goto out;
+		}
 		err = parse_csv_into_bitmap(s + 1, &staging_table);
 		if (err)
 			stage_invalid = true;
 	} else {
 		/* Single-shot atomic replace */
+		stage_open = false;
 		bitmap_zero(staging_table.bits, APPID_BITMAP_BITS);
 		staging_table.count = 0;
 		err = parse_csv_into_bitmap(s, &staging_table);
 		stage_invalid = !!err;
 		if (!err)
-			publish_staging_locked();
+			publish_staging_locked(uid_min);
 	}
 
+out:
 	kfree(kbuf);
 	mutex_unlock(&exempt_write_lock);
 	return err;
@@ -222,7 +302,7 @@ static const struct kernel_param_ops exempt_uids_ops = {
 	.get = exempt_uids_get,
 };
 module_param_cb(exempt_uids, &exempt_uids_ops, NULL, 0600);
-MODULE_PARM_DESC(exempt_uids, "Exempt AppID bitmap (CSV replace, or begin / +CSV / commit)");
+MODULE_PARM_DESC(exempt_uids, "Exempt AppID bitmap (CSV replace, or begin / +CSV / commit [count [minimum]])");
 
 static int exempt_count_get(char *buffer, const struct kernel_param *kp)
 {
@@ -300,14 +380,14 @@ static inline u32 rule_appid(u32 app_id)
 static __always_inline bool is_appid_exempt(u32 app_id)
 {
 	struct exempt_bitmap *bm;
-	bool exempt = false;
-
-	if (app_id < AID_APP_START || app_id > AID_APP_END)
-		return false;
+	bool exempt;
+	u32 mapped = rule_appid(app_id);
 
 	rcu_read_lock();
 	bm = rcu_dereference(active_exempt);
-	exempt = test_bit(app_id - AID_APP_START, bm->bits);
+	exempt = app_id < bm->minimum ||
+		 (mapped >= AID_APP_START && mapped <= AID_APP_END &&
+		  test_bit(mapped - AID_APP_START, bm->bits));
 	rcu_read_unlock();
 	return exempt;
 }
@@ -347,10 +427,7 @@ static bool should_block_clock(clockid_t clk)
 	 */
 	uid = __kuid_val(current_uid());
 	app_id = uid % AID_USER_OFFSET;
-	if (app_id < READ_ONCE(uid_min))
-		return false;
-
-	if (unlikely(is_appid_exempt(rule_appid(app_id))))
+	if (unlikely(is_appid_exempt(app_id)))
 		return false;
 
 	self_tgid = task_tgid_vnr(current);
@@ -390,8 +467,11 @@ static int __kprobes sys_timer_create_pre_handler(struct kprobe *kp, struct pt_r
 		return 0;
 
 	clk = (clockid_t)(s32)u_regs->regs[0];
+	/* Dynamic FD clocks (FD_TO_CLOCKID) have low 3 bits == CLOCKFD; leave untouched. */
+	if ((clk & CLOCKFD_MASK) == CLOCKFD)
+		return 0;
 	if (unlikely(should_block_clock(clk))) {
-		u_regs->regs[0] = (u64)(s64)(s32)BOGUS_CPUCLOCK;
+		u_regs->regs[0] = (u64)(s64)(s32)BOGUS_TIMER_CPUCLOCK;
 		count_blocked_clock();
 	}
 	return 0;
@@ -504,7 +584,7 @@ static int __init cpuclock_shield_init(void)
 		active++;
 	}
 
-	pr_info(MODULE_TAG ": v1.2.2 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
+	pr_info(MODULE_TAG ": v1.2.5 loaded (%d/%zu probes active, uid_min=%u, enabled=%d)\n",
 		active, ARRAY_SIZE(probes), uid_min, enabled);
 	return 0;
 
@@ -538,4 +618,4 @@ module_exit(cpuclock_shield_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("cpuclock_shield");
 MODULE_DESCRIPTION("Minimal POSIX CPU clock side-channel shield with O(1) system-app AppID bitmap for Android GKI 6.6");
-MODULE_VERSION("1.2.2");
+MODULE_VERSION("1.2.5");

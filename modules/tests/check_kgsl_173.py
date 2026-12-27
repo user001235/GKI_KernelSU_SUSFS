@@ -250,6 +250,7 @@ def check_legacy_retry(tmp):
     bb=d/'bb'
     bb.write_text("""#!/bin/sh
 case "$1" in
+--list) echo sleep; exit 0 ;;
 flock) exit 1 ;;
 sleep) exec sleep 0.02 ;;
 esac

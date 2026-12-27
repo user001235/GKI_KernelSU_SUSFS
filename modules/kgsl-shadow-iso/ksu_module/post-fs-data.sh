@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU post-fs-data.sh (v1.7.5): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
+# KernelSU post-fs-data.sh (v1.7.8): 早期以 enabled=0 加载，仅在缓存同步明确成功后才启用
 MODDIR="${0%/*}"
 BB="${BB:-/data/adb/ksu/bin/busybox}"
 KO="$MODDIR/kgsl_shadow_iso.ko"
@@ -14,7 +14,7 @@ log() {
 }
 
 : > "$LOGFILE"
-log "post-fs-data start (v1.7.5)"
+log "post-fs-data start (v1.7.8)"
 
 KVER=$("$BB" uname -r 2>/dev/null)
 IS_66=0
@@ -74,7 +74,12 @@ if [ -w "$CTL" ]; then
     if sh "$MODDIR/sync_exempt.sh" cache; then
         log "cache policy committed (enable=$ENABLED); current KGSL sessions retain their original policy"
     else
-        log "cache sync unavailable/failed; keeping enabled=0 until service.sh live sync succeeds"
+        rc=$?
+        if [ "$rc" = 3 ]; then
+            log "cache committed but isolation not ready; check status"
+        else
+            log "cache sync failed (rc=$rc); check policy and status"
+        fi
         # The new KO is loaded with enabled=0; do not replace a previously committed policy.
     fi
 fi

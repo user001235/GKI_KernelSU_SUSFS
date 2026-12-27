@@ -2,7 +2,7 @@
 /*
  * kgsl_shadow_iso.c - Per-process private shadow page isolation for Qualcomm KGSL
  *
- * Version: 1.7.5 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
+ * Version: 1.7.8 (O(1) RCU AppID bitmap for system-app exemption + Adaptive 4ms->250ms sync +
  *                 init timer_ready gate + fail-closed OOM zero-page fallback)
  * Target:  Android 15/16 GKI 6.6 (aarch64, 4K pages, CONFIG_CFI_CLANG=y,
  *          CONFIG_MODVERSIONS=y, CONFIG_KPROBES=y, CONFIG_KRETPROBES=y)
@@ -74,7 +74,7 @@
 #endif
 
 #define MOD_NAME "kgsl_shadow_iso"
-#define MOD_VER  "1.7.5"
+#define MOD_VER  "1.7.8"
 
 #define KGSL_DEFAULT_SHADOW_PGOFF 0xeffffUL
 #define KGSL_DEFAULT_SHADOW_SIZE  32768UL
@@ -288,6 +288,8 @@ static atomic64_t hits_timer_sync    = ATOMIC64_INIT(0);
 static atomic64_t hits_timer_idle    = ATOMIC64_INIT(0);
 static atomic64_t hits_mm_cleanup    = ATOMIC64_INIT(0);
 static atomic64_t alloc_failures     = ATOMIC64_INIT(0);
+static atomic64_t fallback_untracked_events = ATOMIC64_INIT(0);
+static atomic64_t deferred_put_inline    = ATOMIC64_INIT(0);
 
 static struct proc_dir_entry *proc_dir;
 
@@ -345,7 +347,7 @@ static void cache_orig_shadow_page(unsigned int page_idx, struct page *orig_page
 		if (!READ_ONCE(memstore_changed)) {
 			WRITE_ONCE(memstore_changed, true);
 			atomic64_inc(&memstore_change_hits);
-			pr_warn_ratelimited(MOD_NAME ": memstore changed, reboot required\n");
+			pr_warn_ratelimited(MOD_NAME ": memstore changed; reboot required\n");
 		}
 	} else if (!cached && !READ_ONCE(memstore_changed) && !READ_ONCE(unloading)) {
 		get_page(orig_page);
@@ -510,8 +512,10 @@ static void queue_deferred_put_page(struct page *page)
 
 	if (start)
 		schedule_work(&free_work);
-	if (!queued)
+	if (!queued) {
+		atomic64_inc(&deferred_put_inline);
 		put_page(page);
+	}
 }
 
 static void release_entry_pages(struct kgsl_mm_shadow *entry)
@@ -987,7 +991,7 @@ static void sync_remaining_mm_slots(struct mm_struct *mm, unsigned long id)
 	struct kgsl_mm_shadow *entry;
 	unsigned long flags;
 
-	while (id < limit) {
+	while (id < limit && !READ_ONCE(memstore_changed) && !READ_ONCE(unloading)) {
 		spin_lock_irqsave(&mm_ht_lock, flags);
 		entry = find_mm_shadow_locked(mm);
 		if (!entry || !entry->isolated)
@@ -1267,9 +1271,13 @@ static struct page *fallback_for_mm(struct mm_struct *mm)
 
 	spin_lock_irqsave(&mm_ht_lock, flags);
 	entry = find_mm_shadow_locked(mm);
-	if (entry && !entry->fallback_used) {
-		entry->fallback_used = true;
-		atomic_inc(&fallback_mm_count);
+	if (entry) {
+		if (!entry->fallback_used) {
+			entry->fallback_used = true;
+			atomic_inc(&fallback_mm_count);
+		}
+	} else {
+		atomic64_inc(&fallback_untracked_events);
 	}
 	spin_unlock_irqrestore(&mm_ht_lock, flags);
 	return pin_fallback_zero_page();
@@ -1598,7 +1606,7 @@ static struct kretprobe krp_drawctxt_create = {
 	.entry_handler  = krp_drawctxt_create_entry,
 	.handler        = krp_drawctxt_create_ret,
 	.data_size      = sizeof(struct drawctxt_create_krp_data),
-	.maxactive      = 64,
+	.maxactive      = 256,
 };
 
 static struct kretprobe krp_drawctxt_destroy = {
@@ -1606,7 +1614,7 @@ static struct kretprobe krp_drawctxt_destroy = {
 	.entry_handler = krp_destroy_entry,
 	.handler = krp_destroy_ret,
 	.data_size = sizeof(struct destroy_data),
-	.maxactive = 128,
+	.maxactive = 256,
 };
 
 static struct kprobe kp_gpu_cmd = {
@@ -1705,6 +1713,8 @@ static int status_show(struct seq_file *m, void *v)
 	seq_printf(m, "nmissed_ctx_destroy: %d\n", krp_drawctxt_destroy.nmissed);
 	seq_printf(m, "alloc_failures: %lld\n", atomic64_read(&alloc_failures));
 	seq_printf(m, "policy_alloc_failures: %lld\n", atomic64_read(&policy_alloc_failures));
+	seq_printf(m, "fallback_untracked_events: %lld\n", atomic64_read(&fallback_untracked_events));
+	seq_printf(m, "deferred_put_inline: %lld\n", atomic64_read(&deferred_put_inline));
 
 	total_rules = bm ? bm->count : 0;
 	seq_printf(m, "uid_rules (%u):", total_rules);
@@ -1794,17 +1804,29 @@ static int commit_policy_locked(char *arg)
 	new_min = cur->min_uid;
 	new_en = cur->enabled;
 	if (arg) {
-		count = strsep(&arg, " ");
+		while (*arg == ' ' || *arg == '\t')
+			arg++;
+		count = strsep(&arg, " \t");
 		if (kstrtouint(count, 10, &value) || value != uid_staging.count)
 			return -EINVAL;
 		if (arg) {
-			m = strsep(&arg, " ");
-			min = strsep(&arg, " ");
-			en = strsep(&arg, " ");
-			if (!m || !min || !en || arg || parse_mode(m, &new_mode) ||
-			    kstrtouint(min, 10, &new_min) || new_min >= KGSL_AID_USER_OFFSET ||
-			    kstrtouint(en, 10, &new_en) || new_en > 1)
-				return -EINVAL;
+			while (*arg == ' ' || *arg == '\t')
+				arg++;
+			if (*arg) {
+				m = strsep(&arg, " \t");
+				while (arg && (*arg == ' ' || *arg == '\t'))
+					arg++;
+				min = strsep(&arg, " \t");
+				while (arg && (*arg == ' ' || *arg == '\t'))
+					arg++;
+				en = strsep(&arg, " \t");
+				while (arg && (*arg == ' ' || *arg == '\t'))
+					arg++;
+				if (!m || !min || !en || (arg && *arg) || parse_mode(m, &new_mode) ||
+				    kstrtouint(min, 10, &new_min) || new_min >= KGSL_AID_USER_OFFSET ||
+				    kstrtouint(en, 10, &new_en) || new_en > 1)
+					return -EINVAL;
+			}
 		}
 	}
 	uid_staging.mode = new_mode;
@@ -1840,10 +1862,14 @@ static ssize_t ctl_write(struct file *file, const char __user *ubuf,
 	if (!*cmd || cmd[0] == '#')
 		goto out_free;
 
-	arg = strchr(cmd, ' ');
-	if (arg) {
+	arg = cmd;
+	while (*arg && *arg != ' ' && *arg != '\t')
+		arg++;
+	if (*arg) {
 		*arg = '\0';
 		arg = skip_spaces(arg + 1);
+	} else {
+		arg = NULL;
 	}
 
 	if ((!strcmp(cmd, "enable") || !strcmp(cmd, "min_uid") ||

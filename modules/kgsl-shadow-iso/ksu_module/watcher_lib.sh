@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Validate stale PID files; stop by generation before signalling.
 stop_watcher() {
-    "$BB" rm -f "$MODDIR/logs/.watcher-active" "$MODDIR/logs/.refresh-pending"         "$MODDIR/logs/.refresh-pending."* "$MODDIR/logs/.refresh-flock."*
+    "$BB" rm -f "$MODDIR/logs/.watcher-active" "$MODDIR/logs/.refresh-pending" "$MODDIR/logs/.refresh-pending."* "$MODDIR/logs/.refresh-flock."*
     "$BB" rm -rf "$MODDIR/logs/.refresh-lock."* 2>/dev/null || true
     [ -r "$PIDFILE" ] || return 0
     old=$("$BB" cat "$PIDFILE" 2>/dev/null)
@@ -13,7 +13,7 @@ stop_watcher() {
     if printf '%s\n' "$args" | "$BB" grep -Fxq "$MODDIR/watcher_daemon.sh"; then
         "$BB" kill "$old" 2>/dev/null || true
     elif printf '%s\n' "$args" | "$BB" grep -Fxq "$MODDIR/watcher_cb.sh" &&
-         printf '%s\n' "$args" | "$BB" grep -Fxq inotifyd; then
+         printf '%s\n' "$args" | "$BB" grep -Eq '^(inotifyd|.*/inotifyd)$'; then
         "$BB" kill "$old" 2>/dev/null || true
     fi
 }

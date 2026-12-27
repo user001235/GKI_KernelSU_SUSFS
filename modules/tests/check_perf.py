@@ -452,9 +452,15 @@ static struct task_struct *pid_task(struct pid *p,int type){
 static bool same_thread_group(struct task_struct *a,struct task_struct *b){return a->group==b->group;}
 #define rcu_read_lock() ((void)0)
 #define rcu_read_unlock() ((void)0)
-static bool is_appid_exempt(u32 n){return n==10001||n==19999;}
+#define AID_APP_START 10000U
+#define AID_APP_END 19999U
+#define rcu_dereference(x) (x)
+#define test_bit(n,x) ((x)[n])
+struct exempt_bitmap {bool bits[10000];u32 minimum;};
+static struct exempt_bitmap snapshot={.bits={[1]=true,[9999]=true}}, *active_exempt=&snapshot;
+static bool legacy_exempt(u32 n){return n==10001||n==19999;}
 '''
-    code+=extract(c,'static inline u32 rule_appid','static __always_inline bool is_appid_exempt')
+    code+=extract(c,'static inline u32 rule_appid','/*\n * Returns true if the caller')
     code+=extract(c,'static bool should_block_clock','static int __kprobes clk_arg0_pre_handler')
     code+=r'''
 static bool old_clock(clockid_t clk) {
@@ -462,7 +468,7 @@ static bool old_clock(clockid_t clk) {
     int id=CPUCLOCK_PID(clk);
     if(id<=0)return false;
     u32 appid=fake_uid%AID_USER_OFFSET;
-    if(appid<uid_min||is_appid_exempt(rule_appid(appid)))return false;
+    if(appid<uid_min||legacy_exempt(rule_appid(appid)))return false;
     if(id==current->group||id==current->pid)return false;
     struct pid *p=find_vpid(id);struct task_struct *t=p?pid_task(p,PIDTYPE_PID):NULL;
     return !(t&&same_thread_group(current,t));
@@ -505,7 +511,7 @@ int main(void){
     for(unsigned flags=0;flags<8;flags++){
         enabled=flags&1;task_context=flags&2;inherit_sdk_sandbox=flags&4;
         for(unsigned m=0;m<4;m++){
-            uid_min=m*10000;
+            snapshot.minimum=uid_min=m*10000;
             for(unsigned i=0;i<sizeof(uids)/sizeof(uids[0]);i++){
                 fake_uid=uids[i];
                 for(unsigned j=0;j<sizeof(ids)/sizeof(ids[0]);j++){

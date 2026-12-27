@@ -1,4 +1,7 @@
-# POSIX CPU Clock Shield v1.2.2
+# POSIX CPU Clock Shield v1.2.5
+
+同步要求 policy_abi=2。begin、+CSV、commit COUNT MIN 共同发布阈值与名单。
+
 
 该模块限制普通 App 通过 POSIX CPU 时钟查询其他进程的 CPU 时间。默认从 AppID 10000 开始应用规则。系统应用（包括更新到 /data/app 的系统应用）、手动豁免应用和同线程组的请求交由内核原有逻辑处理。
 

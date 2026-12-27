@@ -1,4 +1,7 @@
-# KGSL 私有影子页隔离 v1.7.5（Android GKI 6.6 LKM + KernelSU）
+# KGSL 私有影子页隔离 v1.7.8（Android GKI 6.6 LKM + KernelSU）
+
+检测到 memstore 变化时请重启手机。同步返回 3 表示策略已提交但隔离未就绪，2 表示配置或版本不兼容。
+
 
 面向 SM8750、4 KiB 页和已核对的 msm_kgsl memstore ABI，默认 32768 字节、819 个完整 40 字节槽位。保留原有五个探针、AppID 规则、自身上下文同步、跨页处理、引用计数、上下文 epoch、内存储备与 memstore 变化检测。
 
@@ -26,7 +29,7 @@
 
 ## 构建与验证
 
-选择 Android 15 GKI 6.6 LTS、KernelSU 和 4 KiB 页，由 Kleaf 随内核构建 Path Shield、KGSL、CPU Clock Shield。CI 核对 vermagic 并上传 `kgsl_shadow_iso.ko` 与 `kgsl_shadow_iso_ksu_v1.7.5.zip`。
+选择 Android 15 GKI 6.6 LTS、KernelSU 和 4 KiB 页，由 Kleaf 随内核构建 Path Shield、KGSL、CPU Clock Shield。集成时请同时更新 CI 产物名称并核对 vermagic。
 
 - `python3 modules/tests/check_perf.py`：262080 次槽位操作、3838 次完整同步缺页、非相交页、跨页、批间创建及删除的顺序模型、两类同步 32 槽锁内批次。
 - `python3 modules/tests/check_three.py`：三模块规则事务与监听。
