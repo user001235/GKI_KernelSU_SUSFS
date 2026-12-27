@@ -43,6 +43,9 @@ ISOLATED_UNION=0
 [ -f "$CONF" ] && . "$CONF"
 
 # 启动基于 inotify 事件驱动的 HMA 规则同步守护进程
+if [ -f "$SYNC_BIN" ]; then
+    [ -x "$SYNC_BIN" ] || $BB chmod 755 "$SYNC_BIN" 2>/dev/null
+fi
 if [ -x "$SYNC_BIN" ]; then
     if [ -f "$PIDFILE" ]; then
         OLD_PID="$($BB cat "$PIDFILE" 2>/dev/null)"
@@ -53,6 +56,6 @@ if [ -x "$SYNC_BIN" ]; then
     fi
     EXTRA_FLAG=""
     [ "$ISOLATED_UNION" = "1" ] && EXTRA_FLAG="--isolated-union"
-    "$SYNC_BIN" $EXTRA_FLAG --daemon >> "$LOG" 2>&1 &
+    $BB setsid "$SYNC_BIN" $EXTRA_FLAG --daemon </dev/null >>"$LOG" 2>&1 &
     echo "$!" > "$PIDFILE"
 fi

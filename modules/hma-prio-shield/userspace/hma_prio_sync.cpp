@@ -756,7 +756,23 @@ int syncOnce(GenlClient& nl, std::string& lastGen, uint8_t isolatedMode, DaemonL
     return 0;
 }
 
+void closeInheritedFds() {
+    if (DIR* d = opendir("/proc/self/fd")) {
+        const int dfd = dirfd(d);
+        while (auto* ent = readdir(d)) {
+            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+            const int fd = atoi(ent->d_name);
+            if (fd >= 3 && fd != dfd) close(fd);
+        }
+        closedir(d);
+        return;
+    }
+    const long maxFd = std::min<long>(sysconf(_SC_OPEN_MAX), 1024);
+    for (int fd = 3; fd < maxFd; ++fd) close(fd);
+}
+
 int runDaemon(uint8_t isolatedMode) {
+    closeInheritedFds();
     signal(SIGTERM, onSignal);
     signal(SIGINT, onSignal);
     signal(SIGHUP, onSignal);

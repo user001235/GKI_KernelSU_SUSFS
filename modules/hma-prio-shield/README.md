@@ -24,6 +24,7 @@ modules/hma-prio-shield/
     ├── service.sh
     ├── action.sh
     ├── config.conf
+    ├── customize.sh         # 安装时修复同步程序和脚本的执行权限
     └── uninstall.sh
 ```
 
@@ -103,7 +104,7 @@ modules/hma-prio-shield/
           install -m 0644 "$artifact_dir/hma_prio_shield.ko" "$stage/hma_prio_shield.ko"
           chmod 0755 "$stage"/*.sh "$stage/bin/hma_prio_sync"
           chmod 0644 "$stage/module.prop" "$stage/config.conf"
-          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.11.zip" .)
+          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.13.zip" .)
 
       - name: Upload HMA Priority UID Shield artifacts
         if: steps.kernel-build.outputs.hma_prio_shield_ko != ''

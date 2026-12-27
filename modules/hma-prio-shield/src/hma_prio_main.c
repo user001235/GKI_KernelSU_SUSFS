@@ -77,7 +77,7 @@ static __always_inline bool hma_should_hide_uid(u32 target_uid)
 	if (target_uid < HMA_FIRST_APP_ID || target_uid > 0x7FFFFFFFU)
 		return false;
 
-	caller_uid = from_kuid_munged(&init_user_ns, current_uid());
+	caller_uid = __kuid_val(current_uid());
 	if (caller_uid < HMA_FIRST_APP_ID || caller_uid == target_uid)
 		return false;
 

@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU Action：守护进程存活时发 SIGHUP 立即同步；若已退出则重新拉起守护进程保持 daemon.lock 租约
+# KernelSU Action：守护进程存活时发 SIGHUP 立即同步；若已退出则完全脱离终端重新拉起守护进程
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 SYNC_BIN="$MODDIR/bin/hma_prio_sync"
@@ -12,8 +12,13 @@ is_sync_pid() {
         $BB tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | $BB grep -q 'hma_prio_sync'
 }
 
-if [ ! -x "$SYNC_BIN" ]; then
+if [ ! -f "$SYNC_BIN" ]; then
     echo "错误：未找到同步程序 $SYNC_BIN"
+    exit 1
+fi
+[ -x "$SYNC_BIN" ] || $BB chmod 755 "$SYNC_BIN" 2>/dev/null
+if [ ! -x "$SYNC_BIN" ]; then
+    echo "错误：同步程序无执行权限 $SYNC_BIN"
     exit 1
 fi
 
@@ -42,7 +47,7 @@ if is_sync_pid "$PID"; then
     fi
 else
     $BB rm -f "$PIDFILE"
-    "$SYNC_BIN" $EXTRA_FLAG --daemon >> "$LOG" 2>&1 &
+    $BB setsid "$SYNC_BIN" $EXTRA_FLAG --daemon </dev/null >>"$LOG" 2>&1 &
     NEW_PID="$!"
     echo "$NEW_PID" > "$PIDFILE"
     $BB sleep 1
