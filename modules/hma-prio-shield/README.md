@@ -9,7 +9,7 @@ modules/hma-prio-shield/
 ├── src/
 │   ├── BUILD.bazel          # Kleaf kernel_module(name = "hma_prio_shield_lkm")
 │   ├── Kbuild               # obj-m := hma_prio_shield.o
-│   ├── Makefile             # 备用 out-of-tree make 构建
+│   ├── Makefile             # Kleaf / out-of-tree make 构建入口
 │   ├── hma_prio_uapi.h      # Generic Netlink UAPI (2048x10000)
 │   ├── hma_prio_policy.h    # RCU 无锁 O(1) 紧凑位图矩阵声明
 │   ├── hma_prio_policy.c    # User 0 零除法快路径 + RCU 位图矩阵实现
@@ -28,6 +28,10 @@ modules/hma-prio-shield/
 ```
 
 ## 接入 `user001235/GKI_KernelSU_SUSFS` 的最小改动（供 GPT 直接集成）
+
+`Makefile` 优先使用 Kleaf 提供的 `KERNEL_SRC`、`M`、`O` 和工具链参数；
+独立编译时必须指定匹配的 GKI 内核 `KDIR`（分离输出目录时同时提供 `O`）。
+模块签名、符号版本和安装路径由目标内核构建流程管理，不使用编译机的内核头文件。
 
 ### 1. `.github/actions/build-kernel/action.yml`
 参照 `build_cpuclock_shield` 新增：

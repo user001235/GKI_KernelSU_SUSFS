@@ -34,3 +34,6 @@ jobs:
 
       - name: Test conditional SUSFS enable compatibility
         run: python3 .github/scripts/test_apply_susfs_ksu_enable.py
+
+      - name: Test HMA external module build wrapper
+        run: python3 .github/scripts/test_hma_prio_kbuild.py

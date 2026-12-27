@@ -1,18 +1,20 @@
-KDIR ?= /lib/modules/$(shell uname -r)/build
-PWD  := $(shell pwd)
+# Kleaf supplies KERNEL_SRC, M, O and its selected toolchain. Never use the
+# build host's /lib/modules headers or override the kernel's signing policy.
+M ?= $(CURDIR)
+ifneq ($(KERNEL_SRC),)
+kernel_dir := $(KERNEL_SRC)
+else
+kernel_dir := $(KDIR)
+ARCH ?= arm64
+LLVM ?= 1
+LLVM_IAS ?= 1
+standalone_args := ARCH=$(ARCH) LLVM=$(LLVM) LLVM_IAS=$(LLVM_IAS)
+endif
 
-# Out-of-tree builds default to building as a loadable module (m)
-export CONFIG_HMA_PRIO_SHIELD := m
+.PHONY: all modules modules_install clean
+all: modules
 
-# Disable module signing for unsigned GKI 6.6.x reusable .ko builds
-KBUILD_EXTRA_ARGS := CONFIG_HMA_PRIO_SHIELD=m CONFIG_MODULE_SIG=n CONFIG_MODULE_SIG_ALL=n
-
-all:
-	$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_EXTRA_ARGS) modules
-	@if command -v llvm-objcopy >/dev/null 2>&1; then \
-		llvm-objcopy --remove-section=.module_sig hma_prio_shield.ko 2>/dev/null || true; \
-		llvm-strip --strip-debug hma_prio_shield.ko 2>/dev/null || true; \
-	fi
-
-clean:
-	$(MAKE) -C $(KDIR) M=$(PWD) clean
+modules modules_install clean:
+	@test -n "$(kernel_dir)" || { echo "Set KDIR to the matching Android GKI kernel build" >&2; exit 1; }
+	@test -n "$(M)" || { echo "Missing external module directory (M)" >&2; exit 1; }
+	$(MAKE) -C "$(kernel_dir)" M="$(M)" $(if $(O),O="$(O)") $(standalone_args) $@
