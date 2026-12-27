@@ -1,0 +1,15 @@
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+kernel_module(
+    name = "hma_prio_shield_lkm",
+    srcs = [
+        "Kbuild",
+        "Makefile",
+        "hma_prio_main.c",
+        "hma_prio_policy.c",
+        "hma_prio_policy.h",
+        "hma_prio_uapi.h",
+    ],
+    outs = ["hma_prio_shield.ko"],
+    kernel_build = "//common:kernel_aarch64",
+)

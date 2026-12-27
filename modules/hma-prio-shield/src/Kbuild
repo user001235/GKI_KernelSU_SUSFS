@@ -1,0 +1,4 @@
+obj-m := hma_prio_shield.o
+hma_prio_shield-y := hma_prio_main.o hma_prio_policy.o
+
+ccflags-y += -I$(src) -Wall -Wextra -Wno-unused-parameter
