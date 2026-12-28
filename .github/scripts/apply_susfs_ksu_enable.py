@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Apply SUSFS enablement, adapting only the known KernelSU #4128 drift."""
+"""Apply SUSFS enablement with narrowly scoped, verified compatibility adapters."""
 
 import difflib
+import hashlib
 import os
 import re
 import subprocess
@@ -10,6 +11,29 @@ from pathlib import Path
 
 
 STATUS_FILE = "kernel/feature/selinux_hide.c"
+# The 07b2a144 SUSFS enable patch was synced to KernelSU a142d896.
+# KernelSU a3958a6a (32786) subsequently changed the SELinux callback
+# implementation and original-type metadata preimage. SUSFS already replaces
+# those paths with its own in-tree implementation; the verified replacement
+# sections have exactly the same postimage blobs as the original sections.
+# Match each section and its current source independently, so a future
+# upstream fix for one file is preserved. Never patch unknown source drift.
+SELINUX_SYNC_COMPAT = {
+    STATUS_FILE: (
+        "c5f3599308ed568890503045fda52fee60572538e946e50a134cccfbb9954d77",
+        "1cd5931ee3d6ee87e92483ba07f623687941486e295d87c2baab1effbeeec453",
+    ),
+    "kernel/selinux/rules.c": (
+        "4e1e2f8c6aeb1d6e3c8625c1af567674ff495c0de7a7392628b38861d343a20c",
+        "3700f963d961d24ca941778fefc8e6014b38ea619e250d3c3d3aea844a437a9b",
+    ),
+}
+SELINUX_SYNC_PATCH = (
+    Path(__file__).resolve().parent.parent / "patches" / "susfs-ksu"
+    / "compat-a3958a6a-07b2a144.patch"
+)
+SELINUX_SYNC_PATCH_SHA256 = "5b217432ea293c6aa69f281288f418ca3be27e1971248e260b434cdbfb4e661b"
+
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)\n")
 OLD_STATUS_OPEN = """static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
@@ -100,6 +124,46 @@ def adapt_status_open_lock(patch):
     return "".join(result) if changed == 1 else None
 
 
+def patch_sections(patch):
+    """Split Git file sections without changing any bytes or line endings."""
+    return re.split(r"(?=^diff --git )", patch, flags=re.M)
+
+
+def file_section_matches(section, path):
+    return section.startswith(f"diff --git a/{path} b/{path}\n")
+
+
+def adapt_selinux_sync(root, patch):
+    """Substitute only reviewed sections whose exact preimages are present."""
+    sections = patch_sections(patch)
+    matched = {}
+    for path, (section_sha256, source_sha256) in SELINUX_SYNC_COMPAT.items():
+        indices = [i for i, section in enumerate(sections)
+                   if file_section_matches(section, path)]
+        source = root / path
+        if len(indices) != 1 or not source.is_file():
+            continue
+        index = indices[0]
+        if hashlib.sha256(sections[index].encode("utf-8")).hexdigest() != section_sha256:
+            continue
+        if hashlib.sha256(source.read_bytes()).hexdigest() != source_sha256:
+            continue
+        matched[path] = index
+    if not matched:
+        return None
+
+    replacement = SELINUX_SYNC_PATCH.read_bytes()
+    if hashlib.sha256(replacement).hexdigest() != SELINUX_SYNC_PATCH_SHA256:
+        raise RuntimeError("SELinux sync compatibility patch checksum mismatch")
+    replacements = patch_sections(replacement.decode("utf-8"))
+    for path, index in matched.items():
+        matches = [section for section in replacements if file_section_matches(section, path)]
+        if len(matches) != 1:
+            raise RuntimeError(f"missing or duplicate SELinux compatibility section: {path}")
+        sections[index] = matches[0]
+    return "".join(sections)
+
+
 def run_patch(root, patch, *, dry_run=True, reverse=False):
     # GNU patch --batch can silently switch directions *per file*, even with
     # --reverse. A mixed partially applied tree can then pass its reverse test.
@@ -129,7 +193,7 @@ def run_patch(root, patch, *, dry_run=True, reverse=False):
     return result
 
 
-def apply_enable(root, upstream, vendored):
+def apply_enable(root, upstream, vendored, *, report=None):
     root = Path(root).resolve()
     if not (root / STATUS_FILE).is_file():
         raise RuntimeError(f"missing KernelSU source: {root / STATUS_FILE}")
@@ -140,29 +204,34 @@ def apply_enable(root, upstream, vendored):
     if Path(vendored).is_file():
         candidates.append((str(vendored), Path(vendored).read_text(encoding="utf-8")))
     failures = []
-    # Prefer the selected upstream, including its known lock adaptation, over
-    # an older vendored patch. Probe the entire patch before touching the tree.
-    # Only a checkout containing the exact #4128 wrapper can need the adapter.
-    # For an already fully patched checkout, the original patch's postimage is
-    # identical, so its strict reverse check is sufficient.
+    # Prefer an unchanged upstream first, then known compatibility adapters,
+    # then the vendored fallback. Always validate the *entire* patch in one
+    # direction before changing the checkout.
     source = (root / STATUS_FILE).read_text(encoding="utf-8")
-    attempts = (False, True) if source.count(FIXED_STATUS_OPEN) == 1 else (False,)
     for name, original in candidates:
-        for compatible in attempts:
-            patch = adapt_status_open_lock(original) if compatible else original
+        attempts = [(None, lambda: original)]
+        if source.count(FIXED_STATUS_OPEN) == 1:
+            attempts.append(("KernelSU #4128 status-open lock",
+                             lambda: adapt_status_open_lock(original)))
+        attempts.append(("KernelSU a3958a6a / SUSFS 07b2a144 SELinux sync",
+                         lambda: adapt_selinux_sync(root, original)))
+        for compatibility, get_patch in attempts:
+            patch = get_patch()
             if patch is None:
                 continue
             check = run_patch(root, patch)
             if check.returncode:
-                if not compatible and run_patch(root, patch, reverse=True).returncode == 0:
+                if compatibility is None and run_patch(root, patch, reverse=True).returncode == 0:
                     return False
-                failures.append(f"{name} (lock compatibility={compatible}):\n"
+                failures.append(f"{name} (compatibility={compatibility or 'none'}):\n"
                                 f"{check.stdout}{check.stderr}")
                 continue
             applied = run_patch(root, patch, dry_run=False)
             if applied.returncode or next(root.rglob("*.rej"), None):
                 raise RuntimeError(f"SUSFS enable patch failed:\n{applied.stdout}{applied.stderr}")
-            return compatible
+            if compatibility and report:
+                report(f"[*] Applied SUSFS enable patch with {compatibility} compatibility")
+            return compatibility is not None
     raise RuntimeError("no SUSFS enable patch applies cleanly; checkout unchanged\n"
                        + "\n".join(failures))
 
@@ -171,11 +240,9 @@ def main():
     if len(sys.argv) != 4:
         sys.exit("usage: apply_susfs_ksu_enable.py <KernelSU> <upstream.patch> <vendored.patch>")
     try:
-        compatible = apply_enable(*map(Path, sys.argv[1:]))
+        apply_enable(*map(Path, sys.argv[1:]), report=print)
     except (OSError, RuntimeError) as error:
         sys.exit(f"ERROR: {error}")
-    if compatible:
-        print("[*] Applied SUSFS enable patch with KernelSU #4128 status-open lock compatibility")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Regression tests for conditional SUSFS / KernelSU #4128 compatibility."""
+"""Regression tests for conditional SUSFS / KernelSU compatibility."""
 
 import difflib
+import hashlib
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from apply_susfs_ksu_enable import (
     FIXED_STATUS_OPEN, OLD_STATUS_OPEN, STATUS_FILE,
+    SELINUX_SYNC_PATCH, SELINUX_SYNC_PATCH_SHA256,
     adapt_status_open_lock, apply_enable,
 )
 
@@ -212,6 +214,132 @@ class EnableCompatTest(unittest.TestCase):
         self.source.write_text(old.replace(OLD_STATUS_OPEN, FIXED_STATUS_OPEN))
         self.assertTrue(self.apply())
         self.assertEqual(self.source.read_text(), new)
+
+
+class SelinuxSyncCompatTest(unittest.TestCase):
+    RULES = "kernel/selinux/rules.c"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        folder = Path(self.tmp.name)
+        self.root = folder / "ksu"
+        self.upstream = folder / "upstream.patch"
+        self.vendored = folder / "vendored.patch"
+        self.compat = folder / "compat.patch"
+        self.before = {
+            STATUS_FILE: "int status_current;\n",
+            self.RULES: "int rules_current;\n",
+        }
+        self.old = {path: data.replace("_current", "_old") for path, data in self.before.items()}
+        self.after = {path: data.replace("_current", "_patched") for path, data in self.before.items()}
+        self.original = {path: make_patch(self.old[path], self.after[path], path)
+                         for path in self.before}
+        self.replacement = {path: make_patch(self.before[path], self.after[path], path)
+                            for path in self.before}
+        for path, data in self.before.items():
+            source = self.root / path
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(data)
+        self.upstream.write_text("".join(self.original.values()))
+        self.compat.write_text("".join(self.replacement.values()))
+        signatures = {
+            path: (self.digest(self.original[path]), self.digest(data))
+            for path, data in self.before.items()
+        }
+        patcher = mock.patch.multiple(
+            "apply_susfs_ksu_enable",
+            SELINUX_SYNC_COMPAT=signatures,
+            SELINUX_SYNC_PATCH=self.compat,
+            SELINUX_SYNC_PATCH_SHA256=self.digest(self.compat.read_text()),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def digest(value):
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    def snapshot(self):
+        return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+
+    def apply(self, **kwargs):
+        return apply_enable(self.root, self.upstream, self.vendored, **kwargs)
+
+    def test_both_sections_and_already_applied(self):
+        original = self.upstream.read_bytes()
+        reports = []
+        self.assertTrue(self.apply(report=reports.append))
+        self.assertEqual(len(reports), 1)
+        self.assertIn("a3958a6a", reports[0])
+        self.assertEqual(self.upstream.read_bytes(), original)
+        for path, value in self.after.items():
+            self.assertEqual((self.root / path).read_text(), value)
+        before = self.snapshot()
+        self.assertFalse(self.apply(report=reports.append))
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_clean_upstream_never_reads_adapter(self):
+        self.upstream.write_text("".join(self.replacement.values()))
+        with mock.patch("apply_susfs_ksu_enable.adapt_selinux_sync",
+                        side_effect=AssertionError("compatibility invoked")):
+            self.assertFalse(self.apply())
+
+    def test_compatible_upstream_wins_over_vendored(self):
+        self.vendored.write_text("".join(
+            make_patch(self.before[path], value + "int fallback;\n", path)
+            for path, value in self.after.items()))
+        self.assertTrue(self.apply())
+        for path, value in self.after.items():
+            self.assertEqual((self.root / path).read_text(), value)
+
+    def test_partial_upstream_fix_is_preserved(self):
+        updated = self.after[STATUS_FILE] + "int upstream_fix;\n"
+        self.upstream.write_text(make_patch(self.before[STATUS_FILE], updated, STATUS_FILE)
+                                 + self.original[self.RULES])
+        self.assertTrue(self.apply())
+        self.assertEqual((self.root / STATUS_FILE).read_text(), updated)
+        self.assertEqual((self.root / self.RULES).read_text(), self.after[self.RULES])
+
+    def test_unknown_source_refuses_whole_patch(self):
+        (self.root / self.RULES).write_text("int unknown;\n")
+        before = self.snapshot()
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_unknown_patch_section_refuses_whole_patch(self):
+        self.upstream.write_text(self.original[STATUS_FILE]
+                                 + self.original[self.RULES].replace("_patched", "_other"))
+        before = self.snapshot()
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_later_unrelated_conflict_refuses_all_writes(self):
+        other = self.root / "kernel/other.c"
+        other.write_text("int actual;\n")
+        self.upstream.write_text(self.upstream.read_text()
+                                 + make_patch("int expected;\n", "int changed;\n", "kernel/other.c"))
+        before = self.snapshot()
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_changed_compatibility_asset_is_rejected(self):
+        self.compat.write_text(self.compat.read_text() + "# corrupted\n")
+        before = self.snapshot()
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            self.apply()
+        self.assertEqual(self.snapshot(), before)
+
+
+class CompatAssetTest(unittest.TestCase):
+    def test_reviewed_patch_asset_checksum(self):
+        self.assertEqual(hashlib.sha256(SELINUX_SYNC_PATCH.read_bytes()).hexdigest(),
+                         SELINUX_SYNC_PATCH_SHA256)
+
 
 
 if __name__ == "__main__":
