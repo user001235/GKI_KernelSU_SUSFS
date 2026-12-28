@@ -1,5 +1,8 @@
 # Adapt the original pinned dependency expansion to Kleaf's external module M=.
-MDIR := $(src)
+# On GKI 6.6 with O=, $(src) can be relative to $(srctree), not to
+# make's working directory. Kbuild was already found through kbuild-dir;
+# anchor dependency metadata and compiler includes to the loaded file.
+MDIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 DEPS := KallRecon
 include $(MDIR)/mk/deps.mk
 
@@ -15,4 +18,4 @@ ccflags-y += -Wno-strict-prototypes
 ccflags-y += -Wno-int-conversion
 ccflags-y += -Wno-gcc-compat
 ccflags-y += -Wno-missing-prototypes
-ccflags-y += $(addprefix -I$(src)/,$(DEPS_INCS_ALL))
+ccflags-y += $(addprefix -I$(MDIR)/,$(DEPS_INCS_ALL))
