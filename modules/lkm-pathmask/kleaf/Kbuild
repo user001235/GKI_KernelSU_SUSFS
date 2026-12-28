@@ -1,0 +1,18 @@
+# Adapt the original pinned dependency expansion to Kleaf's external module M=.
+MDIR := $(src)
+DEPS := KallRecon
+include $(MDIR)/mk/deps.mk
+
+obj-m := pathmask.o procguard.o clockguard.o
+pathmask-y := src/pathmask.o $(DEPS_OBJS_ALL)
+procguard-y := src/procguard.o
+clockguard-y := src/clockguard.o $(DEPS_OBJS_ALL)
+
+ccflags-y += -std=gnu11
+ccflags-y += -Wno-declaration-after-statement
+ccflags-y += -Wno-unused-function
+ccflags-y += -Wno-strict-prototypes
+ccflags-y += -Wno-int-conversion
+ccflags-y += -Wno-gcc-compat
+ccflags-y += -Wno-missing-prototypes
+ccflags-y += $(addprefix -I$(src)/,$(DEPS_INCS_ALL))

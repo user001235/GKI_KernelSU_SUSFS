@@ -1,0 +1,25 @@
+# Kernel module build outputs
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+*.order
+*.symvers
+.tmp_versions/
+
+# Packaged demo artifacts
+out/
+*.zip
+
+# Editor / IDE state
+.vscode/
+
+# Abandoned bpf phase-1 worktree (history preserved at SHA 4e02182)
+/bpf/
+
+# Local cleanup helpers (transient)
+/.lkm-cleanup-*.ps1
+
+# QEMU smoke test work dir (kernel Images, busybox, logs, initramfs)
+tools/qemu-smoke/work/

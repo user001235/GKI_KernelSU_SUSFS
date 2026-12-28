@@ -468,6 +468,7 @@ jobs:
           build_kgsl_shadow_iso: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' && inputs.page_size == '4k' }}
           build_cpuclock_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
           build_hma_prio_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
+          build_lkm_pathmask: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
 
       - name: ABI gate
         # Compares Module.symvers CRCs against the stock ABI of the tree that was
@@ -647,6 +648,45 @@ jobs:
         with:
           name: ${{ steps.extract.outputs.file_name }}-HmaPrioShield
           path: ${{ runner.temp }}/hma-prio-shield/
+          if-no-files-found: error
+
+      - name: Verify and pack LKM-PathMask R3
+        if: steps.kernel-build.outputs.pathmask_ko != ''
+        shell: bash
+        env:
+          PATHMASK_KO: ${{ steps.kernel-build.outputs.pathmask_ko }}
+          PROCGUARD_KO: ${{ steps.kernel-build.outputs.procguard_ko }}
+          CLOCKGUARD_KO: ${{ steps.kernel-build.outputs.clockguard_ko }}
+        run: |
+          set -euo pipefail
+          expected_release="6.6.$SUBLEVEL"
+          kernel_release=$(LC_ALL=C strings AnyKernel3/Image | awk '/^Linux version / && !found {print $3; found = 1}')
+          if [[ "$kernel_release" != "$expected_release" && "$kernel_release" != "$expected_release"[-+]* ]]; then
+            echo "::error::LKM-PathMask expected $expected_release, got $kernel_release"
+            exit 1
+          fi
+          artifact_dir="$RUNNER_TEMP/lkm-pathmask"
+          mkdir -p "$artifact_dir"
+          for ko in "$PATHMASK_KO" "$PROCGUARD_KO" "$CLOCKGUARD_KO"; do
+            test -s "$ko"
+            vermagic=$(modinfo -F vermagic "$ko")
+            if [[ "${vermagic%% *}" != "$kernel_release" ]]; then
+              echo "::error::$ko vermagic '$vermagic' must match '$kernel_release'"
+              exit 1
+            fi
+            echo "$ko vermagic: $vermagic"
+            install -m 0644 "$ko" "$artifact_dir/"
+          done
+          NO_UPDATE_JSON=1 PROCGUARD_KO="$artifact_dir/procguard.ko" CLOCKGUARD_KO="$artifact_dir/clockguard.ko" \
+            sh modules/lkm-pathmask/tools/package_ksu.sh \
+              "$artifact_dir/pathmask.ko" "$artifact_dir/LKM-PathMask-2.9.5-R3-KernelSU.zip"
+
+      - name: Upload LKM-PathMask R3 artifacts
+        if: steps.kernel-build.outputs.pathmask_ko != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.extract.outputs.file_name }}-LKMPathMask-R3
+          path: ${{ runner.temp }}/lkm-pathmask/
           if-no-files-found: error
 
       - name: Write Build-verified only artifact metadata

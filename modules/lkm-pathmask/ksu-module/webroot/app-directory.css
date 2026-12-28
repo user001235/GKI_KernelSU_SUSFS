@@ -1,0 +1,246 @@
+.directoryBar, .directoryIdentity, .directoryActions {
+	display: flex;
+	align-items: center;
+	gap: var(--space-3);
+}
+
+.directoryBar { justify-content: space-between; flex-wrap: wrap; }
+.directoryBar[hidden], .directoryPanel[hidden], .directoryBadge[hidden] { display: none; }
+
+.appRow.allowAppRow {
+	margin: 0;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	justify-content: normal;
+	min-height: 4rem;
+	cursor: pointer;
+}
+
+.allowAppRow .pkgName { font: var(--md-sys-typescale-label-large); }
+.allowAppRow input { justify-self: end; }
+#applyRuleModeBtn { justify-self: start; }
+.directoryActions { justify-content: flex-end; flex-wrap: wrap; }
+.directoryIdentity { align-items: flex-start; }
+.directoryPanel { display: grid; gap: var(--space-2); min-width: 0; }
+.directoryPanel .hint, .directorySwitch { margin: 0; }
+.directoryNotice { margin: 0; }
+.directoryPanel [hidden] { display: none; }
+.directoryInfo { display: grid; gap: var(--space-1); min-width: 0; text-align: start; }
+.directoryInfo .hint { margin: 0; }
+.directoryInfo strong { font: var(--md-sys-typescale-label-large); }
+
+.directoryList, .directoryPathList {
+	list-style: none;
+	padding: 0;
+	margin: 0;
+	min-width: 0;
+}
+
+.directoryList {
+	border: 1px solid var(--md-sys-color-outline-variant);
+	border-radius: var(--md-sys-shape-corner-medium);
+	background: var(--md-sys-color-surface-container-low);
+}
+
+.directoryList li + li { border-top: 1px solid var(--md-sys-color-outline-variant); }
+
+button.directoryRow {
+	display: grid;
+	width: 100%;
+	min-height: 4.5rem;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	gap: var(--space-3);
+	align-items: center;
+	padding: var(--space-3);
+	border: 0;
+	border-radius: var(--md-sys-shape-corner-medium);
+	color: var(--md-sys-color-on-surface);
+}
+
+.directoryRow:focus-visible { outline-offset: -3px; }
+.directoryMeta { display: grid; justify-items: end; gap: var(--space-1); max-width: 7rem; }
+.directoryBadge {
+	width: fit-content;
+	padding: var(--space-1) var(--space-2);
+	border-radius: var(--md-sys-shape-corner-full);
+	background: var(--md-sys-color-secondary-container);
+	color: var(--md-sys-color-on-secondary-container);
+	font: var(--md-sys-typescale-label-medium);
+	text-align: center;
+}
+
+.directoryIcon {
+	position: relative;
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: 2.5rem;
+	height: 2.5rem;
+	border-radius: var(--md-sys-shape-corner-medium);
+	background: var(--md-sys-color-primary-container);
+	color: var(--md-sys-color-on-primary-container);
+}
+.directoryIconLarge { width: 3.5rem; height: 3.5rem; }
+.directoryIcon svg { width: 1.25rem; height: 1.25rem; }
+.directoryIcon img { position: absolute; inset: 4px; width: calc(100% - 8px); height: calc(100% - 8px); object-fit: contain; opacity: 0; }
+.directoryIcon img.loaded { opacity: 1; }
+
+.directoryPathList { display: grid; gap: var(--space-2); }
+.directoryPathList:empty { display: none; }
+.directoryPathList li {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	align-items: center;
+	padding: 0 var(--space-2) 0 var(--space-3);
+	border-radius: var(--md-sys-shape-corner-small);
+	background: var(--md-sys-color-surface-container-low);
+}
+.directoryPathList code { overflow-wrap: anywhere; font: .875rem / 1.4 var(--font-mono); }
+.directoryPathEntry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
+.directoryError { color: var(--md-sys-color-error); }
+.dangerText { color: var(--md-sys-color-error); }
+#draftPathInput, #batchPathInput, #manualUidInput, #batchExtraUidsInput { font: .875rem / 1.4 var(--font-mono); }
+#draftPathInput[aria-invalid="true"], #batchPathInput[aria-invalid="true"], #manualUidInput[aria-invalid="true"] { border-color: var(--md-sys-color-error); }
+#draftPathError[hidden], #batchPathError[hidden], #manualUidError[hidden] { display: none; }
+
+.batchChips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--space-2);
+}
+
+.batchChip {
+	display: inline-flex;
+	align-items: center;
+	max-width: 100%;
+	padding: var(--space-1) var(--space-3);
+	border: 1px solid var(--md-sys-color-outline-variant);
+	border-radius: var(--md-sys-shape-corner-full);
+	background: var(--md-sys-color-surface-container-low);
+	color: var(--md-sys-color-on-surface);
+	font: .8125rem / 1.3 var(--font-mono);
+	overflow-wrap: anywhere;
+	text-align: start;
+	cursor: pointer;
+}
+
+.batchChip[aria-pressed="true"] {
+	border-color: var(--md-sys-color-primary);
+	background: var(--md-sys-color-primary-container);
+	color: var(--md-sys-color-on-primary-container);
+}
+
+label.batchTargetRow {
+	display: grid;
+	width: 100%;
+	min-height: 4rem;
+	grid-template-columns: auto minmax(0, 1fr) auto;
+	gap: var(--space-3);
+	align-items: center;
+	padding: var(--space-3);
+	cursor: pointer;
+	color: var(--md-sys-color-on-surface);
+}
+
+label.batchTargetRow input[type="checkbox"] {
+	width: 1.15rem;
+	height: 1.15rem;
+	margin: 0;
+}
+
+#blacklistUidPanel summary {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+}
+
+#blacklistUidPanel > .directoryPanel {
+	margin-top: var(--space-3);
+}
+
+.segmented.segmentedTwo {
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.batchTargetToolbar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: var(--space-1) var(--space-2);
+}
+
+.batchTargetToolbar .inlineControls {
+	gap: var(--space-1);
+	margin-left: auto;
+}
+
+.batchTargetToolbar .textButton {
+	padding: var(--space-1) var(--space-2);
+	min-height: 2.25rem;
+}
+
+.directoryTitleWrap {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--space-2);
+}
+
+.directoryPendingBanner {
+	margin: 0;
+	padding: var(--space-2) var(--space-3);
+	border-radius: var(--md-sys-shape-corner-medium);
+	background: var(--status-warning-container);
+	color: var(--status-on-warning-container);
+}
+
+.directoryPathList li {
+	gap: var(--space-2);
+	padding-block: var(--space-2);
+}
+
+.directoryPathRowMain {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--space-1) var(--space-2);
+	min-width: 0;
+}
+
+.pathProbeBadge {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px var(--space-2);
+	border-radius: var(--md-sys-shape-corner-full);
+	font: var(--md-sys-typescale-label-medium);
+	background: var(--md-sys-color-surface-container-highest);
+	color: var(--md-sys-color-on-surface-variant);
+}
+
+.pathProbeBadge.ok {
+	background: var(--status-success-container);
+	color: var(--status-on-success-container);
+}
+
+.pathProbeBadge.miss {
+	background: var(--md-sys-color-error-container);
+	color: var(--md-sys-color-on-error-container);
+}
+
+.pathProbeBadge.glob {
+	background: var(--md-sys-color-secondary-container);
+	color: var(--md-sys-color-on-secondary-container);
+}
+
+/* Destructive confirm action and manual UID rows staged for removal. */
+.dangerFill {
+	--button-bg: var(--md-sys-color-error-container);
+	--button-fg: var(--md-sys-color-on-error-container);
+}
+.directoryRow.pendingRemoval .directoryInfo strong { text-decoration: line-through; }
+.directoryRow.pendingRemoval .directoryInfo,
+.directoryRow.pendingRemoval .directoryIcon { opacity: .6; }
+.directoryRow.pendingRemoval .directoryBadge {
+	background: var(--md-sys-color-error-container);
+	color: var(--md-sys-color-on-error-container);
+}

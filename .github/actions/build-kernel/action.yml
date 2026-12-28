@@ -25,6 +25,10 @@ inputs:
     description: 'Also build the HMA Priority UID Shield external module with Kleaf'
     required: false
     default: 'false'
+  build_lkm_pathmask:
+    description: 'Also build the LKM-PathMask R3 external modules with Kleaf'
+    required: false
+    default: 'false'
   allow_version_mismatch:
     description: 'Whether to force-load version-mismatched modules'
     required: false
@@ -43,6 +47,15 @@ outputs:
   hma_prio_shield_ko:
     description: 'Absolute path of the HMA Priority UID Shield module when built'
     value: ${{ steps.kleaf.outputs.hma_prio_shield_ko }}
+  pathmask_ko:
+    description: 'Absolute path of the PathMask module when built'
+    value: ${{ steps.kleaf.outputs.pathmask_ko }}
+  procguard_ko:
+    description: 'Absolute path of the ProcGuard module when built'
+    value: ${{ steps.kleaf.outputs.procguard_ko }}
+  clockguard_ko:
+    description: 'Absolute path of the ClockGuard module when built'
+    value: ${{ steps.kleaf.outputs.clockguard_ko }}
 runs:
   using: composite
   steps:
@@ -111,6 +124,7 @@ runs:
         BUILD_KGSL_SHADOW_ISO: ${{ inputs.build_kgsl_shadow_iso }}
         BUILD_CPUCLOCK_SHIELD: ${{ inputs.build_cpuclock_shield }}
         BUILD_HMA_PRIO_SHIELD: ${{ inputs.build_hma_prio_shield }}
+        BUILD_LKM_PATHMASK: ${{ inputs.build_lkm_pathmask }}
       run: |
         set -euo pipefail
         # Kleaf evaluates build.config.gki.aarch64 in its own environment, so the
@@ -154,6 +168,13 @@ runs:
           cp -r "$GITHUB_WORKSPACE/modules/hma-prio-shield/src/." hma_prio_shield/
           TARGETS+=(//hma_prio_shield:hma_prio_shield_lkm)
         fi
+        if [ "$BUILD_LKM_PATHMASK" = "true" ]; then
+          mkdir -p lkm_pathmask
+          cp -r "$GITHUB_WORKSPACE/modules/lkm-pathmask/kernel/." lkm_pathmask/
+          sh lkm_pathmask/scripts/fetch-deps.sh
+          cp "$GITHUB_WORKSPACE/modules/lkm-pathmask/kleaf/"{BUILD.bazel,Kbuild,Makefile} lkm_pathmask/
+          TARGETS+=(//lkm_pathmask:pathmask_lkm)
+        fi
         tools/bazel build \
           --config=fast \
           "${PAGE_SIZE_FLAGS[@]}" \
@@ -191,6 +212,16 @@ runs:
             exit 1
           fi
           echo "hma_prio_shield_ko=$ko" >> "$GITHUB_OUTPUT"
+        fi
+        if [ "$BUILD_LKM_PATHMASK" = "true" ]; then
+          for mod in pathmask procguard clockguard; do
+            ko="$PWD/bazel-bin/lkm_pathmask/pathmask_lkm/$mod.ko"
+            if [ ! -s "$ko" ]; then
+              echo "::error::Kleaf did not produce $ko"
+              exit 1
+            fi
+            echo "${mod}_ko=$ko" >> "$GITHUB_OUTPUT"
+          done
         fi
     - name: 'Verify Page Size in Generated .config'
       shell: bash

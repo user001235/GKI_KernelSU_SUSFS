@@ -1,0 +1,16 @@
+load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+
+kernel_module(
+    name = "pathmask_lkm",
+    srcs = [
+        "Kbuild",
+        "Makefile",
+        "mk/deps.mk",
+        "deps/KallRecon/deps.mk",
+    ] + glob([
+        "src/**",
+        "deps/KallRecon/lib/**",
+    ]),
+    outs = ["pathmask.ko", "procguard.ko", "clockguard.ko"],
+    kernel_build = "//common:kernel_aarch64",
+)
