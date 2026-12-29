@@ -8,9 +8,15 @@ LOG="$MODDIR/sync.log"
 PIDFILE="/dev/.hma_prio_sync.pid"
 
 is_sync_pid() {
-    [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && \
-        $BB tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | $BB grep -q 'hma_prio_sync'
+    case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    [ "/proc/$1/exe" -ef "$MODDIR/bin/hma_prio_sync" ] || return 1
+    "$BB" tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null | "$BB" grep -qx -- '--daemon'
 }
+
+if [ -e "$MODDIR/disable" ] || [ -e "$MODDIR/remove" ]; then
+    echo "模块已禁用或待移除，停止操作"
+    exit 1
+fi
 
 if [ ! -f "$SYNC_BIN" ]; then
     echo "错误：未找到同步程序 $SYNC_BIN"
@@ -22,7 +28,7 @@ if [ ! -x "$SYNC_BIN" ]; then
     exit 1
 fi
 
-ISOLATED_UNION=0
+ISOLATED_UNION=1
 [ -f "$CONF" ] && . "$CONF"
 EXTRA_FLAG=""
 [ "$ISOLATED_UNION" = "1" ] && EXTRA_FLAG="--isolated-union"
@@ -47,7 +53,7 @@ if is_sync_pid "$PID"; then
     fi
 else
     $BB rm -f "$PIDFILE"
-    $BB setsid "$SYNC_BIN" $EXTRA_FLAG --daemon </dev/null >>"$LOG" 2>&1 &
+    HMA_ISOLATED_UNION="$ISOLATED_UNION" $BB setsid "$SYNC_BIN" $EXTRA_FLAG --daemon </dev/null >>"$LOG" 2>&1 &
     NEW_PID="$!"
     echo "$NEW_PID" > "$PIDFILE"
     $BB sleep 1

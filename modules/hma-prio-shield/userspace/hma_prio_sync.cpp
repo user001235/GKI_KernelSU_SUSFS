@@ -153,6 +153,12 @@ bool atomicWriteFile(const std::string& path, const std::string& content) {
             unlink(tmp.c_str());
             return false;
         }
+        if (n == 0) {
+            close(fd);
+            unlink(tmp.c_str());
+            errno = EIO;
+            return false;
+        }
         p += n;
         left -= size_t(n);
     }
@@ -297,6 +303,8 @@ struct KernelStatus {
     uint64_t hitGet = 0;
     uint64_t hitSet = 0;
     uint64_t hitIo = 0;
+    bool missedAvailable = false;
+    uint32_t missed[4]{};
     std::string generation;
 };
 
@@ -346,22 +354,29 @@ class GenlClient {
 
         MsgBuf rx{};
         for (;;) {
-            ssize_t n = recv(sock_, rx.data, sizeof(rx.data), 0);
+            sockaddr_nl peer{};
+            socklen_t peerLen = sizeof(peer);
+            ssize_t n = recvfrom(sock_, rx.data, sizeof(rx.data), MSG_TRUNC,
+                                 reinterpret_cast<sockaddr*>(&peer), &peerLen);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 return false;
             }
-            if (n == 0) return false;
+            if (n == 0 || size_t(n) > sizeof(rx.data) || peerLen != sizeof(peer) ||
+                peer.nl_family != AF_NETLINK || peer.nl_pid != 0) return false;
             for (auto* h = reinterpret_cast<nlmsghdr*>(rx.data);
-                 NLMSG_OK(h, size_t(n)); h = NLMSG_NEXT(h, n)) {
+                 n >= ssize_t(NLMSG_HDRLEN) && NLMSG_OK(h, size_t(n)); h = NLMSG_NEXT(h, n)) {
                 if (h->nlmsg_seq != reqSeq) continue;
                 if (h->nlmsg_type == NLMSG_ERROR) {
+                    if (h->nlmsg_len < NLMSG_LENGTH(sizeof(nlmsgerr))) return false;
                     auto* err = reinterpret_cast<nlmsgerr*>(NLMSG_DATA(h));
                     if (err->error == 0) return replyOut == nullptr;
+                    if (err->error < -4095 || err->error > 0) return false;
                     errno = -err->error;
                     return false;
                 }
                 if (replyOut) {
+                    if (h->nlmsg_type != nlType || h->nlmsg_len < NLMSG_HDRLEN + GENL_HDRLEN) return false;
                     memcpy(replyOut->data, h, h->nlmsg_len);
                     replyOut->len = h->nlmsg_len;
                     return true;
@@ -389,12 +404,12 @@ class GenlClient {
         size_t off = NLMSG_HDRLEN + GENL_HDRLEN;
         while (off + NLA_HDRLEN <= msg.len) {
             const auto* nla = reinterpret_cast<const nlattr*>(msg.data + off);
-            if (nla->nla_len < NLA_HDRLEN || off + nla->nla_len > msg.len) break;
+            if (nla->nla_len < NLA_HDRLEN || off + nla->nla_len > msg.len) return false;
             const uint16_t t = nla->nla_type & NLA_TYPE_MASK;
             if (t <= HMA_PRIO_ATTR_MAX) out[t] = nla;
             off += NLA_ALIGN(nla->nla_len);
         }
-        return true;
+        return off == msg.len;
     }
 
 public:
@@ -454,7 +469,8 @@ public:
             return false;
 
         std::array<const nlattr*, HMA_PRIO_ATTR_MAX + 1> attrs{};
-        if (!parseAttrs(reply, attrs) || !attrs[HMA_PRIO_ATTR_TX_ID]) return false;
+        if (!parseAttrs(reply, attrs) || !attrs[HMA_PRIO_ATTR_TX_ID] ||
+            attrs[HMA_PRIO_ATTR_TX_ID]->nla_len != NLA_HDRLEN + sizeof(uint32_t)) return false;
         uint32_t txId = 0;
         memcpy(&txId, reinterpret_cast<const uint8_t*>(attrs[HMA_PRIO_ATTR_TX_ID]) + NLA_HDRLEN, sizeof(txId));
 
@@ -516,9 +532,17 @@ public:
         out.hitGet = getU64(HMA_PRIO_ATTR_HIT_GETPRIO);
         out.hitSet = getU64(HMA_PRIO_ATTR_HIT_SETPRIO);
         out.hitIo = getU64(HMA_PRIO_ATTR_HIT_IOPRIO);
+        const auto* misses = a[HMA_PRIO_ATTR_MISSED];
+        out.missedAvailable = misses && misses->nla_len == NLA_HDRLEN + sizeof(out.missed);
+        if (out.missedAvailable)
+            memcpy(out.missed, reinterpret_cast<const uint8_t*>(misses) + NLA_HDRLEN, sizeof(out.missed));
         out.generation.clear();
-        if (a[HMA_PRIO_ATTR_GEN_STR] && a[HMA_PRIO_ATTR_GEN_STR]->nla_len > NLA_HDRLEN)
-            out.generation = reinterpret_cast<const char*>(a[HMA_PRIO_ATTR_GEN_STR]) + NLA_HDRLEN;
+        if (const auto* attr = a[HMA_PRIO_ATTR_GEN_STR]) {
+            const auto* gen = reinterpret_cast<const char*>(attr) + NLA_HDRLEN;
+            const size_t len = attr->nla_len - NLA_HDRLEN;
+            if (!len || gen[len - 1] != 0 || memchr(gen, 0, len - 1)) return false;
+            out.generation.assign(gen, len - 1);
+        }
         return true;
     }
 
@@ -535,6 +559,11 @@ public:
                (st.hooksMask & HMA_HOOK_SETPRIO) ? 1 : 0,
                (st.hooksMask & HMA_HOOK_IOPRIO_GET) ? 1 : 0,
                (st.hooksMask & HMA_HOOK_IOPRIO_SET) ? 1 : 0);
+        if (st.missedAvailable)
+            printf("  nmissed      : getprio=%u setprio=%u ioprio_get=%u ioprio_set=%u\n",
+                   st.missed[0], st.missed[1], st.missed[2], st.missed[3]);
+        else
+            printf("  nmissed      : unavailable\n");
         printf("  callers      : %u / %u\n", st.callerCount, st.maxCallers);
         printf("  hidden_pairs : %llu\n", (unsigned long long)st.hiddenPairs);
         printf("  hits         : getprio=%llu setprio=%llu ioprio=%llu\n",
@@ -886,14 +915,16 @@ int runDaemon(uint8_t isolatedMode) {
 } // namespace
 
 int main(int argc, char** argv) {
-    uint8_t isolatedMode = HMA_ISOLATED_OFF;
+    uint8_t isolatedMode = HMA_ISOLATED_UNION;
     if (const char* env = getenv("HMA_ISOLATED_UNION")) {
-        if (strcmp(env, "1") == 0) isolatedMode = HMA_ISOLATED_UNION;
+        if (strcmp(env, "0") == 0) isolatedMode = HMA_ISOLATED_OFF;
+        else if (strcmp(env, "1") == 0) isolatedMode = HMA_ISOLATED_UNION;
     }
 
     std::string mode = "--once";
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--isolated-union") == 0) isolatedMode = HMA_ISOLATED_UNION;
+        else if (strcmp(argv[i], "--no-isolated-union") == 0) isolatedMode = HMA_ISOLATED_OFF;
         else mode = argv[i];
     }
 
@@ -918,6 +949,6 @@ int main(int argc, char** argv) {
         return syncOnce(nl, lastGen, isolatedMode, &onceLease) == 0 ? 0 : 1;
     }
 
-    fprintf(stderr, "Usage: %s [--isolated-union] [--once | --daemon | status | clear]\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--isolated-union | --no-isolated-union] [--once | --daemon | status | clear]\n", argv[0]);
     return 1;
 }

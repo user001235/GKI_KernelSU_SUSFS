@@ -614,11 +614,20 @@ jobs:
           path: ${{ runner.temp }}/cpuclock-shield/
           if-no-files-found: error
 
+      - name: Setup NDK for HMA Priority UID Shield
+        if: steps.kernel-build.outputs.hma_prio_shield_ko != ''
+        id: hma-ndk
+        uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
       - name: Verify and pack HMA Priority UID Shield
         if: steps.kernel-build.outputs.hma_prio_shield_ko != ''
         shell: bash
         env:
           HMA_PRIO_SHIELD_KO: ${{ steps.kernel-build.outputs.hma_prio_shield_ko }}
+          ANDROID_NDK_HOME: ${{ steps.hma-ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
           expected_release="6.6.$SUBLEVEL"
@@ -636,11 +645,13 @@ jobs:
           trap 'rm -rf "$stage"' EXIT
           mkdir -p "$artifact_dir"
           install -m 0644 "$HMA_PRIO_SHIELD_KO" "$artifact_dir/hma_prio_shield.ko"
+          python3 modules/hma-prio-shield/userspace/build.py
+          test -s modules/hma-prio-shield/ksu_module/bin/hma_prio_sync
           cp -r modules/hma-prio-shield/ksu_module/. "$stage/"
           install -Dm 0644 "$artifact_dir/hma_prio_shield.ko" "$stage/hma_prio_shield.ko"
           chmod 0755 "$stage"/*.sh "$stage/bin/hma_prio_sync"
           chmod 0644 "$stage/module.prop" "$stage/config.conf"
-          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.13.zip" .)
+          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.16.zip" .)
 
       - name: Upload HMA Priority UID Shield artifacts
         if: steps.kernel-build.outputs.hma_prio_shield_ko != ''

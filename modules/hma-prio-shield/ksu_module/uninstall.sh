@@ -4,8 +4,9 @@ BB="/data/adb/ksu/bin/busybox"
 PIDFILE="/dev/.hma_prio_sync.pid"
 
 is_sync_pid() {
-    [ -n "$1" ] && [ -r "/proc/$1/cmdline" ] && \
-        $BB tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | $BB grep -q 'hma_prio_sync'
+    case "$1" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    [ "/proc/$1/exe" -ef "$MODDIR/bin/hma_prio_sync" ] || return 1
+    "$BB" tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null | "$BB" grep -qx -- '--daemon'
 }
 
 if [ -f "$PIDFILE" ]; then

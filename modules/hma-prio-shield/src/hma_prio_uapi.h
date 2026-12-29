@@ -32,8 +32,8 @@
 #define HMA_HOOKS_ALL           (HMA_HOOK_GETPRIO | HMA_HOOK_SETPRIO | HMA_HOOK_IOPRIO_GET | HMA_HOOK_IOPRIO_SET)
 
 /* Isolated process (90000..99999) handling mode */
-#define HMA_ISOLATED_OFF        0U /* Default: do not apply union bitmap to isolated processes */
-#define HMA_ISOLATED_UNION      1U /* Opt-in: apply per-user HMA hidden-target union bitmap */
+#define HMA_ISOLATED_OFF        0U /* Opt-out: do not apply union bitmap to isolated processes */
+#define HMA_ISOLATED_UNION      1U /* Default: apply per-user HMA hidden-target union bitmap */
 
 enum hma_prio_cmd {
 	HMA_PRIO_CMD_UNSPEC = 0,
@@ -49,7 +49,7 @@ enum hma_prio_cmd {
 enum hma_prio_attr {
 	HMA_PRIO_ATTR_UNSPEC = 0,
 	HMA_PRIO_ATTR_TX_ID,         /* u32: transaction ID */
-	HMA_PRIO_ATTR_EXPECTED_ROWS, /* u32: expected caller count for pre-alloc */
+	HMA_PRIO_ATTR_EXPECTED_ROWS, /* u32: required exact unique caller count */
 	HMA_PRIO_ATTR_ROWS_BLOB,     /* binary: N * HMA_ROW_WIRE_BYTES */
 	HMA_PRIO_ATTR_GEN_STR,       /* string: HMA generation tag (e.g. g123_456) */
 	HMA_PRIO_ATTR_ENABLED,       /* u8: 1 if active policy loaded */
@@ -61,6 +61,7 @@ enum hma_prio_attr {
 	HMA_PRIO_ATTR_HIT_SETPRIO,   /* u64: intercepted setpriority count */
 	HMA_PRIO_ATTR_HIT_IOPRIO,    /* u64: intercepted ioprio_get/set count */
 	HMA_PRIO_ATTR_ISOLATED_MODE, /* u8: HMA_ISOLATED_OFF (0) or HMA_ISOLATED_UNION (1) */
+	HMA_PRIO_ATTR_MISSED,        /* four native-endian u32 kretprobe nmissed snapshots */
 	__HMA_PRIO_ATTR_MAX,
 };
 #define HMA_PRIO_ATTR_MAX (__HMA_PRIO_ATTR_MAX - 1)

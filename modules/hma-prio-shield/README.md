@@ -19,7 +19,7 @@ modules/hma-prio-shield/
 │   ├── hma_prio_sync.cpp    # 零依赖 inotify 同步守护进程
 │   └── tests/policy_logic_test.cpp
 └── ksu_module/
-    ├── bin/hma_prio_sync    # 已预编译 ARM64 二进制 (约 370 KiB)
+    ├── bin/hma_prio_sync    # 构建产物，源码包不含此文件
     ├── module.prop
     ├── service.sh
     ├── action.sh
@@ -74,6 +74,11 @@ modules/hma-prio-shield/
   ```
 
 ### 2. `.github/workflows/build.yml`
+382 分支已接入 NDK r27c：在打包步骤前安装工具链，并将安装路径作为
+`ANDROID_NDK_HOME` 传给 `userspace/build.py`。同步程序每次由当前源码重建，
+不再保存或打包仓库中的旧版预编译二进制。构建产物为
+`hma_prio_shield.ko` 和 `hma_prio_shield_ksu_v1.0.16.zip`。
+
 1. 在 `uses: ./.github/actions/build-kernel` 的 `with:` 中增加：
    ```yaml
    build_hma_prio_shield: ${{ inputs.version == 'android15-6.6' && inputs.os_patch_level == 'lts' && inputs.root_flavor == 'kernelsu' }}
@@ -100,11 +105,13 @@ modules/hma-prio-shield/
           trap 'rm -rf "$stage"' EXIT
           mkdir -p "$artifact_dir"
           install -m 0644 "$HMA_PRIO_SHIELD_KO" "$artifact_dir/hma_prio_shield.ko"
+          python3 modules/hma-prio-shield/userspace/build.py
+          test -s modules/hma-prio-shield/ksu_module/bin/hma_prio_sync
           cp -r modules/hma-prio-shield/ksu_module/. "$stage/"
           install -m 0644 "$artifact_dir/hma_prio_shield.ko" "$stage/hma_prio_shield.ko"
           chmod 0755 "$stage"/*.sh "$stage/bin/hma_prio_sync"
           chmod 0644 "$stage/module.prop" "$stage/config.conf"
-          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.13.zip" .)
+          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.16.zip" .)
 
       - name: Upload HMA Priority UID Shield artifacts
         if: steps.kernel-build.outputs.hma_prio_shield_ko != ''

@@ -14,7 +14,9 @@
 #include <linux/cred.h>
 #include <linux/errno.h>
 #include <linux/ioprio.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/workqueue.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -57,6 +59,49 @@ static struct hma_policy_table *g_staging_policy;
 static u32 g_staging_tx_id;
 static u32 g_next_tx_id = 1;
 static DEFINE_MUTEX(g_policy_lock);
+
+/* Only an uncommitted transaction can arm this timer. */
+#define HMA_TX_IDLE (30 * HZ)
+static unsigned long g_staging_deadline;
+static void hma_expire_staging(struct work_struct *work);
+static DECLARE_DELAYED_WORK(g_staging_gc, hma_expire_staging);
+
+static void hma_drop_staging_locked(void)
+{
+	lockdep_assert_held(&g_policy_lock);
+	cancel_delayed_work(&g_staging_gc);
+	hma_policy_free(g_staging_policy);
+	g_staging_policy = NULL;
+	g_staging_tx_id = 0;
+}
+
+static void hma_refresh_staging_locked(void)
+{
+	lockdep_assert_held(&g_policy_lock);
+	g_staging_deadline = jiffies + HMA_TX_IDLE;
+	mod_delayed_work(system_wq, &g_staging_gc, HMA_TX_IDLE);
+}
+
+static int hma_check_staging_locked(u32 tx_id)
+{
+	lockdep_assert_held(&g_policy_lock);
+	if (!g_staging_policy || g_staging_tx_id != tx_id)
+		return -ESTALE;
+	if (time_after_eq(jiffies, g_staging_deadline)) {
+		hma_drop_staging_locked();
+		return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+static void hma_expire_staging(struct work_struct *work)
+{
+	mutex_lock(&g_policy_lock);
+	/* A queued callback may race a newer BEGIN or ADD_ROWS. */
+	if (g_staging_policy && time_after_eq(jiffies, g_staging_deadline))
+		hma_drop_staging_locked();
+	mutex_unlock(&g_policy_lock);
+}
 
 static void hma_policy_rcu_free(struct rcu_head *rcu)
 {
@@ -216,14 +261,16 @@ static int cmd_begin(struct sk_buff *skb, struct genl_info *info)
 {
 	struct sk_buff *reply;
 	void *hdr;
-	u32 expected = HMA_MAX_CALLERS;
+	u32 expected;
 	const char *gen = "";
-	u8 isolated_mode = HMA_ISOLATED_OFF;
+	u8 isolated_mode = HMA_ISOLATED_UNION;
 	struct hma_policy_table *next;
 	u32 tx_id;
+	int rc;
 
-	if (info->attrs[HMA_PRIO_ATTR_EXPECTED_ROWS])
-		expected = nla_get_u32(info->attrs[HMA_PRIO_ATTR_EXPECTED_ROWS]);
+	if (!info->attrs[HMA_PRIO_ATTR_EXPECTED_ROWS])
+		return -EINVAL;
+	expected = nla_get_u32(info->attrs[HMA_PRIO_ATTR_EXPECTED_ROWS]);
 	if (expected == 0 || expected > HMA_MAX_CALLERS)
 		return -EINVAL;
 	if (info->attrs[HMA_PRIO_ATTR_GEN_STR])
@@ -244,24 +291,31 @@ static int cmd_begin(struct sk_buff *skb, struct genl_info *info)
 	if (tx_id == 0)
 		tx_id = g_next_tx_id++;
 	g_staging_tx_id = tx_id;
+	hma_refresh_staging_locked();
 	mutex_unlock(&g_policy_lock);
 
 	reply = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
-	if (!reply)
-		return -ENOMEM;
+	if (!reply) {
+		rc = -ENOMEM;
+		goto abort;
+	}
 	hdr = genlmsg_put_reply(reply, info, &hma_prio_genl_family, 0,
 				HMA_PRIO_CMD_BEGIN);
-	if (!hdr) {
+	if (!hdr || nla_put_u32(reply, HMA_PRIO_ATTR_TX_ID, tx_id)) {
 		nlmsg_free(reply);
-		return -EMSGSIZE;
-	}
-	if (nla_put_u32(reply, HMA_PRIO_ATTR_TX_ID, tx_id)) {
-		genlmsg_cancel(reply, hdr);
-		nlmsg_free(reply);
-		return -EMSGSIZE;
+		rc = -EMSGSIZE;
+		goto abort;
 	}
 	genlmsg_end(reply, hdr);
-	return genlmsg_reply(reply, info);
+	rc = genlmsg_reply(reply, info);
+	if (!rc)
+		return 0;
+abort:
+	mutex_lock(&g_policy_lock);
+	if (g_staging_tx_id == tx_id)
+		hma_drop_staging_locked();
+	mutex_unlock(&g_policy_lock);
+	return rc;
 }
 
 static int cmd_add_rows(struct sk_buff *skb, struct genl_info *info)
@@ -281,9 +335,10 @@ static int cmd_add_rows(struct sk_buff *skb, struct genl_info *info)
 		return -EINVAL;
 
 	mutex_lock(&g_policy_lock);
-	if (!g_staging_policy || g_staging_tx_id != tx_id) {
+	rc = hma_check_staging_locked(tx_id);
+	if (rc) {
 		mutex_unlock(&g_policy_lock);
-		return -ESTALE;
+		return rc;
 	}
 	for (offset = 0; offset < blob_len; offset += HMA_ROW_WIRE_BYTES) {
 		u32 caller_uid;
@@ -294,6 +349,10 @@ static int cmd_add_rows(struct sk_buff *skb, struct genl_info *info)
 		if (rc)
 			break;
 	}
+	if (rc)
+		hma_drop_staging_locked();
+	else
+		hma_refresh_staging_locked();
 	mutex_unlock(&g_policy_lock);
 	return rc;
 }
@@ -302,16 +361,24 @@ static int cmd_commit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct hma_policy_table *old, *next;
 	u32 tx_id;
+	int rc;
 
 	if (!info->attrs[HMA_PRIO_ATTR_TX_ID])
 		return -EINVAL;
 	tx_id = nla_get_u32(info->attrs[HMA_PRIO_ATTR_TX_ID]);
 
 	mutex_lock(&g_policy_lock);
-	if (!g_staging_policy || g_staging_tx_id != tx_id) {
+	rc = hma_check_staging_locked(tx_id);
+	if (rc) {
 		mutex_unlock(&g_policy_lock);
-		return -ESTALE;
+		return rc;
 	}
+	if (g_staging_policy->caller_count != g_staging_policy->capacity) {
+		hma_drop_staging_locked();
+		mutex_unlock(&g_policy_lock);
+		return -EINVAL;
+	}
+	cancel_delayed_work(&g_staging_gc);
 	next = g_staging_policy;
 	hma_policy_finalize(next);
 	g_staging_policy = NULL;
@@ -331,9 +398,7 @@ static int cmd_clear(struct sk_buff *skb, struct genl_info *info)
 	struct hma_policy_table *old;
 
 	mutex_lock(&g_policy_lock);
-	hma_policy_free(g_staging_policy);
-	g_staging_policy = NULL;
-	g_staging_tx_id = 0;
+	hma_drop_staging_locked();
 	old = rcu_dereference_protected(g_active_policy,
 					lockdep_is_held(&g_policy_lock));
 	rcu_assign_pointer(g_active_policy, NULL);
@@ -350,6 +415,12 @@ static int cmd_status(struct sk_buff *skb, struct genl_info *info)
 	void *hdr;
 	u8 enabled = 0, isolated_mode = HMA_ISOLATED_OFF;
 	u32 callers = 0;
+	const u32 missed[] = {
+		READ_ONCE(g_kp_getprio.nmissed),
+		READ_ONCE(g_kp_setprio.nmissed),
+		READ_ONCE(g_kp_ioprio_get.nmissed),
+		READ_ONCE(g_kp_ioprio_set.nmissed),
+	};
 	u64 pairs = 0;
 	u64 hits_get = 0, hits_set = 0, hits_io = 0;
 	char gen[HMA_GEN_STR_MAX] = "";
@@ -397,6 +468,7 @@ static int cmd_status(struct sk_buff *skb, struct genl_info *info)
 	    nla_put_u64_64bit(reply, HMA_PRIO_ATTR_HIT_IOPRIO, hits_io,
 			      HMA_PRIO_ATTR_UNSPEC) ||
 	    nla_put_u8(reply, HMA_PRIO_ATTR_ISOLATED_MODE, isolated_mode) ||
+	    nla_put(reply, HMA_PRIO_ATTR_MISSED, sizeof(missed), missed) ||
 	    nla_put_string(reply, HMA_PRIO_ATTR_GEN_STR, gen)) {
 		genlmsg_cancel(reply, hdr);
 		nlmsg_free(reply);
@@ -448,12 +520,6 @@ static int __init hma_prio_init(void)
 {
 	int rc;
 
-	rc = genl_register_family(&hma_prio_genl_family);
-	if (rc) {
-		pr_err("hma_prio_shield: genl_register_family failed: %d\n", rc);
-		return rc;
-	}
-
 	if (register_kretprobe(&g_kp_getprio) == 0)
 		g_hooks_mask |= HMA_HOOK_GETPRIO;
 	else
@@ -474,15 +540,19 @@ static int __init hma_prio_init(void)
 	else
 		pr_warn("hma_prio_shield: failed to hook __arm64_sys_ioprio_set\n");
 
-	if (!(g_hooks_mask & HMA_HOOK_GETPRIO)) {
+	/* Publish control commands last. A failed init must never queue work. */
+	rc = (g_hooks_mask & HMA_HOOK_GETPRIO) ?
+		genl_register_family(&hma_prio_genl_family) : -ENODEV;
+	if (rc) {
+		if (g_hooks_mask & HMA_HOOK_GETPRIO)
+			unregister_kretprobe(&g_kp_getprio);
 		if (g_hooks_mask & HMA_HOOK_SETPRIO)
 			unregister_kretprobe(&g_kp_setprio);
 		if (g_hooks_mask & HMA_HOOK_IOPRIO_GET)
 			unregister_kretprobe(&g_kp_ioprio_get);
 		if (g_hooks_mask & HMA_HOOK_IOPRIO_SET)
 			unregister_kretprobe(&g_kp_ioprio_set);
-		genl_unregister_family(&hma_prio_genl_family);
-		return -ENODEV;
+		return rc;
 	}
 
 	pr_info("hma_prio_shield: loaded (hooks=0x%x, max_callers=%u)\n",
@@ -495,6 +565,7 @@ static void __exit hma_prio_exit(void)
 	struct hma_policy_table *old;
 
 	genl_unregister_family(&hma_prio_genl_family);
+	cancel_delayed_work_sync(&g_staging_gc);
 
 	if (g_hooks_mask & HMA_HOOK_GETPRIO)
 		unregister_kretprobe(&g_kp_getprio);
@@ -526,4 +597,4 @@ module_exit(hma_prio_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("HMA-OSS Local Kernel Shield");
 MODULE_DESCRIPTION("RCU O(1) HMA-OSS scoped priority UID shield (2048x10000)");
-MODULE_VERSION("1.0.10");
+MODULE_VERSION("1.0.16");
