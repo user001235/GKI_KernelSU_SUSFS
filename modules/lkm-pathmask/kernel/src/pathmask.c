@@ -195,9 +195,10 @@ MODULE_PARM_DESC(hide_isolated, "Also hide from Android isolated-process UIDs (9
  *     syscall_hooks is empty; "1" enables all 7 probes, "0"
  *     disables all 7.
  *
- * `inode_permission`, `vfs_getattr`, and `__arm64_sys_getdents64`
- * remain unconditionally hooked because they are not on a detector-
- * friendly hot path.
+ * `vfs_getattr` and `__arm64_sys_getdents64` remain unconditionally
+ * hooked; `inode_permission` is skipped when both VFS lookup hooks
+ * (`path_lookupat` + `do_filp_open`) are active and write_op_policy is
+ * not `enoent`.
  */
 static bool enable_syscall_hooks;
 module_param(enable_syscall_hooks, bool, 0600);
@@ -1690,8 +1691,12 @@ static int resolve_target_paths(const char *paths)
 			continue;
 
 		ret = add_target_path(item);
-		if (ret && target_count == 0)
-			continue;
+		/* Never report a successful partial configuration on OOM.
+		 * The init error path owns any previously allocated entries. */
+		if (ret == -ENOMEM) {
+			kfree(buf);
+			return ret;
+		}
 	}
 
 	kfree(buf);
@@ -2133,7 +2138,11 @@ static int pm_app_hide_apply_locked(const char *canon)
 		}
 		if (same) {
 			pm_free_app_hide_set(new_set);
-			(void)pm_set_app_hide_path_str_locked(canon);
+			if (!pm_app_hide_path || strcmp(pm_app_hide_path, canon)) {
+				ret = pm_set_app_hide_path_str_locked(canon);
+				if (ret)
+					return ret;
+			}
 			WRITE_ONCE(pm_app_hide_resolved, true);
 			return 0;
 		}
@@ -2452,6 +2461,7 @@ module_param_cb(app_profiles, &pm_app_profiles_ops, NULL, 0600);
 MODULE_PARM_DESC(app_profiles, "Stage and commit per-app rules; read committed generation and count");
 
 static struct kretprobe kp_inode_perm;
+static bool inode_perm_registered;
 static atomic_t pm_perm_seen = ATOMIC_INIT(0);
 static atomic_t pm_getattr_seen = ATOMIC_INIT(0);
 
@@ -3328,22 +3338,33 @@ struct getdents_cb_data {
 	struct pm_proc_ids ids;
 };
 
-static bool pm_get_directory(unsigned int fd, dev_t *dev, u64 *ino)
+/* A successful lookup hands the caller one reference. Keep identity and
+ * any optional path snapshot tied to the same open file description. */
+static struct file *pm_get_directory_file(unsigned int fd, dev_t *dev, u64 *ino)
 {
 	struct file *file = fget(fd);
 	struct inode *inode;
-	bool known = false;
+
+	if (!file)
+		return NULL;
+	inode = file_inode(file);
+	if (!inode || !inode->i_sb || !inode->i_ino || !S_ISDIR(inode->i_mode)) {
+		fput(file);
+		return NULL;
+	}
+	*dev = inode->i_sb->s_dev;
+	*ino = inode->i_ino;
+	return file;
+}
+
+static bool pm_get_directory(unsigned int fd, dev_t *dev, u64 *ino)
+{
+	struct file *file = pm_get_directory_file(fd, dev, ino);
 
 	if (!file)
 		return false;
-	inode = file_inode(file);
-	if (inode && inode->i_sb && inode->i_ino && S_ISDIR(inode->i_mode)) {
-		*dev = inode->i_sb->s_dev;
-		*ino = inode->i_ino;
-		known = true;
-	}
 	fput(file);
-	return known;
+	return true;
 }
 
 static bool pm_target_matches_parent_dir(const struct hidden_target *target,
@@ -3411,32 +3432,17 @@ static bool pm_target_matches_dirent_name(const struct hidden_target *t,
 }
 
 static noinline bool pm_match_path_only_dirent(const struct pm_query *query,
-					       unsigned int fd, dev_t dir_dev,
-					       u64 dir_ino, const char *d_name,
-					       char *dir_buf, size_t dir_buf_sz,
-					       const char **dir_path_cache,
-					       bool *dir_path_tried)
+					       dev_t dir_dev, u64 dir_ino,
+					       const char *d_name,
+					       const char *dir_path)
 {
 	unsigned int i;
-
-	if (!*dir_path_tried && READ_ONCE(pm_has_unparented_targets) && pm_d_path) {
-		struct file *file = fget(fd);
-
-		*dir_path_tried = true;
-		if (file) {
-			char *p = pm_invoke_d_path(&file->f_path, dir_buf,
-						   (int)dir_buf_sz);
-			if (!IS_ERR_OR_NULL(p))
-				*dir_path_cache = p;
-			fput(file);
-		}
-	}
 
 	if (query->legacy) {
 		for (i = 0; i < target_count; i++) {
 			if (pm_target_matches_dirent_name(&targets[i], dir_dev,
 							  dir_ino, d_name,
-							  *dir_path_cache))
+							  dir_path))
 				return true;
 		}
 	}
@@ -3444,7 +3450,7 @@ static noinline bool pm_match_path_only_dirent(const struct pm_query *query,
 		for (i = 0; i < query->app_hide->count; i++) {
 			if (pm_target_matches_dirent_name(
 				    &query->app_hide->targets[i], dir_dev,
-				    dir_ino, d_name, *dir_path_cache))
+				    dir_ino, d_name, dir_path))
 				return true;
 		}
 	}
@@ -3459,7 +3465,7 @@ static noinline bool pm_match_path_only_dirent(const struct pm_query *query,
 			if (e->filter_dirents &&
 			    pm_target_matches_dirent_name(&e->target, dir_dev,
 							  dir_ino, d_name,
-							  *dir_path_cache))
+							  dir_path))
 				return true;
 		}
 	}
@@ -3629,6 +3635,10 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 	long ret = regs->regs[0];
 	struct linux_dirent64 *kbuf, *prev, *cur;
 	struct pm_query query;
+	struct file *dir_file;
+	char *dir_buf = NULL;
+	const char *dir_path = NULL;
+	bool check_path_only;
 	dev_t dev;
 	u64 ino;
 	long bpos, new_len;
@@ -3639,12 +3649,15 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 	if (ret <= 0 || !d->dirent || (size_t)ret > d->len)
 		return 0;
 	/* The fd could have changed while the syscall was running. */
-	if (!pm_get_directory(d->fd, &dev, &ino) || dev != d->dir_dev || ino != d->dir_ino)
+	dir_file = pm_get_directory_file(d->fd, &dev, &ino);
+	if (!dir_file)
 		return 0;
+	if (dev != d->dir_dev || ino != d->dir_ino)
+		goto put_dir;
 
 	kbuf = kmalloc(ret, GFP_ATOMIC);
 	if (!kbuf)
-		return 0;
+		goto put_dir;
 	/*
 	 * kretprobe handlers run in atomic context (preemption disabled),
 	 * so copy_from_user()/copy_to_user() must never fault in user pages
@@ -3655,11 +3668,11 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 	 * filtering for this call if a page is unexpectedly not present.
 	 */
 	if (!access_ok(d->dirent, ret))
-		goto out;
+		goto free_buf;
 	pagefault_disable();
 	if (raw_copy_from_user(kbuf, d->dirent, ret)) {
 		pagefault_enable();
-		goto out;
+		goto free_buf;
 	}
 	pagefault_enable();
 
@@ -3667,39 +3680,41 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 	bpos = 0;
 	new_len = ret;
 
-	{
-		char *dir_buf = NULL;
-		const char *dir_path_cache = NULL;
-		bool dir_path_tried = false;
-		bool check_path_only = READ_ONCE(pm_has_path_only_targets);
+	check_path_only = READ_ONCE(pm_has_path_only_targets);
+	if (check_path_only && READ_ONCE(pm_has_unparented_targets) && pm_d_path) {
+		dir_buf = kmalloc(TARGET_TEXT_LEN * 2, GFP_ATOMIC);
+		if (dir_buf) {
+			char *p = pm_invoke_d_path(&dir_file->f_path, dir_buf,
+						   TARGET_TEXT_LEN * 2);
 
-		if (check_path_only && READ_ONCE(pm_has_unparented_targets))
-			dir_buf = kmalloc(TARGET_TEXT_LEN * 2, GFP_ATOMIC);
+			if (!IS_ERR_OR_NULL(p))
+				dir_path = p;
+		}
+	}
+	/* dir_path points inside dir_buf, never into the released file. */
+	fput(dir_file);
 
-		rcu_read_lock();
-		pm_prepare_query(&query, &d->ids, true);
-		while (bpos + (long)hdr_off < new_len) {
-			unsigned short reclen;
-			bool hide_entry;
+	rcu_read_lock();
+	pm_prepare_query(&query, &d->ids, true);
+	while (bpos + (long)hdr_off < new_len) {
+		unsigned short reclen;
+		bool hide_entry;
 
-			cur = (struct linux_dirent64 *)((char *)kbuf + bpos);
-			reclen = cur->d_reclen;
+		cur = (struct linux_dirent64 *)((char *)kbuf + bpos);
+		reclen = cur->d_reclen;
 
-			if (reclen < min_reclen || reclen > new_len - bpos)
-				break;
+		if (reclen < min_reclen || reclen > new_len - bpos)
+			break;
 
-			hide_entry = pm_match_inode(&query, dev, cur->d_ino, true);
-			if (!hide_entry && check_path_only) {
-				size_t max_name = reclen - hdr_off;
+		hide_entry = pm_match_inode(&query, dev, cur->d_ino, true);
+		if (!hide_entry && check_path_only) {
+			size_t max_name = reclen - hdr_off;
 
-				if (strnlen(cur->d_name, max_name) < max_name)
-					hide_entry = pm_match_path_only_dirent(
-						&query, d->fd, dev, ino,
-						cur->d_name, dir_buf,
-						dir_buf ? TARGET_TEXT_LEN * 2 : 0,
-						&dir_path_cache, &dir_path_tried);
-			}
-			if (hide_entry) {
+			if (strnlen(cur->d_name, max_name) < max_name)
+				hide_entry = pm_match_path_only_dirent(
+					&query, dev, ino, cur->d_name, dir_path);
+		}
+		if (hide_entry) {
 			modified = true;
 			if (prev) {
 				if ((unsigned int)prev->d_reclen + reclen <= 65535u) {
@@ -3715,12 +3730,11 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 			continue;
 		}
 
-			prev = cur;
-			bpos += reclen;
-		}
-		rcu_read_unlock();
-		kfree(dir_buf);
+		prev = cur;
+		bpos += reclen;
 	}
+	rcu_read_unlock();
+	kfree(dir_buf);
 
 	if (modified) {
 		unsigned long not_copied;
@@ -3734,8 +3748,13 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
 			regs->regs[0] = new_len;
 	}
 
-out:
 	kfree(kbuf);
+	return 0;
+
+free_buf:
+	kfree(kbuf);
+put_dir:
+	fput(dir_file);
 	return 0;
 }
 
@@ -4036,6 +4055,17 @@ static int path_lookupat_entry(struct kretprobe_instance *ri,
 	    pm_is_pure_kthread() || !regs->regs[2])
 		return 1;
 
+	/*
+	 * Skip the kretprobe return trampoline for __NR_truncate (arm64
+	 * syscall 45): APatch/KernelPatch timing probes compare
+	 * truncate(128B) against truncate(""), and arming the exit
+	 * trampoline adds an extra BRK round-trip only to the 128-byte
+	 * branch.
+	 */
+	if (!(current->flags & PF_KTHREAD) &&
+	    syscall_get_nr(current, task_pt_regs(current)) == __NR_truncate)
+		return 1;
+
 	if (!pm_proc_path_scope(&d->ids, &d->legacy, &d->check_apps))
 		return 1;
 
@@ -4210,7 +4240,10 @@ static void unregister_vfs_lookup_hooks(void)
 static unsigned long pm_missed_total(void)
 {
 	unsigned int i;
-	unsigned long total = kp_inode_perm.nmissed + kp_inode_getattr.nmissed;
+	unsigned long total = kp_inode_getattr.nmissed;
+
+	if (inode_perm_registered)
+		total += kp_inode_perm.nmissed;
 
 	if (path_lookupat_registered)
 		total += kp_path_lookupat.nmissed;
@@ -4305,8 +4338,9 @@ static int __init pathmask_init(void)
 		 * through app_profiles; an empty legacy list is then expected
 		 * rather than an error.
 		 */
-		if (!profile_mode && !(pm_app_hide_path && pm_app_hide_path[0])) {
-			pr_err(PM_LOG_PREFIX "no valid targets (err=%d)\n", ret);
+		if (ret == -ENOMEM ||
+		    (!profile_mode && !(pm_app_hide_path && pm_app_hide_path[0]))) {
+			pr_err(PM_LOG_PREFIX "target initialization failed (err=%d)\n", ret);
 			pm_free_init_allocs();
 			return ret;
 		}
@@ -4389,25 +4423,8 @@ static int __init pathmask_init(void)
 		WRITE_ONCE(pm_has_unparented_targets, init_unparented);
 	}
 
-	kp_inode_perm.kp.symbol_name = "inode_permission";
-	kp_inode_perm.entry_handler = perm_inode_entry;
-	kp_inode_perm.handler = perm_exit;
-	kp_inode_perm.data_size = sizeof(struct inode_perm_data);
-	kp_inode_perm.maxactive = 256;
-	ret = register_kretprobe(&kp_inode_perm);
-	if (ret) {
-		pr_err(PM_LOG_PREFIX
-		       "register_kretprobe(inode_permission) failed: %d\n",
-		       ret);
-		pm_module_notifier_unregister();
-		mutex_lock(&pm_app_rules_lock);
-		pm_app_hide_ready = false;
-		(void)pm_app_hide_apply_locked("");
-		mutex_unlock(&pm_app_rules_lock);
-		pm_free_init_allocs();
-		return ret;
-	}
-	pr_info(PM_LOG_PREFIX "hooked inode_permission\n");
+	if (vfs_lookup_hooks)
+		register_vfs_lookup_hooks();
 
 	kp_inode_getattr.kp.symbol_name = "vfs_getattr";
 	kp_inode_getattr.entry_handler = getattr_entry;
@@ -4419,7 +4436,11 @@ static int __init pathmask_init(void)
 		pr_err(PM_LOG_PREFIX
 		       "register_kretprobe(vfs_getattr) failed: %d\n",
 		       ret);
-		unregister_kretprobe(&kp_inode_perm);
+		unregister_vfs_lookup_hooks();
+		if (pm_put_wq) {
+			destroy_workqueue(pm_put_wq);
+			pm_put_wq = NULL;
+		}
 		pm_module_notifier_unregister();
 		mutex_lock(&pm_app_rules_lock);
 		pm_app_hide_ready = false;
@@ -4430,8 +4451,38 @@ static int __init pathmask_init(void)
 	}
 	pr_info(PM_LOG_PREFIX "hooked vfs_getattr\n");
 
-	if (vfs_lookup_hooks)
-		register_vfs_lookup_hooks();
+	if (!path_lookupat_registered || !do_filp_open_registered ||
+	    active_write_policy == WRITE_OP_ENOENT) {
+		kp_inode_perm.kp.symbol_name = "inode_permission";
+		kp_inode_perm.entry_handler = perm_inode_entry;
+		kp_inode_perm.handler = perm_exit;
+		kp_inode_perm.data_size = sizeof(struct inode_perm_data);
+		kp_inode_perm.maxactive = 256;
+		ret = register_kretprobe(&kp_inode_perm);
+		if (ret) {
+			pr_err(PM_LOG_PREFIX
+			       "register_kretprobe(inode_permission) failed: %d\n",
+			       ret);
+			unregister_kretprobe(&kp_inode_getattr);
+			unregister_vfs_lookup_hooks();
+			if (pm_put_wq) {
+				destroy_workqueue(pm_put_wq);
+				pm_put_wq = NULL;
+			}
+			pm_module_notifier_unregister();
+			mutex_lock(&pm_app_rules_lock);
+			pm_app_hide_ready = false;
+			(void)pm_app_hide_apply_locked("");
+			mutex_unlock(&pm_app_rules_lock);
+			pm_free_init_allocs();
+			return ret;
+		}
+		inode_perm_registered = true;
+		pr_info(PM_LOG_PREFIX "hooked inode_permission\n");
+	} else {
+		pr_info(PM_LOG_PREFIX
+			"skip inode_permission (superseded by VFS hooks)\n");
+	}
 
 	{
 		unsigned int wanted = parse_syscall_hooks();
@@ -4505,6 +4556,7 @@ static int __init pathmask_init(void)
 static void __exit pathmask_exit(void)
 {
 	unsigned long total_missed = pm_missed_total();
+	unsigned int released = target_count;
 
 	pm_module_notifier_unregister();
 	mutex_lock(&pm_app_rules_lock);
@@ -4517,7 +4569,10 @@ static void __exit pathmask_exit(void)
 	mutex_unlock(&pm_app_rules_lock);
 
 	unregister_vfs_lookup_hooks();
-	unregister_kretprobe(&kp_inode_perm);
+	if (inode_perm_registered) {
+		unregister_kretprobe(&kp_inode_perm);
+		inode_perm_registered = false;
+	}
 	unregister_kretprobe(&kp_inode_getattr);
 	unregister_syscall_hooks();
 	unregister_write_hooks();
@@ -4529,15 +4584,10 @@ static void __exit pathmask_exit(void)
 		pm_put_wq = NULL;
 	}
 
-	kvfree(pm_target_ino_ht);
-	pm_target_ino_ht = NULL;
-	kvfree(targets);
-	targets = NULL;
-	kvfree(deny_uid_list);
-	deny_uid_list = NULL;
+	pm_free_init_allocs();
 
 	pr_info(PM_LOG_PREFIX "unloaded -- %u target(s) visible again (missed=%lu)\n",
-		target_count, total_missed);
+		released, total_missed);
 }
 
 module_init(pathmask_init);

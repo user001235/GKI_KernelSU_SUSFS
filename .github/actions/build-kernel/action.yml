@@ -26,7 +26,7 @@ inputs:
     required: false
     default: 'false'
   build_lkm_pathmask:
-    description: 'Also build the LKM-PathMask R3 external modules with Kleaf'
+    description: 'Also build the LKM-PathMask 2.9.6 R4 external modules with Kleaf'
     required: false
     default: 'false'
   allow_version_mismatch:

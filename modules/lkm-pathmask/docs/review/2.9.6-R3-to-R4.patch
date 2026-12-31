@@ -1,0 +1,502 @@
+diff --git a/kernel/src/pathmask.c b/kernel/src/pathmask.c
+index 046c6b8..119145d 100644
+--- a/kernel/src/pathmask.c
++++ b/kernel/src/pathmask.c
+@@ -3338,22 +3338,33 @@ struct getdents_cb_data {
+ 	struct pm_proc_ids ids;
+ };
+ 
+-static bool pm_get_directory(unsigned int fd, dev_t *dev, u64 *ino)
++/* A successful lookup hands the caller one reference. Keep identity and
++ * any optional path snapshot tied to the same open file description. */
++static struct file *pm_get_directory_file(unsigned int fd, dev_t *dev, u64 *ino)
+ {
+ 	struct file *file = fget(fd);
+ 	struct inode *inode;
+-	bool known = false;
+ 
+ 	if (!file)
+-		return false;
++		return NULL;
+ 	inode = file_inode(file);
+-	if (inode && inode->i_sb && inode->i_ino && S_ISDIR(inode->i_mode)) {
+-		*dev = inode->i_sb->s_dev;
+-		*ino = inode->i_ino;
+-		known = true;
++	if (!inode || !inode->i_sb || !inode->i_ino || !S_ISDIR(inode->i_mode)) {
++		fput(file);
++		return NULL;
+ 	}
++	*dev = inode->i_sb->s_dev;
++	*ino = inode->i_ino;
++	return file;
++}
++
++static bool pm_get_directory(unsigned int fd, dev_t *dev, u64 *ino)
++{
++	struct file *file = pm_get_directory_file(fd, dev, ino);
++
++	if (!file)
++		return false;
+ 	fput(file);
+-	return known;
++	return true;
+ }
+ 
+ static bool pm_target_matches_parent_dir(const struct hidden_target *target,
+@@ -3421,32 +3432,17 @@ static bool pm_target_matches_dirent_name(const struct hidden_target *t,
+ }
+ 
+ static noinline bool pm_match_path_only_dirent(const struct pm_query *query,
+-					       unsigned int fd, dev_t dir_dev,
+-					       u64 dir_ino, const char *d_name,
+-					       char *dir_buf, size_t dir_buf_sz,
+-					       const char **dir_path_cache,
+-					       bool *dir_path_tried)
++					       dev_t dir_dev, u64 dir_ino,
++					       const char *d_name,
++					       const char *dir_path)
+ {
+ 	unsigned int i;
+ 
+-	if (!*dir_path_tried && READ_ONCE(pm_has_unparented_targets) && pm_d_path) {
+-		struct file *file = fget(fd);
+-
+-		*dir_path_tried = true;
+-		if (file) {
+-			char *p = pm_invoke_d_path(&file->f_path, dir_buf,
+-						   (int)dir_buf_sz);
+-			if (!IS_ERR_OR_NULL(p))
+-				*dir_path_cache = p;
+-			fput(file);
+-		}
+-	}
+-
+ 	if (query->legacy) {
+ 		for (i = 0; i < target_count; i++) {
+ 			if (pm_target_matches_dirent_name(&targets[i], dir_dev,
+ 							  dir_ino, d_name,
+-							  *dir_path_cache))
++							  dir_path))
+ 				return true;
+ 		}
+ 	}
+@@ -3454,7 +3450,7 @@ static noinline bool pm_match_path_only_dirent(const struct pm_query *query,
+ 		for (i = 0; i < query->app_hide->count; i++) {
+ 			if (pm_target_matches_dirent_name(
+ 				    &query->app_hide->targets[i], dir_dev,
+-				    dir_ino, d_name, *dir_path_cache))
++				    dir_ino, d_name, dir_path))
+ 				return true;
+ 		}
+ 	}
+@@ -3469,7 +3465,7 @@ static noinline bool pm_match_path_only_dirent(const struct pm_query *query,
+ 			if (e->filter_dirents &&
+ 			    pm_target_matches_dirent_name(&e->target, dir_dev,
+ 							  dir_ino, d_name,
+-							  *dir_path_cache))
++							  dir_path))
+ 				return true;
+ 		}
+ 	}
+@@ -3639,6 +3635,10 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
+ 	long ret = regs->regs[0];
+ 	struct linux_dirent64 *kbuf, *prev, *cur;
+ 	struct pm_query query;
++	struct file *dir_file;
++	char *dir_buf = NULL;
++	const char *dir_path = NULL;
++	bool check_path_only;
+ 	dev_t dev;
+ 	u64 ino;
+ 	long bpos, new_len;
+@@ -3649,12 +3649,15 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
+ 	if (ret <= 0 || !d->dirent || (size_t)ret > d->len)
+ 		return 0;
+ 	/* The fd could have changed while the syscall was running. */
+-	if (!pm_get_directory(d->fd, &dev, &ino) || dev != d->dir_dev || ino != d->dir_ino)
++	dir_file = pm_get_directory_file(d->fd, &dev, &ino);
++	if (!dir_file)
+ 		return 0;
++	if (dev != d->dir_dev || ino != d->dir_ino)
++		goto put_dir;
+ 
+ 	kbuf = kmalloc(ret, GFP_ATOMIC);
+ 	if (!kbuf)
+-		return 0;
++		goto put_dir;
+ 	/*
+ 	 * kretprobe handlers run in atomic context (preemption disabled),
+ 	 * so copy_from_user()/copy_to_user() must never fault in user pages
+@@ -3665,11 +3668,11 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
+ 	 * filtering for this call if a page is unexpectedly not present.
+ 	 */
+ 	if (!access_ok(d->dirent, ret))
+-		goto out;
++		goto free_buf;
+ 	pagefault_disable();
+ 	if (raw_copy_from_user(kbuf, d->dirent, ret)) {
+ 		pagefault_enable();
+-		goto out;
++		goto free_buf;
+ 	}
+ 	pagefault_enable();
+ 
+@@ -3677,39 +3680,41 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
+ 	bpos = 0;
+ 	new_len = ret;
+ 
+-	{
+-		char *dir_buf = NULL;
+-		const char *dir_path_cache = NULL;
+-		bool dir_path_tried = false;
+-		bool check_path_only = READ_ONCE(pm_has_path_only_targets);
++	check_path_only = READ_ONCE(pm_has_path_only_targets);
++	if (check_path_only && READ_ONCE(pm_has_unparented_targets) && pm_d_path) {
++		dir_buf = kmalloc(TARGET_TEXT_LEN * 2, GFP_ATOMIC);
++		if (dir_buf) {
++			char *p = pm_invoke_d_path(&dir_file->f_path, dir_buf,
++						   TARGET_TEXT_LEN * 2);
+ 
+-		if (check_path_only && READ_ONCE(pm_has_unparented_targets))
+-			dir_buf = kmalloc(TARGET_TEXT_LEN * 2, GFP_ATOMIC);
++			if (!IS_ERR_OR_NULL(p))
++				dir_path = p;
++		}
++	}
++	/* dir_path points inside dir_buf, never into the released file. */
++	fput(dir_file);
+ 
+-		rcu_read_lock();
+-		pm_prepare_query(&query, &d->ids, true);
+-		while (bpos + (long)hdr_off < new_len) {
+-			unsigned short reclen;
+-			bool hide_entry;
++	rcu_read_lock();
++	pm_prepare_query(&query, &d->ids, true);
++	while (bpos + (long)hdr_off < new_len) {
++		unsigned short reclen;
++		bool hide_entry;
+ 
+-			cur = (struct linux_dirent64 *)((char *)kbuf + bpos);
+-			reclen = cur->d_reclen;
++		cur = (struct linux_dirent64 *)((char *)kbuf + bpos);
++		reclen = cur->d_reclen;
+ 
+-			if (reclen < min_reclen || reclen > new_len - bpos)
+-				break;
++		if (reclen < min_reclen || reclen > new_len - bpos)
++			break;
+ 
+-			hide_entry = pm_match_inode(&query, dev, cur->d_ino, true);
+-			if (!hide_entry && check_path_only) {
+-				size_t max_name = reclen - hdr_off;
++		hide_entry = pm_match_inode(&query, dev, cur->d_ino, true);
++		if (!hide_entry && check_path_only) {
++			size_t max_name = reclen - hdr_off;
+ 
+-				if (strnlen(cur->d_name, max_name) < max_name)
+-					hide_entry = pm_match_path_only_dirent(
+-						&query, d->fd, dev, ino,
+-						cur->d_name, dir_buf,
+-						dir_buf ? TARGET_TEXT_LEN * 2 : 0,
+-						&dir_path_cache, &dir_path_tried);
+-			}
+-			if (hide_entry) {
++			if (strnlen(cur->d_name, max_name) < max_name)
++				hide_entry = pm_match_path_only_dirent(
++					&query, dev, ino, cur->d_name, dir_path);
++		}
++		if (hide_entry) {
+ 			modified = true;
+ 			if (prev) {
+ 				if ((unsigned int)prev->d_reclen + reclen <= 65535u) {
+@@ -3725,12 +3730,11 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
+ 			continue;
+ 		}
+ 
+-			prev = cur;
+-			bpos += reclen;
+-		}
+-		rcu_read_unlock();
+-		kfree(dir_buf);
++		prev = cur;
++		bpos += reclen;
+ 	}
++	rcu_read_unlock();
++	kfree(dir_buf);
+ 
+ 	if (modified) {
+ 		unsigned long not_copied;
+@@ -3744,9 +3748,14 @@ static int getdents_exit(struct kretprobe_instance *ri, struct pt_regs *regs)
+ 			regs->regs[0] = new_len;
+ 	}
+ 
+-out:
+ 	kfree(kbuf);
+ 	return 0;
++
++free_buf:
++	kfree(kbuf);
++put_dir:
++	fput(dir_file);
++	return 0;
+ }
+ 
+ static int pm_register_getdents_hook(void)
+diff --git a/ksu-module/webroot/app.js b/ksu-module/webroot/app.js
+index 02a84ac..e5d8c39 100644
+--- a/ksu-module/webroot/app.js
++++ b/ksu-module/webroot/app.js
+@@ -2224,11 +2224,14 @@ function inventoryUid(value) {
+ 	return /^(0|[1-9][0-9]{0,9})$/.test(uid) && Number(uid) <= 2147483647 ? uid : null;
+ }
+ 
++// pm list packages -U groups users by package when --user is omitted.
++// Validate the full line before exposing any of its rows.
+ function parsePackageLine(line) {
+-	const match = line.match(/^package:([A-Za-z0-9_.]+)\s+uid:([0-9]+)$/);
++	const match = /^package:([A-Za-z0-9_.]+)\s+uid:([0-9,]+)$/.exec(line);
+ 	if (!match) return null;
+-	const uid = inventoryUid(match[2]);
+-	return uid === null ? null : { pkg: match[1], uid };
++	const uids = match[2].split(",");
++	if (uids.some(uid => inventoryUid(uid) === null)) return null;
++	return { pkg: match[1], uids };
+ }
+ 
+ // One complete list per screen. Keep rows that still match in the document
+@@ -2454,7 +2457,10 @@ async function loadAppsFromShell(showSystem) {
+ 		if (!line.trim()) continue;
+ 		const app = parsePackageLine(line.trim());
+ 		if (!app) throw new Error(t("无法读取已安装应用，可点击加载重试。"));
+-		unique.set(app.pkg + ":" + app.uid, app);
++		for (const uid of app.uids) {
++			const key = app.pkg + ":" + uid;
++			if (!unique.has(key)) unique.set(key, { pkg: app.pkg, uid });
++		}
+ 	}
+ 	if (!unique.size && (showSystem || output.trim()))
+ 		throw new Error(t("无法读取已安装应用，可点击加载重试。"));
+diff --git a/tools/tests/webui/smoke.test.mjs b/tools/tests/webui/smoke.test.mjs
+index 6608382..c7d5f5e 100644
+--- a/tools/tests/webui/smoke.test.mjs
++++ b/tools/tests/webui/smoke.test.mjs
+@@ -3239,6 +3239,62 @@ test("R3 UI: a permanently invalid native UID falls back to the package manager"
+ 	} finally { await settle(page); page.close(); }
+ });
+ 
++test("R4 Shell: one comma-separated line populates distinct users in all three lists", async () => {
++	const output = "package:com.tencent.mm uid:10234,99910234\r\n" +
++		"package:com.tencent.mm uid:99910234,1010234,10234\npackage:org.single uid:10125\n";
++	const page = await bootReady(await bootPage({stub:{withoutNativePackages:true,respond(cmd) {
++		if (cmd.startsWith("pm list packages -U")) return {stdout:output};
++	}}}));
++	try {
++		page.$("#loadAppsBtn").click();
++		await waitFor(page, () => !page.pm().busy, "shell read finished");
++		assertEqual(page.pm().apps.length,4,"one row per unique package and UID");
++		const uids = page.pm().apps.filter(r => r.pkg === "com.tencent.mm").map(r => r.uid).sort();
++		assertEqual(uids.join(","),"1010234,10234,99910234","users 10, 0 and 999");
++		page.$("#appList input").click();
++		assertEqual(page.$$("#appList input:checked").length,3,"whitelist follows package");
++		page.$("#dock-apps").click();
++		await waitFor(page,()=>page.$$("#directoryList button").length===4,"all directory rows");
++		const keys = page.$$("#directoryList button").map(button=>button.dataset.directoryKey);
++		for (const id of [0,10,999]) assert(keys.includes(id+":com.tencent.mm"),"user "+id);
++		page.$("#openBatchPathsBtn").click();
++		assertEqual(page.$$("#batchTargetList input").length,4,"all batch rows");
++	} finally { await settle(page); page.close(); }
++});
++
++test("R4 Shell: invalid UID lists preserve the last good inventory", async () => {
++	let output = "package:org.kept uid:10234\n";
++	const page = await bootReady(await bootPage({stub:{withoutNativePackages:true,respond(cmd) {
++		if (cmd.startsWith("pm list packages -U")) return {stdout:output};
++	}}}));
++	try {
++		page.$("#loadAppsBtn").click();
++		await waitFor(page,()=>!page.pm().busy && page.$$("#appList input").length===1,"first valid list");
++		const previous = page.$("#appList input");
++		previous.click();
++		for (const bad of ["10234,",",10234","10234,,10235","10234,-1","10234,undefined","10234,2147483648","10234,001"]) {
++			output = "package:org.other uid:12345\npackage:org.bad uid:"+bad+"\n";
++			page.$("#loadAppsBtn").click();
++			await waitFor(page,()=>!page.pm().busy,"failed refresh");
++			assert(page.$("#appList input") === previous && previous.checked,"previous list and selection preserved for "+bad);
++			assert(page.$("#appListCount").textContent.includes("无法读取"),"invalid list reported");
++		}
++	} finally { await settle(page); page.close(); }
++});
++
++test("R4 Shell: failed native lookup falls back to a multi-user system inventory", async () => {
++	const page = await bootReady(await bootPage({stub:{respond(cmd) {
++		if (cmd === "pm list packages -U") return {stdout:"package:org.example uid:1000,101000\npackage:android uid:1000\n"};
++	}}}));
++	try {
++		page.stub.ksu.getPackagesInfo = () => "[]";
++		page.$("#showSystemInput").click();
++		await waitFor(page,()=>!page.pm().busy,"system inventory");
++		assertEqual(page.pm().apps.length,3,"shared UID across packages and a second user");
++		assert(page.$("#showSystemInput").checked,"system toggle stays on");
++	} finally { await settle(page); page.close(); }
++});
++
+ let failed = 0;
+ // SMOKE_FILTER=<substring> runs only the matching checks (local debugging).
+ const only = process.env.SMOKE_FILTER || "";
+diff --git a/tools/tests/test-directory-lifetime.py b/tools/tests/test-directory-lifetime.py
+new file mode 100644
+index 0000000..7105ff7
+--- /dev/null
++++ b/tools/tests/test-directory-lifetime.py
+@@ -0,0 +1,149 @@
++"""Host-only lifetime checks. Real callbacks are extracted from source.
++Kernel primitives and all matching decisions are replaced by inert fixtures.
++"""
++from pathlib import Path
++import subprocess
++import tempfile
++
++src = (Path(__file__).resolve().parents[2] / "kernel/src/pathmask.c").read_text()
++
++def extract(signature):
++    start = src.index(signature)
++    return src[start:src.index("\n}", start) + 2]
++
++fixture = r"""
++#define _GNU_SOURCE
++#include <assert.h>
++#include <stddef.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/types.h>
++#include <sys/stat.h>
++typedef uint64_t u64;
++struct super_block { dev_t s_dev; };
++struct inode { struct super_block *i_sb; u64 i_ino; mode_t i_mode; };
++struct file { struct inode *node; int f_path; };
++struct pm_query { int dummy; };
++struct linux_dirent64 { u64 d_ino; unsigned short d_reclen; char d_name[6]; };
++struct getdents_cb_data {
++    struct linux_dirent64 *dirent;
++    unsigned int fd, len;
++    dev_t dir_dev;
++    u64 dir_ino;
++    int ids;
++};
++struct kretprobe_instance { void *data; };
++struct pt_regs { long regs[1]; };
++enum fault { NORMAL, CLOSED, NOT_DIR, BAD_DEV, BAD_INO, MAIN_OOM, BAD_ACCESS,
++             COPY_FAIL, PATH_OOM, PATH_ERR, PATH_NULL, NO_HELPER, NO_PATH,
++             NO_PARENT_REQUEST, SHORT_RESULT, END };
++static enum fault fault;
++static struct super_block sb = {1};
++static struct inode inode = {&sb, 7, S_IFDIR};
++static struct file directory = {&inode, 1};
++static int refs, gets_count, puts_count, pages, rcu, paths, allocs, live, visits;
++static bool pm_has_path_only_targets, pm_has_unparented_targets, pm_d_path;
++#define TARGET_TEXT_LEN 256
++#define READ_ONCE(x) (x)
++#define file_inode(f) ((f)->node)
++#define IS_ERR_OR_NULL(p) (!(p) || (p)==(char *)(intptr_t)-1)
++#define GFP_ATOMIC 0
++#define access_ok(a,n) (fault != BAD_ACCESS)
++#define pagefault_disable() do { assert(!pages); pages=1; } while(0)
++#define pagefault_enable() do { assert(pages); pages=0; } while(0)
++#define rcu_read_lock() do { assert(!rcu && !refs && !pages); rcu=1; } while(0)
++#define rcu_read_unlock() do { assert(rcu); rcu=0; } while(0)
++#define pm_prepare_query(q,i,flag) ((void)(q))
++#define pm_match_inode(q,d,i,flag) false
++#define raw_copy_to_user(dst,src,n) (abort(), 0UL)
++#define pr_warn_ratelimited(...) abort()
++static struct file *fget(unsigned int fd) {
++    assert(!rcu && !pages && fd == 8);
++    gets_count++;
++    if (fault == CLOSED) return NULL;
++    refs++;
++    return &directory;
++}
++static void fput(struct file *f) {
++    assert(f == &directory && refs == 1 && !rcu && !pages);
++    refs--; puts_count++;
++}
++static void *kmalloc(size_t size, int flags) {
++    assert(!rcu && !pages && !flags);
++    allocs++;
++    if ((allocs == 1 && fault == MAIN_OOM) || (allocs == 2 && fault == PATH_OOM)) return NULL;
++    live++;
++    return malloc(size);
++}
++static void kfree(void *ptr) {
++    assert(!rcu && !pages);
++    if (ptr) live--;
++    free(ptr);
++}
++static int raw_copy_from_user(void *dst, const void *in, size_t size) {
++    assert(pages && !rcu);
++    if (fault == COPY_FAIL) return 1;
++    memcpy(dst,in,size);
++    return 0;
++}
++static char *pm_invoke_d_path(int *path, char *buf, int size) {
++    assert(!rcu && !pages && refs == 1 && path == &directory.f_path);
++    assert(buf && size == TARGET_TEXT_LEN*2 && !paths);
++    paths++;
++    if (fault == PATH_ERR) return (char *)(intptr_t)-1;
++    if (fault == PATH_NULL) return NULL;
++    return strcpy(buf+size-3,"/x");
++}
++static bool pm_match_path_only_dirent(const struct pm_query *q, dev_t dev, u64 ino,
++                                      const char *name, const char *path) {
++    assert(rcu && q && dev==1 && ino==7 && name[0]=='x');
++    if (fault == NORMAL) assert(path && !strcmp(path,"/x"));
++    else assert(path == NULL);
++    visits++;
++    return false;
++}
++"""
++fixture += "\n".join(extract(sig) for sig in (
++    "static struct file *pm_get_directory_file(",
++    "static bool pm_get_directory(",
++    "static int getdents_exit(",
++))
++fixture += r"""
++int main(void) {
++    dev_t dev; u64 ino;
++    assert(pm_get_directory(8,&dev,&ino) && dev==1 && ino==7 && refs==0);
++    for (fault=NORMAL; fault<END; ++fault) {
++        struct linux_dirent64 data[2] = {{1,sizeof(data[0]),"x"},{2,sizeof(data[0]),"x"}};
++        struct getdents_cb_data d = {data,8,sizeof(data),1,7,0};
++        struct kretprobe_instance ri = {&d};
++        struct pt_regs regs = {{sizeof(data)}};
++        refs=gets_count=puts_count=pages=rcu=paths=allocs=live=visits=0;
++        inode.i_mode = fault == NOT_DIR ? S_IFREG : S_IFDIR;
++        if (fault == BAD_DEV) d.dir_dev++;
++        if (fault == BAD_INO) d.dir_ino++;
++        if (fault == SHORT_RESULT) regs.regs[0] = 0;
++        pm_has_path_only_targets = fault != NO_PATH;
++        pm_has_unparented_targets = fault != NO_PARENT_REQUEST;
++        pm_d_path = fault != NO_HELPER;
++        assert(getdents_exit(&ri,&regs)==0);
++        assert(!refs && !live && !pages && !rcu);
++        assert(gets_count==(fault!=SHORT_RESULT));
++        assert(puts_count==(gets_count && fault!=CLOSED));
++        assert(paths==(fault==NORMAL || fault==PATH_ERR || fault==PATH_NULL));
++        assert(visits==((fault==NORMAL || fault==PATH_OOM || fault==PATH_ERR ||
++                         fault==PATH_NULL || fault==NO_HELPER || fault==NO_PARENT_REQUEST) ? 2 : 0));
++    }
++    return 0;
++}
++"""
++with tempfile.TemporaryDirectory() as tmp:
++    c = Path(tmp) / "lifetime.c"
++    exe = c.with_suffix("")
++    c.write_text(fixture)
++    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
++                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
++                    "-no-pie", str(c), "-o", str(exe)], check=True)
++    subprocess.run([str(exe)], check=True)
++print("PASS directory lifetime: host ASan/UBSan, 15 cases and identity wrapper")

@@ -661,7 +661,7 @@ jobs:
           path: ${{ runner.temp }}/hma-prio-shield/
           if-no-files-found: error
 
-      - name: Verify and pack LKM-PathMask R3
+      - name: Verify and pack LKM-PathMask R4
         if: steps.kernel-build.outputs.pathmask_ko != ''
         shell: bash
         env:
@@ -690,13 +690,13 @@ jobs:
           done
           NO_UPDATE_JSON=1 PROCGUARD_KO="$artifact_dir/procguard.ko" CLOCKGUARD_KO="$artifact_dir/clockguard.ko" \
             sh modules/lkm-pathmask/tools/package_ksu.sh \
-              "$artifact_dir/pathmask.ko" "$artifact_dir/LKM-PathMask-2.9.5-R3-KernelSU.zip"
+              "$artifact_dir/pathmask.ko" "$artifact_dir/LKM-PathMask-2.9.6-R4-KernelSU.zip"
 
-      - name: Upload LKM-PathMask R3 artifacts
+      - name: Upload LKM-PathMask R4 artifacts
         if: steps.kernel-build.outputs.pathmask_ko != ''
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.extract.outputs.file_name }}-LKMPathMask-R3
+          name: ${{ steps.extract.outputs.file_name }}-LKMPathMask-R4
           path: ${{ runner.temp }}/lkm-pathmask/
           if-no-files-found: error
 

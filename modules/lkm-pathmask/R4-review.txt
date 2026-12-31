@@ -1,0 +1,51 @@
+LKM-PathMask 2.9.6-R4 ｜ Gemini 复审问题核对与修复
+2027-01-01
+
+两项问题均有源码依据。第一项已用模拟 Shell 输出在 R3 复现。第二项通过静态检查确认，R4 的引用与缓冲区处理已在主机上做故障注入。
+
+一、双开与多用户应用列表
+
+涉及 ksu-module/webroot/app.js 中的 parsePackageLine 和 loadAppsFromShell。
+
+Android 16 的 PackageManagerShellCommand 在省略 --user 时默认查询全部用户，按包名汇总 UID，并用逗号连接。
+上游依据见 runListPackages 中的 defaultUserId 和输出循环。
+https://android.googlesource.com/platform/frameworks/base/+/refs/heads/android16-release/services/core/java/com/android/server/pm/PackageManagerShellCommand.java#1157
+
+触发条件是 WebUI 走 Shell 兜底，并且返回列表实际含有多 UID 行。原生接口正常返回时不经过这个解析器。
+样例为 package:com.tencent.mm uid:10234,99910234
+R3 会拒绝整行并使本次加载失败。R4 逐项调用 inventoryUid 校验，按包名和 UID 组合去重。
+同一应用在用户 0、10、999 下分别展示，白名单仍按包名联动。单独指定用户的清理校验流程保持原样。
+空项、连续逗号、尾逗号、负数、非数字、前导零和超出上限的值仍会触发错误，防止部分结果覆盖上次有效清单。
+仅检查格式无法识别刚好截在合法数字末尾的输出。
+
+二、目录读取返回阶段的资源管理
+
+涉及 kernel/src/pathmask.c 中的 pm_get_directory_file、pm_get_directory、getdents_exit 和 pm_match_path_only_dirent。
+
+R3 先取得并释放一个文件引用进行身份核对，后续可能在 RCU 读侧区间重新取一次引用。
+原有 dir_path_tried 已限制每批最多额外取一次。两次按编号查找之间存在文件描述符被复用的窗口。
+另一个问题是在路径缓冲区分配失败时，原调用可能将空指针和零长度交给 d_path。
+
+R4 保留入口和返回阶段各自的身份检查。返回阶段使用同一个文件引用核对目录身份和取得可选路径，
+在进入 RCU 读侧区间前释放文件引用。仅在需要路径且缓冲区分配成功时调用 d_path。
+解析失败时保持路径为空，缓冲区在读侧区间结束后释放。分配、访问校验、复制失败等提前退出均有对应清理。
+本次未改变规则格式和匹配条件。在需要路径的批次中，解析时机从首次使用提前到了遍历前，个别批次可能多做一次路径解析。
+
+三、验证记录
+
+• 新增 3 项 WebUI 回归。R3 通过 1 项，两项多用户加载用例失败。R4 通过全部 3 项。
+• R4 WebUI 冒烟测试 93/93，841 条中英词条、JS 语法、存储回归均通过。
+• test-build-tools.sh、test-app-profiles.sh（74 条 ok）、test-clockguard-hide.sh（10 条 ok）通过。
+• 新增 tools/tests/test-directory-lifetime.py，抽取实际 C 函数，在主机上用桩函数模拟内核接口和匹配决策。
+  15 个场景及目录身份读取函数通过，覆盖无效文件、身份变化、分配失败、复制失败、路径错误等。
+  检查了引用计数、分配释放平衡、路径缓冲区有效期和 RCU 读侧区间内的调用情况。
+• test-allocation-review.py 和新增测试均通过 ASan、UBSan。主机环境限制 LeakSanitizer 扫描，测试时关闭了该项。
+• 缺少目标 Android GKI 6.6 构建树，未编译或加载 .ko，未做 HyperOS 真机实测。WebUI 本轮使用 jsdom 与模拟接口。
+• 补丁已在 R3 副本上回放，逐文件一致，ZIP CRC 校验通过。
+
+四、交付范围
+
+R4 是本地源码修订号，module.prop 保持 2.9.6 / 66。未修改远程 GKI 分支。
+源码已包含两项修复，包内 docs/review/2.9.6-R3-to-R4.patch 供比对。
+R3 SHA-256  a43b3765ad5dcd6a081514449d62824a2e4c32ceb5cbf8dac7f82d00b3864075
+R4 SHA-256  bb36305665c983f20b4d9e53e661db8020de9a07f74d6e7b3d0f0f7b116ec483

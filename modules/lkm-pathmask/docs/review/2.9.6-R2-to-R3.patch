@@ -1,0 +1,542 @@
+diff --git a/ksu-module/webroot/app-directory.js b/ksu-module/webroot/app-directory.js
+index e51c8da..8b1d816 100644
+--- a/ksu-module/webroot/app-directory.js
++++ b/ksu-module/webroot/app-directory.js
+@@ -76,6 +76,7 @@
+ 		const editing = new Map(), saved = new Map();
+ 		const manualSessionUids = new Set();
+ 		let state = "idle", entries = [], request = 0;
++		let loadedSystemFilter = null;
+ 		let current = null, selectedKey = null, previousScroll = 0, pathError = "";
+ 		let manualErrorText = "";
+ 		let detailProbeToken = 0;
+@@ -566,12 +567,14 @@
+ 
+ 		async function refresh({ reloadStored = false } = {}) {
+ 			const token = ++request;
++			const requestedFilter = includeSystem.checked;
+ 			state = "loading";
+ 			renderList();
+ 			renderBatchPanel();
+ 			try {
+-				const [apps] = await Promise.all([readApps(includeSystem.checked), loadStoredRules({ force: reloadStored })]);
++				const [apps] = await Promise.all([readApps(requestedFilter), loadStoredRules({ force: reloadStored })]);
+ 				if (token !== request) return;
++				loadedSystemFilter = requestedFilter;
+ 				byKey = new Map(apps.map(app => [draftKey(app), app]));
+ 				entries = [...byKey.values()];
+ 				sortEntries();
+@@ -588,10 +591,15 @@
+ 					batchStatus.textContent = t("应用列表已更新，已取消选择 {0} 个不在列表中的应用。", [dropped]);
+ 			} catch (_) {
+ 				if (token !== request) return;
+-				entries = [];
+-				byKey.clear();
+-				byUid.clear();
+-				state = "error";
++				if (loadedSystemFilter === null) {
++					state = "error";
++				} else {
++					// Keep the previous index and cross-page selection together.
++					includeSystem.checked = loadedSystemFilter;
++					if (batchSystemInput) batchSystemInput.checked = loadedSystemFilter;
++					state = "ready";
++					notify(t("应用列表刷新失败，已保留上次的列表和选择。"));
++				}
+ 			}
+ 			renderList();
+ 			renderBatchPanel();
+diff --git a/ksu-module/webroot/app.js b/ksu-module/webroot/app.js
+index 8e7e334..02a84ac 100644
+--- a/ksu-module/webroot/app.js
++++ b/ksu-module/webroot/app.js
+@@ -1145,6 +1145,7 @@ const EN_TEXT = {
+ 	"确定移除过时配置": "Prune stale configuration?",
+ 	"部分路径未能检查，已停止清理。": "Some paths could not be checked. Cleanup stopped.",
+ 	"用户 {0} 的应用列表读取不完整，已停止清理。": "Incomplete package list for user {0}. Cleanup stopped.",
++	"应用列表刷新失败，已保留上次的列表和选择。": "Could not refresh apps. The previous list and selections were kept.",
+ 	"仅移除已卸载应用": "Remove uninstalled apps only",
+ 	"删除所列项目（含暂缺路径）": "Remove listed entries including missing paths",
+ 	"暂缺路径可能在稍后出现。删除已卸载应用会一并删除其规则。请选择清理范围。":
+@@ -2217,10 +2218,17 @@ function collectPaths() {
+ 		.filter(Boolean);
+ }
+ 
++function inventoryUid(value) {
++	if (typeof value !== "string" && typeof value !== "number") return null;
++	const uid = String(value);
++	return /^(0|[1-9][0-9]{0,9})$/.test(uid) && Number(uid) <= 2147483647 ? uid : null;
++}
++
+ function parsePackageLine(line) {
+-	const match = line.match(/^package:(.+?)\s+uid:(\d+)$/);
++	const match = line.match(/^package:([A-Za-z0-9_.]+)\s+uid:([0-9]+)$/);
+ 	if (!match) return null;
+-	return { pkg: match[1], uid: match[2] };
++	const uid = inventoryUid(match[2]);
++	return uid === null ? null : { pkg: match[1], uid };
+ }
+ 
+ // One complete list per screen. Keep rows that still match in the document
+@@ -2251,6 +2259,18 @@ function syncListRows(parent, rows) {
+ 
+ const queryFields = new WeakMap();
+ const allowRows = new WeakMap();
++// Keep one reference per package, allocating extra storage only for multi-user rows.
++let allowPeers = new Map();
++function indexAllowPeers(list) {
++	const peers = new Map();
++	for (const app of list) {
++		const prev = peers.get(app.pkg);
++		if (!prev) peers.set(app.pkg, app);
++		else if (Array.isArray(prev)) prev.push(app);
++		else peers.set(app.pkg, [prev, app]);
++	}
++	return peers;
++}
+ let allowLoadToken = 0;
+ let loadedSystemFilter = false;
+ function appMatchesQuery(app, query) {
+@@ -2282,13 +2302,15 @@ function buildAppRow(app, exemptions) {
+ 		// reset to the top. Selecting several apps in a row meant
+ 		// hunting for each one again.
+ 		// The whitelist is package-based. Keep different user rows in sync.
+-		for (const item of apps) {
+-			if (item.pkg !== app.pkg) continue;
++		const group = allowPeers.get(app.pkg);
++		const syncPeer = item => {
+ 			const peer = allowRows.get(item);
+-			if (!peer) continue;
+-			peer.checkbox.checked = checkbox.checked;
++			if (!peer) return;
++			if (peer.checkbox.checked !== checkbox.checked) peer.checkbox.checked = checkbox.checked;
+ 			peer.row.classList.toggle("selected", checkbox.checked);
+-		}
++		};
++		if (Array.isArray(group)) group.forEach(syncPeer);
++		else syncPeer(group || app);
+ 		updateHealthList();
+ 	});
+ 
+@@ -2341,8 +2363,10 @@ function renderApps() {
+ 			allowRows.set(app, view);
+ 		}
+ 		const checked = selectedPackages.has(app.pkg);
+-		if (view.checkbox.checked !== checked) view.checkbox.checked = checked;
+-		view.row.classList.toggle("selected", checked);
++		if (view.checkbox.checked !== checked) {
++			view.checkbox.checked = checked;
++			view.row.classList.toggle("selected", checked);
++		}
+ 		(checked ? selected : other).push(view.row);
+ 	}
+ 	syncListRows(appList, selected.concat(other));
+@@ -2394,22 +2418,28 @@ function loadAppsFromNativeBridge(bridge, showSystem) {
+ 	for (let pos = 0; pos < names.length; pos += 128) {
+ 		const chunk = names.slice(pos, pos + 128);
+ 		const wanted = new Set(chunk);
++		const seen = new Set();
+ 		// Retry a partial reply once, requesting only names that were missed.
+ 		for (let attempt = 0; attempt < 2 && wanted.size; attempt++) {
+ 			const infos = parseBridgeJson(bridge.getPackagesInfo(JSON.stringify([...wanted])));
+ 			if (!infos) return null;
+-			const returned = new Set(), seen = new Set();
++			const returned = new Set(), incomplete = new Set();
+ 			for (const info of infos) {
+ 				if (!wanted.has(info?.packageName)) continue;
+ 				const pkg = info.packageName;
+-				const uid = info.uid == null ? "" : String(info.uid);
++				const uid = inventoryUid(info.uid);
++				if (uid === null) {
++					incomplete.add(pkg);
++					continue;
++				}
++				returned.add(pkg);
+ 				const key = pkg + ":" + uid;
+ 				if (seen.has(key)) continue;
+ 				seen.add(key);
+-				returned.add(pkg);
+ 				rows.push({ pkg, uid, label: typeof info.appLabel === "string" ? info.appLabel : "", system: !!info.isSystem });
+ 			}
+-			for (const pkg of returned) wanted.delete(pkg);
++			// One valid user must not mask a malformed sibling row.
++			for (const pkg of returned) if (!incomplete.has(pkg)) wanted.delete(pkg);
+ 		}
+ 		if (wanted.size) return null;
+ 	}
+@@ -2421,8 +2451,10 @@ async function loadAppsFromShell(showSystem) {
+ 	const output = await execShell(command);
+ 	const unique = new Map();
+ 	for (const line of output.split(/\r?\n/)) {
++		if (!line.trim()) continue;
+ 		const app = parsePackageLine(line.trim());
+-		if (app) unique.set(app.pkg + ":" + app.uid, app);
++		if (!app) throw new Error(t("无法读取已安装应用，可点击加载重试。"));
++		unique.set(app.pkg + ":" + app.uid, app);
+ 	}
+ 	if (!unique.size && (showSystem || output.trim()))
+ 		throw new Error(t("无法读取已安装应用，可点击加载重试。"));
+@@ -2466,6 +2498,7 @@ async function loadApps() {
+ 	try {
+ 		const next = await readInstalledApps(showSystem);
+ 		if (token !== allowLoadToken) return;
++		allowPeers = indexAllowPeers(next);
+ 		apps = next;
+ 		loadedSystemFilter = showSystem;
+ 	} catch (error) {
+@@ -2621,7 +2654,7 @@ function updateHealthList() {
+ 	const scope = configuredRuleScope(snapshot);
+ 	const intentionalEmpty = emptyBlacklist(snapshot);
+ 	const targets = collectPaths();
+-	const selected = scope === "allow" ? [...selectedPackages] : [];
++	const selectedCount = scope === "allow" ? selectedPackages.size : 0;
+ 	const directUids = scope === "allow" ? linesFromText(allowUidText || "") : [];
+ 	const allowSystemUids = scope === "allow" ? collectAllowSystemUids() : [];
+ 	const sysUids = linesFromText((snapshot.sysDenyUids || "").replace(/,/g, "\n"));
+@@ -2736,13 +2769,13 @@ function updateHealthList() {
+ 				 : intentionalEmpty ? t("没有启用的应用路径，黑名单不会对任何应用生效。")
+ 					: t("逐应用规则尚未收到内核确认。") });
+ 	} else {
+-		if ((scope === "deny" || scope === "allow") && selected.length === 0 && directUids.length === 0 && allowSystemUids.length === 0 && sysUids.length === 0) {
++		if ((scope === "deny" || scope === "allow") && selectedCount === 0 && directUids.length === 0 && allowSystemUids.length === 0 && sysUids.length === 0) {
+ 			const listName = scope === "allow" ? t("白名单") : t("黑名单");
+ 			items.push({ level: "bad", title: t(`{0}为空`, [listName]), body: t(`{0} 模式下没有包名或 UID，service.sh 会跳过加载。`, [scope]) });
+ 		} else if (scope === "deny" || scope === "allow") {
+ 			const listName = scope === "allow" ? t("白名单") : t("黑名单");
+ 			const systemPart = scope === "allow" ? t(`，系统 UID {0} 个`, [allowSystemUids.length]) : "";
+-			items.push({ level: "ok", title: t(`{0}模式有目标`, [listName]), body: t(`包名 {0} 个，直接 UID {1} 个{2}。`, [selected.length, directUids.length, systemPart]) });
++			items.push({ level: "ok", title: t(`{0}模式有目标`, [listName]), body: t(`包名 {0} 个，直接 UID {1} 个{2}。`, [selectedCount, directUids.length, systemPart]) });
+ 		}
+ 
+ 		if (targets.length === 0 && !autoSceneEnabled) {
+@@ -6381,8 +6414,32 @@ function currentWaitSeconds() {
+ 	return DEFAULT_WAIT_SECONDS;
+ }
+ 
++// Read once after startup, outside the configuration request queue.
++// Only valid version= lines may update the UI. Diagnostics can retry a failed read.
++let installedVersion = "";
++let versionRequest = null;
++function readModuleVersion() {
++	if (installedVersion) return Promise.resolve(installedVersion);
++	if (versionRequest) return versionRequest;
++	versionRequest = Promise.resolve().then(() => execShell(`grep '^version=' ${shellQuote(MODDIR + "/module.prop")} 2>/dev/null | head -n1`, { timeoutMs: 2500 }))
++		.then(raw => {
++			const match = /^version=([vV]?\d[0-9A-Za-z._+-]{0,39})$/.exec(firstLine(raw));
++			if (!match) return "";
++			installedVersion = match[1];
++			const label = "v" + installedVersion.replace(/^v/i, "");
++			document.title = "PathMask " + label;
++			const el = $("#moduleVersion");
++			if (el) {
++				el.textContent = label;
++				el.hidden = false;
++			}
++			return installedVersion;
++		}).catch(() => "").finally(() => { versionRequest = null; });
++	return versionRequest;
++}
++
+ async function refreshDiagnostics() {
+-	const [, statusLog, configLog, scriptProbe, modulePropRaw] = await Promise.all([
++	const [, statusLog, configLog, scriptProbe, moduleProp] = await Promise.all([
+ 		refreshConfig(),
+ 		safeExec(`
+ echo '--- basic ---'
+@@ -6484,7 +6541,7 @@ true
+ 		// scriptLogReasonText() at render time so it follows a language
+ 		// switch like every other report line.
+ 		probeExec(`logcat -d -s pathmask nohello 2>&1 | tail -n 300`),
+-		safeExec(`grep '^version=' ${shellQuote(MODDIR + "/module.prop")} 2>/dev/null | head -n1`),
++		readModuleVersion(),
+ 	]);
+ 	let scriptLog = "";
+ 	let scriptLogDetail = "";
+@@ -6495,8 +6552,6 @@ true
+ 		scriptLogDetail = scriptProbe.stderr || scriptProbe.error || `errno=${scriptProbe.errno}`;
+ 	}
+ 
+-	const moduleProp = (firstLine(modulePropRaw) || "").replace(/^version=/, "");
+-
+ 	// Snapshot has the latest config-driven facts; gather kernel /
+ 	// module / dmesg signals next, then run the verdict engine and
+ 	// build the layered report.
+@@ -7291,7 +7346,7 @@ $("#dismissMigrationBtn")?.addEventListener("click", () => {
+ updateRuleModeView();
+ 
+ try {
+-	runReadAction("refresh", t("正在读取配置..."), refreshConfig).catch((error) => {
++	runReadAction("refresh", t("正在读取配置..."), refreshConfig).then(() => readModuleVersion()).catch((error) => {
+ 		statusText.textContent = t("读取失败");
+ 		showToast(error.message);
+ 	});
+diff --git a/ksu-module/webroot/index.html b/ksu-module/webroot/index.html
+index 0e3fa10..2a99225 100644
+--- a/ksu-module/webroot/index.html
++++ b/ksu-module/webroot/index.html
+@@ -3,7 +3,7 @@
+ <head>
+ 	<meta charset="utf-8">
+ 	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+-	<title>PathMask v2.9.6</title>
++	<title>PathMask</title>
+ 	<link rel="stylesheet" href="./theme.css">
+ 	<link rel="stylesheet" href="./style.css">
+ 	<link rel="stylesheet" href="./app-directory.css">
+@@ -19,7 +19,7 @@
+ 					</svg>
+ 				</span>
+ 				<div class="appHeading">
+-					<h1><span>PathMask</span><small>v2.9.6</small></h1>
++					<h1><span>PathMask</span><small id="moduleVersion" hidden></small></h1>
+ 					<p id="statusText" data-i18n>正在读取状态...</p>
+ 				</div>
+ 			</div>
+diff --git a/tools/tests/webui/smoke.test.mjs b/tools/tests/webui/smoke.test.mjs
+index 47082a4..6608382 100644
+--- a/tools/tests/webui/smoke.test.mjs
++++ b/tools/tests/webui/smoke.test.mjs
+@@ -2920,6 +2920,18 @@ test("review: long package lists render in full immediately and search across al
+ 		page.$("#dock-apps").click();
+ 		await waitFor(page, () => page.$$(".directoryRow").length === 217, "directory renders all packages");
+ 		assert(!page.$("#directoryMoreBtn"), "hide directory pager when all items shown");
++		page.$("#openBatchPathsBtn").click();
++		await waitFor(page, () => page.$$("#batchTargetList li").length === 217, "batch renders all packages");
++		assert(!page.$("#batchMoreBtn"), "batch has no pager");
++		page.$("#batchSelectVisibleBtn").click();
++		assertEqual(page.$$("#batchTargetList input:checked").length, 217, "all 217 selected");
++		const search = page.$("#batchTargetSearch");
++		search.value = "pkg216";
++		search.dispatchEvent(new page.window.Event("input", { bubbles: true }));
++		assertEqual(page.$$("#batchTargetList input:checked").length, 1, "last item survives filtering");
++		search.value = "";
++		search.dispatchEvent(new page.window.Event("input", { bubbles: true }));
++		assertEqual(page.$$("#batchTargetList input:checked").length, 217, "full selection retained");
+ 	} finally { await settle(page); page.close(); }
+ });
+ 
+@@ -3093,6 +3105,140 @@ test("R3: shared UID index keeps different users and ambiguous owners separate",
+ });
+ 
+ 
++for (const [raw, expected] of [
++	["version=2.9.5", "v2.9.5"],
++	["version=2.9.6\r\n", "v2.9.6"],
++	["version=v2.9.6-R3", "v2.9.6-R3"],
++	["version=<i>2.9.6</i>", ""],
++]) {
++	test("UI version: " + JSON.stringify(raw), async () => {
++		const page = await bootReady(await bootPage({stub:{respond: cmd =>
++			cmd.includes("grep '^version='") ? {stdout:raw} : undefined}}));
++		try {
++			await settle(page);
++			const el = page.$("#moduleVersion");
++			assertEqual(el.hidden, !expected, "label visibility");
++			assertEqual(el.textContent, expected, "installed version");
++			assertEqual(page.window.document.title, expected ? "PathMask " + expected : "PathMask", "title");
++			assertEqual(page.thrown.length, 0, "no startup errors");
++		} finally { page.close(); }
++	});
++}
++
++test("UI version: failed read retries in diagnostics, then reuses the result", async () => {
++	let count = 0;
++	const page = await bootReady(await bootPage({stub:{respond: cmd => {
++		if (cmd.includes("grep '^version='")) return ++count === 1 ? {errno:1,stderr:"not ready"} : {stdout:"version=2.9.6"};
++	}}}));
++	try {
++		await settle(page);
++		assert(page.$("#moduleVersion").hidden, "failed read does not display a stale version");
++		for (let i = 0; i < 2; i++) {
++			page.$("#runDiagnosticBtn").click();
++			await waitFor(page, () => !page.$("#runDiagnosticBtn").disabled && page.$("#reportOutput").value.includes("2.9.6"), "version in report");
++			await settle(page);
++		}
++		assertEqual(count, 2, "one failure and one successful read");
++		assertEqual(page.$("#moduleVersion").textContent, "v2.9.6", "diagnostic retry updates heading");
++	} finally { await settle(page); page.close(); }
++});
++
++test("2.9.6: retry missing and invalid UIDs without dropping complete rows", async () => {
++	const page = await bootReady(await bootPage());
++	try {
++		const calls = [];
++		page.stub.ksu.listPackages = () => JSON.stringify(["org.good", "org.incomplete", "org.invalid"]);
++		page.stub.ksu.getPackagesInfo = json => {
++			calls.push(JSON.parse(json));
++			return JSON.stringify(calls.length === 1 ? [
++				{packageName:"org.good",uid:10011}, {packageName:"org.incomplete"}, {packageName:"org.invalid",uid:2147483648}
++			] : [{packageName:"org.incomplete",uid:"10012"},{packageName:"org.invalid",uid:10013}]);
++		};
++		page.$("#loadAppsBtn").click();
++		await waitFor(page, () => !page.pm().busy && page.$$("#appList label").length === 3,"complete inventory");
++		assertEqual(JSON.stringify(calls[1]),'["org.incomplete","org.invalid"]',"retry only broken entries");
++		assert(page.$("#appList").textContent.includes("10012") && page.$("#appList").textContent.includes("10013"),"complete UIDs");
++	} finally { await settle(page); page.close(); }
++});
++
++test("2.9.6: all rows for one package stay linked through a UID search", async () => {
++	const page = await bootReady(await bootPage());
++	try {
++		page.stub.ksu.listPackages = () => '["org.multi","org.single"]';
++		page.stub.ksu.getPackagesInfo = () => JSON.stringify([
++			...[10123,1010123,1110123].map(uid => ({packageName:"org.multi", uid})), {packageName:"org.single",uid:10124}
++		]);
++		page.$("#loadAppsBtn").click();
++		await waitFor(page, () => page.$$("#appList input").length === 4, "three users and a separate package");
++		const input = page.$("#searchInput");
++		input.value = "1110123";
++		input.dispatchEvent(new page.window.Event("input"));
++		assertEqual(page.$$("#appList input").length,1,"one user matches");
++		page.$("#appList input").click();
++		input.value = "";
++		input.dispatchEvent(new page.window.Event("input"));
++		assertEqual(page.$$("#appList input:checked").length,3,"all users of that package selected");
++		assert(!page.$$("#appList input")[3].checked,"other package not selected");
++	} finally { await settle(page); page.close(); }
++});
++
++test("R3 UI: mixed valid and invalid user rows retry once, retaining all valid UIDs", async () => {
++	const page = await bootReady(await bootPage());
++	try {
++		const calls = [];
++		page.stub.ksu.listPackages = () => '["org.multi","org.single"]';
++		page.stub.ksu.getPackagesInfo = raw => {
++			calls.push(JSON.parse(raw));
++			return JSON.stringify(calls.length === 1 ? [
++				{packageName:"org.multi", uid:10123}, {packageName:"org.multi", uid:-1},
++				{packageName:"org.single", uid:0}
++			] : [{packageName:"org.multi", uid:"10123"}, {packageName:"org.multi", uid:1010123}]);
++		};
++		page.$("#loadAppsBtn").click();
++		await waitFor(page, () => page.$$("#appList label").length === 3, "valid sibling retry");
++		assertEqual(JSON.stringify(calls), '[["org.multi","org.single"],["org.multi"]]', "retry only mixed package");
++		assertEqual(page.$$("#appList .uid").map(el => el.textContent).sort().join(","), "0,1010123,10123", "distinct valid users");
++	} finally { await settle(page); page.close(); }
++});
++
++test("R3 UI: malformed fallback list keeps selection, filters and earlier directory", async () => {
++	let bad = false;
++	const page = await bootReady(await bootPage({stub:{respond(cmd) {
++		if (bad && cmd.startsWith("pm list packages -U"))
++			return {stdout:"package:org.half uid:10122\npackage:org.bad uid:2147483648\n"};
++	}}}));
++	try {
++		page.$("#dock-apps").click();
++		await waitFor(page, () => page.$$("#directoryList li").length === 3, "directory loaded");
++		page.$("#openBatchPathsBtn").click();
++		page.$("#batchTargetList input").click();
++		const key = page.$("#batchTargetList input").dataset.batchKey;
++		bad = true;
++		page.stub.ksu.getPackagesInfo = () => "[]";
++		page.$("#batchSystemInput").click();
++		await waitFor(page, () => page.$("#toast").textContent.includes("已保留上次") && page.$$("#batchTargetList li").length === 3, "restored batch state");
++		assert(!page.$("#batchSystemInput").checked && !page.$("#directorySystemInput").checked, "both toggles restored");
++		assertEqual(page.$("#batchTargetList input:checked").dataset.batchKey,key,"selection retained");
++		page.$("#batchBackBtn").click();
++		assertEqual(page.$$("#directoryList li").length,3,"old directory available");
++	} finally { await settle(page); page.close(); }
++});
++
++test("R3 UI: a permanently invalid native UID falls back to the package manager", async () => {
++	let calls = 0;
++	const page = await bootReady(await bootPage({stub:{respond(cmd) {
++		if (cmd === "pm list packages -U -3") return {stdout:"package:org.real uid:10122\n"};
++	}}}));
++	try {
++		page.stub.ksu.listPackages = () => '["org.real"]';
++		page.stub.ksu.getPackagesInfo = () => { calls++; return '[{"packageName":"org.real","uid":false}]'; };
++		page.$("#loadAppsBtn").click();
++		await waitFor(page, () => page.$$("#appList label").length === 1, "fallback read");
++		assertEqual(calls,2,"retry exactly once");
++		assertEqual(page.$("#appList .uid").textContent,"10122","valid fallback UID");
++	} finally { await settle(page); page.close(); }
++});
++
+ let failed = 0;
+ // SMOKE_FILTER=<substring> runs only the matching checks (local debugging).
+ const only = process.env.SMOKE_FILTER || "";
+diff --git a/tools/tests/webui/storage.test.mjs b/tools/tests/webui/storage.test.mjs
+index d718e58..016dd3d 100644
+--- a/tools/tests/webui/storage.test.mjs
++++ b/tools/tests/webui/storage.test.mjs
+@@ -62,6 +62,13 @@ try {
+ 	assert.equal(loaded.profiles.size,1500);
+ 	assert.equal(codec.encodeRules(loaded.profiles).pathCount,4500);
+ 	console.log("PASS real snapshot",Buffer.byteLength(text),"bytes, 1500 profiles, 4500 paths");
++	const many = "app 0 org.example.large 1 0\n" + Array.from({length:1025}, (_,i) => "path /sample/"+i+"\n").join("");
++	writeFileSync(files.appProfiles,many);
++	const large = await ctx.readAppProfileConfig();
++	assert.equal(large.profiles.get("0:org.example.large").paths.length,1025);
++	assert.equal(codec.encodeRules(large.profiles).text,many);
++	writeFileSync(files.appProfiles,text);
++	console.log("PASS one profile with 1025 paths round-trips without a 256 path cap");
+ 	fault="truncate";
+ 	await assert.rejects(ctx.readAppProfileConfig());
+ 	fault="";
+diff --git a/tools/tests/webui/check-full-list.py b/tools/tests/webui/check-full-list.py
+new file mode 100644
+index 0000000..d485316
+--- /dev/null
++++ b/tools/tests/webui/check-full-list.py
+@@ -0,0 +1,60 @@
++"""Optional Chromium test. Run with Python Playwright and a local Chromium binary."""
++import os
++from pathlib import Path
++from playwright.sync_api import sync_playwright
++
++here = Path(__file__).resolve().parent
++root = here.parents[2] / 'ksu-module' / 'webroot'
++stub = (here / 'ksu-stub.mjs').read_text(encoding='utf-8').replace('export ', '')
++with sync_playwright() as pw:
++    browser = pw.chromium.launch(headless=True, executable_path=os.environ.get("CHROMIUM") or None,
++                                 args=['--disable-gpu', '--disable-dev-shm-usage'])
++    page = browser.new_page(viewport={'width':412,'height':890})
++    errors = []
++    page.on('pageerror', lambda error: errors.append(str(error)))
++    page.route("**/*", lambda route: route.continue_() if route.request.url.startswith("file:") else route.abort())
++    page.add_init_script('(() => {\n' + stub + """
++        window.ksu = createKsuStub({window}).ksu;
++        const names = Array.from({length:1500}, (_,i) => "org.example.pkg" + String(i).padStart(4, '0'));
++        window.ksu.listPackages = () => JSON.stringify(names);
++        window.ksu.getPackagesInfo = raw => JSON.stringify(JSON.parse(raw).map(packageName =>
++            ({packageName,appLabel:packageName,uid:10000 + Number(packageName.slice(-4)),isSystem:false})));
++    })();""")
++    page.goto((root/'index.html').as_uri())
++    page.wait_for_function("document.title === 'PathMask v2.9.6'", timeout=10000)
++    for button, rows, search in [('loadAppsBtn','#appList .appRow','searchInput'),
++                                  ('dock-apps','#directoryList .directoryRow','directorySearch'),
++                                  ('openBatchPathsBtn','#batchTargetList li','batchTargetSearch')]:
++        page.evaluate("id => document.getElementById(id).click()",button)
++        page.wait_for_function("s => document.querySelectorAll(s).length === 1500",arg=rows,timeout=12000)
++        for value, count in [('pkg1499',1),('',1500)]:
++            page.evaluate("""([id,value]) => {const el=document.getElementById(id); el.value=value;
++                el.dispatchEvent(new Event('input',{bubbles:true}));}""",[search,value])
++            page.wait_for_function("([s,n]) => document.querySelectorAll(s).length === n",arg=[rows,count],timeout=5000)
++        print("PASS", rows, "1500 -> 1 -> 1500")
++        if button == "loadAppsBtn":
++            # Count only accesses to inventory package fields during the click.
++            # Undo the instrumentation before loading the other two screens.
++            reads = page.evaluate("""() => {
++                let count = 0;
++                const previous = apps.map(app => Object.getOwnPropertyDescriptor(app, 'pkg'));
++                try {
++                    apps.forEach((app,i) => Object.defineProperty(app, 'pkg', {
++                        configurable:true, get(){ count++; return previous[i].value; }
++                    }));
++                    const box = document.querySelector('#appList input');
++                    box.click();
++                    if (!box.checked || document.querySelectorAll('#appList .selected').length !== 1)
++                        throw Error('Whitelist selection did not update');
++                    return count;
++                } finally {
++                    apps.forEach((app,i) => Object.defineProperty(app, 'pkg', previous[i]));
++                }
++            }""")
++            print("Whitelist package field reads for one click:", reads)
++            assert reads < 10, "Whitelist click scanned the inventory"
++    page.evaluate("document.querySelector('#batchSelectVisibleBtn').click()")
++    assert page.locator('#batchTargetList input:checked').count() == 1500
++    assert not errors, errors
++    print("PASS 1500 selected, no page errors", browser.version)
++    browser.close()

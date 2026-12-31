@@ -12,7 +12,9 @@
  * Run: node tools/tests/webui/smoke.test.mjs
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { JSDOM } from "jsdom";
@@ -1905,6 +1907,29 @@ test("pre-apply missing literal path dialog supports prune, disable, and cancel"
 	}
 });
 
+// Exercise the generated transaction shell instead of assuming a series of
+// successful writes. Only the local fixture directory is accessible here.
+function configFixture(conf) {
+	const root = "/data/adb/pathmask";
+	const dir = mkdtempSync(join(tmpdir(), "pm-config-"));
+	for (const [path, text] of Object.entries(conf)) writeFileSync(join(dir, path.slice(root.length + 1)), text);
+	return {
+		close: () => rmSync(dir, { recursive: true, force: true }),
+		respond(command) {
+			if (command.includes(".last-reset-backup") && command.includes("echo yes"))
+				return { stdout: existsSync(join(dir, ".last-reset-backup")) ? "yes" : "" };
+			if (!command.includes("finish_config()") && !command.includes(".prune-write.")) return;
+			const script = command.replaceAll(root, dir);
+			assert(!/\/data\/adb|insmod |rmmod |\/sys\/module/.test(script), "fixture path isolation");
+			const result = spawnSync("/bin/sh", ["-c", script], { cwd: dir, encoding: "utf8" });
+			for (const key of Object.keys(conf)) if (key.endsWith(".conf")) delete conf[key];
+			for (const name of readdirSync(dir))
+				if (name.endsWith(".conf")) conf[root + "/" + name] = readFileSync(join(dir, name), "utf8");
+			return { stdout: result.stdout.replaceAll(dir, root), errno: result.status, stderr: result.stderr };
+		},
+	};
+}
+
 test("reset confirmation modal backs up config and undo restores it", async () => {
 	const root = "/data/adb/pathmask/";
 	const conf = {
@@ -1912,31 +1937,8 @@ test("reset confirmation modal backs up config and undo restores it", async () =
 		[root + "global_target_path.conf"]: "/data/local/tmp/before-reset\n",
 		[root + "boot_state"]: "state=loaded\nrule_mode=global",
 	};
-	const backup = {};
-	const stagedRef = { value: "" };
-	const page = await bootReady(await bootPage({
-		stub: {
-			conf,
-			respond(command) {
-				if (command.includes(".last-reset-backup") && command.includes("cp ")) {
-					if (command.includes('for f in "$bdir"/*.conf')) {
-						for (const [k, v] of Object.entries(backup)) conf[k] = v;
-						for (const k of Object.keys(backup)) delete backup[k];
-						return { stdout: "OK\n" };
-					}
-					for (const [k, v] of Object.entries(conf)) {
-						if (k.endsWith(".conf")) backup[k] = v;
-					}
-					return { stdout: "" };
-				}
-				if (command.includes("[ -d ") && command.includes(".last-reset-backup") && command.includes("echo yes")) {
-					return { stdout: Object.keys(backup).length ? "yes\n" : "" };
-				}
-				const written = applyShellConfWrite(command, conf, stagedRef);
-				if (written) return written;
-			},
-		},
-	}));
+	const fixture = configFixture(conf);
+	const page = await bootReady(await bootPage({stub:{conf, respond:fixture.respond}}));
 	try {
 		assertEqual(page.$("#undoResetBtn").hidden, true, "undo button hidden initially");
 		page.$("#dock-settings").click();
@@ -1968,12 +1970,14 @@ test("reset confirmation modal backs up config and undo restores it", async () =
 	} finally {
 		await settle(page);
 		page.close();
+		fixture.close();
 	}
 });
 
-test("prune stale configs removes uninstalled apps and missing paths while sparing globs and active global mode", async () => {
+for (const appsOnly of [true, false, "truncated", "changed"]) test("prune removes uninstalled apps with explicit missing-path choice, appsOnly=" + appsOnly, async () => {
 	const root = "/data/adb/pathmask/";
 	let runningMode = "deny";
+	let queries = 0;
 	const conf = {
 		[root + "rule_mode.conf"]: "deny",
 		[root + "boot_state"]: "state=loaded\nrule_mode=deny",
@@ -1987,8 +1991,9 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
 		].join("\n") + "\n",
 		[root + "allow_packages.conf"]: "luna.safe.luna\ncom.uninstalled.allow\n",
 		[root + "global_target_path.conf"]: "/data/local/tmp/global-miss\n",
+		[root + "allow_target_path.conf"]: "",
 	};
-	const stagedRef = { value: "" };
+	const fixture = configFixture(conf);
 	const page = await bootReady(await bootPage({
 		stub: {
 			conf,
@@ -1998,25 +2003,16 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
 					const body = conf[root + "app_profiles.conf"] || "";
 					return { stdout: "a".repeat(64) + " " + Buffer.byteLength(body) + "\n" + Buffer.from(body).toString("base64") };
 				}
-				if (command.includes("profile-write.mock00/candidate' '/data/adb/pathmask/app_profiles.conf'")) {
-					conf[root + "app_profiles.conf"] = stagedRef.value;
-					return { stdout: "" };
-				}
-				if (command.includes('mv "$candidate"') || command.includes("PATHMASK_APP_PROFILES_OK")) {
-					conf[root + "app_profiles.conf"] = stagedRef.value;
-					return { stdout: "PATHMASK_APP_PROFILES_OK 12345 1\n" };
-				}
 				if (command.includes("#PM_PROFILE_PROBE")) {
 					return { stdout: "OK\t/data/local/tmp/ok\nMISS\t/data/local/tmp/missing\nMISS\t/data/local/tmp/global-miss\n" };
 				}
-				if (command.includes("list packages --user 0")) {
-					return { stdout: "package:luna.safe.luna uid:10123\n" };
+				if (command.includes("PM_BEGIN 0")) {
+					queries++;
+					const reinstalled = appsOnly === "changed" && queries > 1 ? "package:com.uninstalled.app uid:10124\n" : "";
+					return { stdout: "PM_BEGIN 0\npackage:luna.safe.luna uid:10123\n" + reinstalled +
+						(appsOnly === "truncated" ? "" : "PM_END 0\n") };
 				}
-				if (command.includes(".last-reset-backup") && command.includes("cp ")) {
-					return { stdout: "" };
-				}
-				const written = applyShellConfWrite(command, conf, stagedRef);
-				if (written) return written;
+				return fixture.respond(command);
 			},
 		},
 	}));
@@ -2024,6 +2020,12 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
 		page.$("#dock-settings").click();
 		page.$('.tab[data-tab="diagnosis"]').click();
 		page.$("#pruneStaleBtn").click();
+		if (appsOnly === "truncated") {
+			await waitFor(page, () => page.$("#toast").textContent.includes("应用列表读取不完整"), "truncated package warning");
+			assert(page.$("#confirmModal").hidden, "no deletion proposed for partial package output");
+			assert(conf[root + "app_profiles.conf"].includes("com.uninstalled.app"), "keeps config after truncated read");
+			return;
+		}
 		await waitFor(page, () => page.$("#confirmModal").hidden === false, "prune modal opens");
 		const listText = page.$("#confirmModalList").textContent;
 		assert(listText.includes("com.uninstalled.app"), "flags uninstalled blacklist app");
@@ -2032,17 +2034,23 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
 		assert(listText.includes("/data/local/tmp/global-miss"), "flags missing global path when deny active");
 		assert(!listText.includes("dir:/dev/???/scene_mode_category"), "spares wildcard rule");
 
-		page.$$("#confirmModalActions button").find(b => b.textContent.includes("确认移除")).click();
-		await waitFor(page, () => page.$("#toast").textContent.includes("已移除 2 个过时应用与 2 条失效路径"), "prune toast reports exact removals");
+		page.$$("#confirmModalActions button").find(b => b.textContent.includes(appsOnly ? "仅移除已卸载应用" : "删除所列项目（含暂缺路径）")).click();
+		if (appsOnly === "changed") {
+			await waitFor(page, () => page.$("#toast").textContent.includes("配置已发生变化"), "reinstalled during prompt");
+			assert(conf[root + "app_profiles.conf"].includes("com.uninstalled.app"), "keeps newly reinstalled app");
+			return;
+		}
+		await waitFor(page, () => page.$("#toast").textContent.includes("已移除 2 个过时应用与 " + (appsOnly ? 0 : 2) + " 条失效路径"), "prune toast reports exact removals");
 		assert(conf[root + "app_profiles.conf"].includes("luna.safe.luna"), "keeps installed app");
 		assert(conf[root + "app_profiles.conf"].includes("dir:/dev/???/scene_mode_category"), "keeps wildcard path");
-		assert(!conf[root + "app_profiles.conf"].includes("/data/local/tmp/missing"), "removes missing literal path");
+		assertEqual(conf[root + "app_profiles.conf"].includes("/data/local/tmp/missing"), appsOnly, "per-app removal choice");
 		assert(!conf[root + "app_profiles.conf"].includes("com.uninstalled.app"), "removes uninstalled app");
 		assertEqual(conf[root + "allow_packages.conf"].trim(), "luna.safe.luna", "removes uninstalled whitelist pkg");
-		assertEqual(conf[root + "global_target_path.conf"].trim(), "", "removes missing global path");
+		assertEqual(conf[root + "global_target_path.conf"].trim(), appsOnly ? "/data/local/tmp/global-miss" : "", "global removal choice");
 	} finally {
 		await settle(page);
 		page.close();
+		fixture.close();
 	}
 });
 
@@ -2912,6 +2920,18 @@ test("review: long package lists render in full immediately and search across al
 		page.$("#dock-apps").click();
 		await waitFor(page, () => page.$$(".directoryRow").length === 217, "directory renders all packages");
 		assert(!page.$("#directoryMoreBtn"), "hide directory pager when all items shown");
+		page.$("#openBatchPathsBtn").click();
+		await waitFor(page, () => page.$$("#batchTargetList li").length === 217, "batch renders all packages");
+		assert(!page.$("#batchMoreBtn"), "batch has no pager");
+		page.$("#batchSelectVisibleBtn").click();
+		assertEqual(page.$$("#batchTargetList input:checked").length, 217, "all 217 selected");
+		const search = page.$("#batchTargetSearch");
+		search.value = "pkg216";
+		search.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+		assertEqual(page.$$("#batchTargetList input:checked").length, 1, "last item survives filtering");
+		search.value = "";
+		search.dispatchEvent(new page.window.Event("input", { bubbles: true }));
+		assertEqual(page.$$("#batchTargetList input:checked").length, 217, "full selection retained");
 	} finally { await settle(page); page.close(); }
 });
 
@@ -3084,6 +3104,196 @@ test("R3: shared UID index keeps different users and ambiguous owners separate",
 	} finally { await settle(page); page.close(); }
 });
 
+
+for (const [raw, expected] of [
+	["version=2.9.5", "v2.9.5"],
+	["version=2.9.6\r\n", "v2.9.6"],
+	["version=v2.9.6-R3", "v2.9.6-R3"],
+	["version=<i>2.9.6</i>", ""],
+]) {
+	test("UI version: " + JSON.stringify(raw), async () => {
+		const page = await bootReady(await bootPage({stub:{respond: cmd =>
+			cmd.includes("grep '^version='") ? {stdout:raw} : undefined}}));
+		try {
+			await settle(page);
+			const el = page.$("#moduleVersion");
+			assertEqual(el.hidden, !expected, "label visibility");
+			assertEqual(el.textContent, expected, "installed version");
+			assertEqual(page.window.document.title, expected ? "PathMask " + expected : "PathMask", "title");
+			assertEqual(page.thrown.length, 0, "no startup errors");
+		} finally { page.close(); }
+	});
+}
+
+test("UI version: failed read retries in diagnostics, then reuses the result", async () => {
+	let count = 0;
+	const page = await bootReady(await bootPage({stub:{respond: cmd => {
+		if (cmd.includes("grep '^version='")) return ++count === 1 ? {errno:1,stderr:"not ready"} : {stdout:"version=2.9.6"};
+	}}}));
+	try {
+		await settle(page);
+		assert(page.$("#moduleVersion").hidden, "failed read does not display a stale version");
+		for (let i = 0; i < 2; i++) {
+			page.$("#runDiagnosticBtn").click();
+			await waitFor(page, () => !page.$("#runDiagnosticBtn").disabled && page.$("#reportOutput").value.includes("2.9.6"), "version in report");
+			await settle(page);
+		}
+		assertEqual(count, 2, "one failure and one successful read");
+		assertEqual(page.$("#moduleVersion").textContent, "v2.9.6", "diagnostic retry updates heading");
+	} finally { await settle(page); page.close(); }
+});
+
+test("2.9.6: retry missing and invalid UIDs without dropping complete rows", async () => {
+	const page = await bootReady(await bootPage());
+	try {
+		const calls = [];
+		page.stub.ksu.listPackages = () => JSON.stringify(["org.good", "org.incomplete", "org.invalid"]);
+		page.stub.ksu.getPackagesInfo = json => {
+			calls.push(JSON.parse(json));
+			return JSON.stringify(calls.length === 1 ? [
+				{packageName:"org.good",uid:10011}, {packageName:"org.incomplete"}, {packageName:"org.invalid",uid:2147483648}
+			] : [{packageName:"org.incomplete",uid:"10012"},{packageName:"org.invalid",uid:10013}]);
+		};
+		page.$("#loadAppsBtn").click();
+		await waitFor(page, () => !page.pm().busy && page.$$("#appList label").length === 3,"complete inventory");
+		assertEqual(JSON.stringify(calls[1]),'["org.incomplete","org.invalid"]',"retry only broken entries");
+		assert(page.$("#appList").textContent.includes("10012") && page.$("#appList").textContent.includes("10013"),"complete UIDs");
+	} finally { await settle(page); page.close(); }
+});
+
+test("2.9.6: all rows for one package stay linked through a UID search", async () => {
+	const page = await bootReady(await bootPage());
+	try {
+		page.stub.ksu.listPackages = () => '["org.multi","org.single"]';
+		page.stub.ksu.getPackagesInfo = () => JSON.stringify([
+			...[10123,1010123,1110123].map(uid => ({packageName:"org.multi", uid})), {packageName:"org.single",uid:10124}
+		]);
+		page.$("#loadAppsBtn").click();
+		await waitFor(page, () => page.$$("#appList input").length === 4, "three users and a separate package");
+		const input = page.$("#searchInput");
+		input.value = "1110123";
+		input.dispatchEvent(new page.window.Event("input"));
+		assertEqual(page.$$("#appList input").length,1,"one user matches");
+		page.$("#appList input").click();
+		input.value = "";
+		input.dispatchEvent(new page.window.Event("input"));
+		assertEqual(page.$$("#appList input:checked").length,3,"all users of that package selected");
+		assert(!page.$$("#appList input")[3].checked,"other package not selected");
+	} finally { await settle(page); page.close(); }
+});
+
+test("R3 UI: mixed valid and invalid user rows retry once, retaining all valid UIDs", async () => {
+	const page = await bootReady(await bootPage());
+	try {
+		const calls = [];
+		page.stub.ksu.listPackages = () => '["org.multi","org.single"]';
+		page.stub.ksu.getPackagesInfo = raw => {
+			calls.push(JSON.parse(raw));
+			return JSON.stringify(calls.length === 1 ? [
+				{packageName:"org.multi", uid:10123}, {packageName:"org.multi", uid:-1},
+				{packageName:"org.single", uid:0}
+			] : [{packageName:"org.multi", uid:"10123"}, {packageName:"org.multi", uid:1010123}]);
+		};
+		page.$("#loadAppsBtn").click();
+		await waitFor(page, () => page.$$("#appList label").length === 3, "valid sibling retry");
+		assertEqual(JSON.stringify(calls), '[["org.multi","org.single"],["org.multi"]]', "retry only mixed package");
+		assertEqual(page.$$("#appList .uid").map(el => el.textContent).sort().join(","), "0,1010123,10123", "distinct valid users");
+	} finally { await settle(page); page.close(); }
+});
+
+test("R3 UI: malformed fallback list keeps selection, filters and earlier directory", async () => {
+	let bad = false;
+	const page = await bootReady(await bootPage({stub:{respond(cmd) {
+		if (bad && cmd.startsWith("pm list packages -U"))
+			return {stdout:"package:org.half uid:10122\npackage:org.bad uid:2147483648\n"};
+	}}}));
+	try {
+		page.$("#dock-apps").click();
+		await waitFor(page, () => page.$$("#directoryList li").length === 3, "directory loaded");
+		page.$("#openBatchPathsBtn").click();
+		page.$("#batchTargetList input").click();
+		const key = page.$("#batchTargetList input").dataset.batchKey;
+		bad = true;
+		page.stub.ksu.getPackagesInfo = () => "[]";
+		page.$("#batchSystemInput").click();
+		await waitFor(page, () => page.$("#toast").textContent.includes("已保留上次") && page.$$("#batchTargetList li").length === 3, "restored batch state");
+		assert(!page.$("#batchSystemInput").checked && !page.$("#directorySystemInput").checked, "both toggles restored");
+		assertEqual(page.$("#batchTargetList input:checked").dataset.batchKey,key,"selection retained");
+		page.$("#batchBackBtn").click();
+		assertEqual(page.$$("#directoryList li").length,3,"old directory available");
+	} finally { await settle(page); page.close(); }
+});
+
+test("R3 UI: a permanently invalid native UID falls back to the package manager", async () => {
+	let calls = 0;
+	const page = await bootReady(await bootPage({stub:{respond(cmd) {
+		if (cmd === "pm list packages -U -3") return {stdout:"package:org.real uid:10122\n"};
+	}}}));
+	try {
+		page.stub.ksu.listPackages = () => '["org.real"]';
+		page.stub.ksu.getPackagesInfo = () => { calls++; return '[{"packageName":"org.real","uid":false}]'; };
+		page.$("#loadAppsBtn").click();
+		await waitFor(page, () => page.$$("#appList label").length === 1, "fallback read");
+		assertEqual(calls,2,"retry exactly once");
+		assertEqual(page.$("#appList .uid").textContent,"10122","valid fallback UID");
+	} finally { await settle(page); page.close(); }
+});
+
+test("R4 Shell: one comma-separated line populates distinct users in all three lists", async () => {
+	const output = "package:com.tencent.mm uid:10234,99910234\r\n" +
+		"package:com.tencent.mm uid:99910234,1010234,10234\npackage:org.single uid:10125\n";
+	const page = await bootReady(await bootPage({stub:{withoutNativePackages:true,respond(cmd) {
+		if (cmd.startsWith("pm list packages -U")) return {stdout:output};
+	}}}));
+	try {
+		page.$("#loadAppsBtn").click();
+		await waitFor(page, () => !page.pm().busy, "shell read finished");
+		assertEqual(page.pm().apps.length,4,"one row per unique package and UID");
+		const uids = page.pm().apps.filter(r => r.pkg === "com.tencent.mm").map(r => r.uid).sort();
+		assertEqual(uids.join(","),"1010234,10234,99910234","users 10, 0 and 999");
+		page.$("#appList input").click();
+		assertEqual(page.$$("#appList input:checked").length,3,"whitelist follows package");
+		page.$("#dock-apps").click();
+		await waitFor(page,()=>page.$$("#directoryList button").length===4,"all directory rows");
+		const keys = page.$$("#directoryList button").map(button=>button.dataset.directoryKey);
+		for (const id of [0,10,999]) assert(keys.includes(id+":com.tencent.mm"),"user "+id);
+		page.$("#openBatchPathsBtn").click();
+		assertEqual(page.$$("#batchTargetList input").length,4,"all batch rows");
+	} finally { await settle(page); page.close(); }
+});
+
+test("R4 Shell: invalid UID lists preserve the last good inventory", async () => {
+	let output = "package:org.kept uid:10234\n";
+	const page = await bootReady(await bootPage({stub:{withoutNativePackages:true,respond(cmd) {
+		if (cmd.startsWith("pm list packages -U")) return {stdout:output};
+	}}}));
+	try {
+		page.$("#loadAppsBtn").click();
+		await waitFor(page,()=>!page.pm().busy && page.$$("#appList input").length===1,"first valid list");
+		const previous = page.$("#appList input");
+		previous.click();
+		for (const bad of ["10234,",",10234","10234,,10235","10234,-1","10234,undefined","10234,2147483648","10234,001"]) {
+			output = "package:org.other uid:12345\npackage:org.bad uid:"+bad+"\n";
+			page.$("#loadAppsBtn").click();
+			await waitFor(page,()=>!page.pm().busy,"failed refresh");
+			assert(page.$("#appList input") === previous && previous.checked,"previous list and selection preserved for "+bad);
+			assert(page.$("#appListCount").textContent.includes("无法读取"),"invalid list reported");
+		}
+	} finally { await settle(page); page.close(); }
+});
+
+test("R4 Shell: failed native lookup falls back to a multi-user system inventory", async () => {
+	const page = await bootReady(await bootPage({stub:{respond(cmd) {
+		if (cmd === "pm list packages -U") return {stdout:"package:org.example uid:1000,101000\npackage:android uid:1000\n"};
+	}}}));
+	try {
+		page.stub.ksu.getPackagesInfo = () => "[]";
+		page.$("#showSystemInput").click();
+		await waitFor(page,()=>!page.pm().busy,"system inventory");
+		assertEqual(page.pm().apps.length,3,"shared UID across packages and a second user");
+		assert(page.$("#showSystemInput").checked,"system toggle stays on");
+	} finally { await settle(page); page.close(); }
+});
 
 let failed = 0;
 // SMOKE_FILTER=<substring> runs only the matching checks (local debugging).

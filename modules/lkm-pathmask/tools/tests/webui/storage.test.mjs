@@ -1,6 +1,6 @@
 // Exercise real shell fragments with a local temporary store, never the device.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, readdirSync, symlinkSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -16,12 +16,15 @@ const part = (a,b) => {
 const base = mkdtempSync(join(tmpdir(), "pm-review-"));
 const files = { appProfiles: join(base,"app_profiles.conf"), ruleMode: join(base,"rule_mode.conf"),
 	resetBackupDir: join(base,".last-reset-backup"), service: join(base,"fixture.sh") };
+Object.assign(files, runInNewContext(part("const files = {", "let apps =") + "files", {CONFIGDIR:base,MODDIR:base}), {service:join(base,"fixture.sh")});
 writeFileSync(files.ruleMode, "deny\n");
 writeFileSync(files.service, "exit 0\n");
 let fault = "", calls = 0;
 const shell = async command => {
 	assert(!/\/data\/adb|insmod\s|rmmod|\/sys\/module/.test(command));
-	const fail = fault === "copy" ? "cp() { return 1; }\n" : fault === "move" ? "mv() { return 1; }\n" : "";
+	const fail = fault === "partial" ? 'mv() { case "$*" in */next/global_hide_dirents.conf*) return 1;; esac; command mv "$@"; }\n'
+		: fault === "publish" ? 'mv() { case "$1" in */before) return 1;; esac; command mv "$@"; }\n'
+		: fault === "copy" ? "cp() { return 1; }\n" : fault === "move" ? "mv() { return 1; }\n" : "";
 	const p = spawnSync("/bin/sh", ["-c", fail + command], {cwd:base, encoding:"utf8", maxBuffer:4*1024*1024});
 	if (p.status !== 0) throw Object.assign(new Error("status "+p.status+" "+p.stderr),{errno:p.status});
 	if (fault === "truncate" && command.includes("profile_snapshot || exit 22")) return p.stdout.slice(0,-8);
@@ -29,7 +32,7 @@ const shell = async command => {
 	return p.stdout;
 };
 const ctx = {
-	window:{}, files, CONFIGDIR:base, RELOAD_LOCK:join(base,"lock"), execShell:shell, safeExec:shell, TextDecoder, atob,
+	window:{}, Blob, DEFAULT_AUTO_SCENE_DEBUGFS:false, DEFAULT_WAIT_SECONDS:60, DEFAULT_ALLOW_SYSTEM_UIDS:["0","1000","2000"], DEFAULT_SYSCALL_HOOKS:["example"], files, CONFIGDIR:base, RELOAD_LOCK:join(base,"lock"), execShell:shell, safeExec:shell, TextDecoder, atob,
 	mutationBusy:false, savedRuleMode:()=>"deny", currentScope:()=>"deny", t:v=>v,
 	runAction:(_,f)=>f(), refreshConfig:async()=>{}, setLogContent:()=>{}, showToast:()=>{}, ruleScopeDraft:"",
 	parseSkippedProfilePaths:()=>[], reloadCommand:()=>`
@@ -48,8 +51,7 @@ try {
 	runInNewContext(readFileSync(new URL("profile-drafts.js",here),"utf8") +
 		part("function shellQuote(", "function getKsuBridge(") +
 		part("function reloadLockShell(", "function reloadCommand(") +
-		part("function snapshotConfBackupShell(", "async function confirmAndRestoreDefaults(") +
-		part("async function undoLastReset(", "async function pruneStaleConfigs(") +
+		part("function configTransactionShell(", "async function pruneStaleConfigs(") +
 		part("function appProfileSnapshotShell(", "appDirectory = window.PathMaskAppDirectory"),ctx);
 	const codec=ctx.window.PathMaskProfileDrafts;
 	const text=Array.from({length:1500},(_,i)=>"app 0 org.example.app"+i+" 1 0\n"+
@@ -60,6 +62,13 @@ try {
 	assert.equal(loaded.profiles.size,1500);
 	assert.equal(codec.encodeRules(loaded.profiles).pathCount,4500);
 	console.log("PASS real snapshot",Buffer.byteLength(text),"bytes, 1500 profiles, 4500 paths");
+	const many = "app 0 org.example.large 1 0\n" + Array.from({length:1025}, (_,i) => "path /sample/"+i+"\n").join("");
+	writeFileSync(files.appProfiles,many);
+	const large = await ctx.readAppProfileConfig();
+	assert.equal(large.profiles.get("0:org.example.large").paths.length,1025);
+	assert.equal(codec.encodeRules(large.profiles).text,many);
+	writeFileSync(files.appProfiles,text);
+	console.log("PASS one profile with 1025 paths round-trips without a 256 path cap");
 	fault="truncate";
 	await assert.rejects(ctx.readAppProfileConfig());
 	fault="";
@@ -77,25 +86,73 @@ try {
 	assert.equal(calls,3);
 	console.log("PASS quoted filenames and three probe batches");
 	writeFileSync(files.appProfiles,"# before\n");
-	await shell(ctx.snapshotConfBackupShell());
-	writeFileSync(files.appProfiles,"# after\n");
-	fault="copy";
-	await assert.rejects(shell(ctx.snapshotConfBackupShell()));
-	await assert.rejects(ctx.undoLastReset());
-	const backup=join(files.resetBackupDir,"app_profiles.conf");
-	assert.equal(readFileSync(backup,"utf8"),"# before\n");
-	assert.equal(readFileSync(files.appProfiles,"utf8"),"# after\n");
+
+	writeFileSync(files.globalTargets,"# old\n");
+	writeFileSync(files.globalHideDirents,"0\n");
+	writeFileSync(files.migrationReport,"keep this report");
+	rmSync(files.ruleMode);
+	const state=()=>Object.fromEntries(readdirSync(base).filter(n=>n.endsWith(".conf")||n==="v2_migration_report")
+		.map(n=>[n,readFileSync(join(base,n),"utf8")]));
+	const original=state();
+	const clean=()=>assert(!readdirSync(base).some(n=>/^\.(?:config-txn|prune-write)\./.test(n)||n==="lock"));
+	fault="partial";
+	await assert.rejects(ctx.restoreDefaults());
+	assert.deepEqual(state(),original);
+	assert(!existsSync(files.resetBackupDir));
+	clean();
 	fault="";
+	await ctx.restoreDefaults();
+	const reset=state();
+	assert.equal(reset["rule_mode.conf"],"deny\n");
+	assert.equal(reset["app_profiles.conf"],"");
+	assert(!existsSync(files.migrationReport));
+	const backup=join(files.resetBackupDir,"app_profiles.conf");
+	for (fault of ["copy","partial","publish"]) {
+		await assert.rejects(ctx.restoreDefaults());
+		if(fault!=="publish") await assert.rejects(ctx.undoLastReset());
+		assert.equal(readFileSync(backup,"utf8"),"# before\n");
+		assert.deepEqual(state(),reset);
+		clean();
+	}
+	fault="";
+	writeFileSync(files.globalTargets,"# newer\n");
+	await assert.rejects(ctx.undoLastReset(),/配置已发生变化/);
+	assert.equal(readFileSync(files.globalTargets,"utf8"),"# newer\n");
+	writeFileSync(files.globalTargets,"");
+	writeFileSync(files.clockguardConf,"external\n");
+	await ctx.undoLastReset();
+	assert.deepEqual(state(),{...original,"clockguard.conf":"external\n"});
+	assert(!existsSync(files.ruleMode));
+	assert(!existsSync(files.resetBackupDir));
+	clean();
+	console.log("PASS reset/undo, absence, report, unrelated edits, stale backup, copy/rename/publication failures");
+	symlinkSync(files.globalTargets,files.ruleMode);
+	await assert.rejects(ctx.restoreDefaults());
+	rmSync(files.ruleMode);
+	mkdirSync(files.resetBackupDir);
+	writeFileSync(backup,"# R1 backup\n");
+	await ctx.undoLastReset();
+	assert.equal(readFileSync(files.appProfiles,"utf8"),"# R1 backup\n");
+	writeFileSync(files.appProfiles,"# before\n");
+	writeFileSync(files.ruleMode,"deny\n");
+	clean();
+	console.log("PASS symbolic link refusal and R1 backup import");
+	const next="# "+"x".repeat(4093)+"🌐'目录\n";
+	const edits=[[files.appProfiles,"# before\n",next],[files.globalTargets,"# old\n",""]];
+	await assert.rejects(ctx.commitPrune([...edits.slice(0,1),[files.globalTargets,"stale",""]]),/配置已发生变化/);
+	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
+	fault="move";
+	await assert.rejects(ctx.commitPrune(edits));
+	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
+	fault="";
+	await ctx.commitPrune(edits);
+	assert.equal(readFileSync(files.appProfiles,"utf8"),next);
+	assert.equal(readFileSync(files.globalTargets,"utf8"),"");
 	await ctx.undoLastReset();
 	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
-	assert(!existsSync(files.resetBackupDir));
-	console.log("PASS backup and undo copy failures preserve the previous backup");
-	const prev=await ctx.readAppProfileConfig();
-	await assert.rejects(ctx.writeEncodedAppProfiles("","outdated"));
-	fault="move";
-	await assert.rejects(ctx.writeEncodedAppProfiles("",prev.fingerprint));
-	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
-	console.log("PASS cleanup conflict and rename failure");
+	assert.equal(readFileSync(files.globalTargets,"utf8"),"# old\n");
+	clean();
+	console.log("PASS prune, conflict, multibyte chunk boundary, failed rename and undo");
 	const changes=new Map([["0:org.example.test",{enabled:true,filterDirectory:false,paths:["/fixture/*"]}]]);
 	const run=()=>ctx.applyAppProfileChanges(changes,new Map());
 	for(const [what,status] of Object.entries({wrong:27,duplicate:27,large:27,bad:27,reload:26,move:28,mismatch:24})){

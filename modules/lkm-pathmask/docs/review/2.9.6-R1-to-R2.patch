@@ -1,0 +1,1040 @@
+diff --git a/kernel/src/pathmask.c b/kernel/src/pathmask.c
+index de192a0..046c6b8 100644
+--- a/kernel/src/pathmask.c
++++ b/kernel/src/pathmask.c
+@@ -1691,8 +1691,12 @@ static int resolve_target_paths(const char *paths)
+ 			continue;
+ 
+ 		ret = add_target_path(item);
+-		if (ret && target_count == 0)
+-			continue;
++		/* Never report a successful partial configuration on OOM.
++		 * The init error path owns any previously allocated entries. */
++		if (ret == -ENOMEM) {
++			kfree(buf);
++			return ret;
++		}
+ 	}
+ 
+ 	kfree(buf);
+@@ -2134,7 +2138,11 @@ static int pm_app_hide_apply_locked(const char *canon)
+ 		}
+ 		if (same) {
+ 			pm_free_app_hide_set(new_set);
+-			(void)pm_set_app_hide_path_str_locked(canon);
++			if (!pm_app_hide_path || strcmp(pm_app_hide_path, canon)) {
++				ret = pm_set_app_hide_path_str_locked(canon);
++				if (ret)
++					return ret;
++			}
+ 			WRITE_ONCE(pm_app_hide_resolved, true);
+ 			return 0;
+ 		}
+@@ -4321,8 +4329,9 @@ static int __init pathmask_init(void)
+ 		 * through app_profiles; an empty legacy list is then expected
+ 		 * rather than an error.
+ 		 */
+-		if (!profile_mode && !(pm_app_hide_path && pm_app_hide_path[0])) {
+-			pr_err(PM_LOG_PREFIX "no valid targets (err=%d)\n", ret);
++		if (ret == -ENOMEM ||
++		    (!profile_mode && !(pm_app_hide_path && pm_app_hide_path[0]))) {
++			pr_err(PM_LOG_PREFIX "target initialization failed (err=%d)\n", ret);
+ 			pm_free_init_allocs();
+ 			return ret;
+ 		}
+@@ -4538,6 +4547,7 @@ static int __init pathmask_init(void)
+ static void __exit pathmask_exit(void)
+ {
+ 	unsigned long total_missed = pm_missed_total();
++	unsigned int released = target_count;
+ 
+ 	pm_module_notifier_unregister();
+ 	mutex_lock(&pm_app_rules_lock);
+@@ -4565,15 +4575,10 @@ static void __exit pathmask_exit(void)
+ 		pm_put_wq = NULL;
+ 	}
+ 
+-	kvfree(pm_target_ino_ht);
+-	pm_target_ino_ht = NULL;
+-	kvfree(targets);
+-	targets = NULL;
+-	kvfree(deny_uid_list);
+-	deny_uid_list = NULL;
++	pm_free_init_allocs();
+ 
+ 	pr_info(PM_LOG_PREFIX "unloaded -- %u target(s) visible again (missed=%lu)\n",
+-		target_count, total_missed);
++		released, total_missed);
+ }
+ 
+ module_init(pathmask_init);
+diff --git a/ksu-module/webroot/app.js b/ksu-module/webroot/app.js
+index 739cced..8e7e334 100644
+--- a/ksu-module/webroot/app.js
++++ b/ksu-module/webroot/app.js
+@@ -1143,8 +1143,15 @@ const EN_TEXT = {
+ 	"未发现过时配置，所有应用与路径均有效。": "No stale configuration found; all apps and paths are valid.",
+ 	"正在移除过时配置...": "Removing stale configuration...",
+ 	"确定移除过时配置": "Prune stale configuration?",
+-	"以下配置对应已卸载应用或当前不存在的静态路径（动态通配规则已跳过，正由全局/白名单对 root 自身隐藏的路径也已跳过）：":
+-		"The following entries point to uninstalled apps or missing literal paths (wildcard rules and root-hidden active targets were skipped):",
++	"部分路径未能检查，已停止清理。": "Some paths could not be checked. Cleanup stopped.",
++	"用户 {0} 的应用列表读取不完整，已停止清理。": "Incomplete package list for user {0}. Cleanup stopped.",
++	"仅移除已卸载应用": "Remove uninstalled apps only",
++	"删除所列项目（含暂缺路径）": "Remove listed entries including missing paths",
++	"暂缺路径可能在稍后出现。删除已卸载应用会一并删除其规则。请选择清理范围。":
++		"Missing paths may appear later. Removing an uninstalled app also removes its rules. Choose what to remove.",
++	"未收到配置写入确认，请刷新后核对。": "No confirmation received. Refresh and check the configuration.",
++	"配置已发生变化，已停止覆盖。请刷新后重试。": "Configuration changed. Refresh before retrying.",
++	"配置回滚未完成，已保留临时目录：{0}": "Rollback incomplete. Temporary directory retained: {0}",
+ 	"确认移除": "Remove selected",
+ 	"取消": "Cancel",
+ 	"已移除 {0} 个过时应用与 {1} 条失效路径（已自动备份，可点「撤销上次恢复」还原）。":
+@@ -1158,7 +1165,6 @@ const EN_TEXT = {
+ 	"正在撤销恢复...": "Restoring previous backup...",
+ 	"已还原上次恢复前的配置。": "Previous configuration restored from backup.",
+ 	"没有找到可还原的备份。": "No backup available to restore.",
+-	"还原备份失败，请检查配置目录权限。": "Failed to restore backup; check config directory permissions.",
+ 	"黑名单模式不启用共享 Scene 自动识别，请在应用路径中添加 dir:/dev/???/scene_mode_category。":
+ 		"Shared Scene auto-discovery is inactive in Blacklist mode; add dir:/dev/???/scene_mode_category to individual app rules instead.",
+ 	"热重载失败，已自动回滚到上一份配置。": "Hot reload failed; automatically rolled back to previous config.",
+@@ -5918,33 +5924,154 @@ async function resumeHiding() {
+ 			: t("隐藏已恢复"));
+ }
+ 
+-function snapshotConfBackupShell() {
+-	// Finish a private copy before rotating the previous undo point.
++// Reset and prune share a single undo point. Keep both file contents and
++// absence, and never overwrite unrelated changes when consuming that point.
++function configTransactionShell(operation, prepare = "") {
++	if (!["reset", "prune", "undo"].includes(operation)) throw new Error("Invalid transaction");
++	const allowed = Object.values(files).filter(p => p.startsWith(CONFIGDIR + "/") &&
++		(p.endsWith(".conf") || p === files.migrationReport)).map(p => p.slice(CONFIGDIR.length + 1));
++	allowed.push("deny_packages.conf", "deny_uids.conf"); // R1 legacy backup names
+ 	return `(
+ umask 077
+-bdir=${shellQuote(files.resetBackupDir)}
+ base=${shellQuote(CONFIGDIR)}
+-[ -d "$base" ] && [ ! -L "$base" ] || exit 1
+-[ ! -L "$bdir" ] || exit 1
+-stage=$(mktemp -d "$base/.reset-stage.XXXXXX") || exit 1
+-trap 'rm -rf "$stage"' EXIT
+-mkdir "$stage/new" || exit 1
+-for f in "$base"/*.conf; do
+-	[ -e "$f" ] || [ -L "$f" ] || continue
+-	[ -f "$f" ] && [ ! -L "$f" ] && cp "$f" "$stage/new/" || exit 1
+-done
+-if [ -e "$bdir" ]; then
+-	[ -d "$bdir" ] && mv "$bdir" "$stage/old" || exit 1
++bdir=${shellQuote(files.resetBackupDir)}
++op=${shellQuote(operation)}
++[ ! -L "$base" ] && mkdir -p "$base" && [ -d "$base" ] || exit 1
++${reloadLockShell()}
++set +f
++stage=''
++changed=''
++rotated=0
++done_ok=0
++regular() { [ ! -L "$1" ] && [ -f "$1" ]; }
++absent() { [ ! -L "$1" ] && [ ! -e "$1" ]; }
++finish_config() {
++	rc=$?
++	trap - EXIT HUP INT TERM
++	bad=0
++	if [ "$done_ok" != 1 ]; then
++		for n in $changed; do
++			if regular "$stage/before/$n"; then
++				if regular "$base/$n" && cmp -s "$stage/before/$n" "$base/$n"; then continue; fi
++				mv -f "$stage/before/$n" "$base/$n" || bad=1
++			elif regular "$stage/before/.absent-$n"; then
++				rm -f "$base/$n" || bad=1
++			else
++				bad=1
++			fi
++		done
++		if [ "$rotated" = 1 ]; then
++			absent "$bdir" && mv "$stage/previous" "$bdir" || bad=1
++		fi
++	fi
++	if [ "$bad" = 0 ]; then
++		[ -z "$stage" ] || rm -rf "$stage"
++	else
++		printf 'CONFIG_ROLLBACK_FAILED %s\\n' "$stage" >&2
++		rc=31
++	fi
++	drop_reload_lock || true
++	exit "$rc"
++}
++trap finish_config EXIT
++trap 'exit 1' HUP INT TERM
++take_reload_lock || exit 30
++absent "$bdir" || { [ ! -L "$bdir" ] && [ -d "$bdir" ]; } || exit 1
++stage=$(mktemp -d "$base/.config-txn.XXXXXX") || exit 1
++mkdir "$stage/before" "$stage/next" "$stage/before/.after" || exit 1
++names=''
++if [ "$op" = undo ]; then
++	if absent "$bdir"; then echo MISSING; exit 0; fi
++	if regular "$bdir/.keys"; then
++		[ ! -L "$bdir/.after" ] && [ -d "$bdir/.after" ] || exit 1
++		names=$(cat "$bdir/.keys") || exit 1
++	else
++		# R1 only recorded existing conf files. It had no absence markers.
++		absent "$bdir/.keys" && absent "$bdir/.after" || exit 1
++		for f in "$bdir"/*.conf; do
++			absent "$f" && continue
++			regular "$f" || exit 1
++			n=\${f##*/}
++			case "$n" in ${allowed.join("|")}) names="$names $n" ;; *) exit 1 ;; esac
++		done
++	fi
++else
++	${prepare || "exit 1"}
+ fi
+-if ! mv "$stage/new" "$bdir"; then
+-	if [ -d "$stage/old" ]; then
+-		mv "$stage/old" "$bdir" || trap - EXIT
++set -f
++[ -n "$names" ] || exit 1
++seen=''
++for n in $names; do
++	case "$n" in ${allowed.join("|")}) ;; *) exit 1 ;; esac
++	case " $seen " in *" $n "*) exit 1 ;; esac
++	seen="$seen $n"
++	dst="$base/$n"
++	if absent "$dst"; then
++		: > "$stage/before/.absent-$n" || exit 1
++	else
++		regular "$dst" && cp "$dst" "$stage/before/$n" || exit 1
++	fi
++	if [ "$op" = undo ]; then
++		if regular "$bdir/.keys"; then
++			if regular "$bdir/.after/$n"; then
++				regular "$dst" && cmp -s "$dst" "$bdir/.after/$n" || exit 24
++			else
++				regular "$bdir/.after/.absent-$n" && absent "$dst" || exit 24
++			fi
++		fi
++		if regular "$bdir/$n"; then
++			cp "$bdir/$n" "$stage/next/$n" || exit 1
++		else
++			regular "$bdir/.keys" && regular "$bdir/.absent-$n" && absent "$bdir/$n" || exit 1
++		fi
++	elif regular "$stage/next/$n"; then
++		cp "$stage/next/$n" "$stage/before/.after/$n" || exit 1
++	else
++		[ "$n" = v2_migration_report ] && [ "$op" = reset ] || exit 1
++		: > "$stage/before/.after/.absent-$n" || exit 1
++	fi
++done
++[ -n "$seen" ] && printf '%s\\n' "$names" > "$stage/before/.keys" || exit 1
++for n in $names; do
++	if regular "$stage/before/$n"; then
++		regular "$base/$n" && cmp -s "$stage/before/$n" "$base/$n" || exit 24
++	else
++		absent "$base/$n" || exit 24
+ 	fi
+-	exit 1
++	changed="$n $changed"
++	if regular "$stage/next/$n"; then
++		mv -f "$stage/next/$n" "$base/$n" || exit 1
++	else
++		rm -f "$base/$n" || exit 1
++	fi
++done
++trap '' HUP INT TERM
++if [ -d "$bdir" ]; then
++	mv "$bdir" "$stage/previous" || exit 1
++	rotated=1
++fi
++if [ "$op" != undo ]; then
++	mv "$stage/before" "$bdir" || exit 1
+ fi
++done_ok=1
++echo OK
+ )`;
+ }
+ 
++async function runConfigTransaction(operation, prepare) {
++	try {
++		const receipt = (await execShell(configTransactionShell(operation, prepare))).trim();
++		if (operation === "undo" && receipt === "MISSING") return false;
++		if (receipt !== "OK") throw new Error(t("未收到配置写入确认，请刷新后核对。"));
++		return true;
++	} catch (error) {
++		if (Number(error.errno) === 24) throw new Error(t("配置已发生变化，已停止覆盖。请刷新后重试。"));
++		if (Number(error.errno) === 31 || error.stderr?.includes("CONFIG_ROLLBACK_FAILED"))
++			throw new Error(t("配置回滚未完成，已保留临时目录：{0}", [error.stderr || CONFIGDIR]));
++		throw error;
++	}
++}
++
+ async function confirmAndRestoreDefaults() {
+ 	const profileInfo = await readAppProfileConfig().catch(() => null);
+ 	const profileCount = profileInfo ? profileInfo.profiles.size : 0;
+@@ -5964,55 +6091,39 @@ async function confirmAndRestoreDefaults() {
+ }
+ 
+ async function restoreDefaults() {
+-	await execShell(snapshotConfBackupShell());
+-	await Promise.all([
+-		writeLines(files.globalTargets, []),
+-		writeLines(files.globalHideDirents, ["1"]),
+-		writeLines(files.allowTargets, []),
+-		writeLines(files.allowHideDirents, ["1"]),
+-		writeLines(files.enableSyscallHooks, ["1"]),
+-		writeLines(files.syscallHooks, [DEFAULT_SYSCALL_HOOKS.join(",")]),
+-		writeLines(files.autoSceneDebugfs, [DEFAULT_AUTO_SCENE_DEBUGFS ? "1" : "0"]),
+-		writeLines(files.allowPackages, []),
+-		writeLines(files.allowUids, []),
+-		writeLines(files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS),
+-		writeLines(files.waitSeconds, [String(DEFAULT_WAIT_SECONDS)]),
+-		writeLines(files.ruleMode, ["deny"]),
+-		writeLines(files.appProfiles, []),
+-		execShell(`rm -f ${shellQuote(files.migrationReport)} ${shellQuote(CONFIGDIR)}/.migrated-* 2>/dev/null || true`),
+-	]);
++	const defaults = [
++		[files.globalTargets, []],
++		[files.globalHideDirents, ["1"]],
++		[files.allowTargets, []],
++		[files.allowHideDirents, ["1"]],
++		[files.enableSyscallHooks, ["1"]],
++		[files.syscallHooks, [DEFAULT_SYSCALL_HOOKS.join(",")]],
++		[files.autoSceneDebugfs, [DEFAULT_AUTO_SCENE_DEBUGFS ? "1" : "0"]],
++		[files.allowPackages, []],
++		[files.allowUids, []],
++		[files.allowSystemUids, DEFAULT_ALLOW_SYSTEM_UIDS],
++		[files.waitSeconds, [String(DEFAULT_WAIT_SECONDS)]],
++		[files.ruleMode, ["deny"]],
++		[files.appProfiles, []],
++	];
++	const keys = defaults.map(([path]) => path.slice(CONFIGDIR.length + 1));
++	const commands = defaults.map(([, lines], i) => {
++		const content = lines.length ? lines.join("\n") + "\n" : "";
++		return `printf '%s' ${shellQuote(content)} > "$stage/next/${keys[i]}" || exit 1`;
++	});
++	await runConfigTransaction("reset", `names=${shellQuote([...keys, "v2_migration_report"].join(" "))}
++${commands.join("\n")}`);
+ 	ruleScopeDraft = "";
+ 	await refreshConfig();
+ 	showToast(t("已恢复默认配置（已自动备份，可点「撤销上次恢复」还原）"));
+ }
+ 
+ async function undoLastReset() {
+-	const restored = await execShell(`(
+-umask 077
+-bdir=${shellQuote(files.resetBackupDir)}
+-base=${shellQuote(CONFIGDIR)}
+-[ ! -L "$bdir" ] && [ ! -L "$base" ] || exit 1
+-if [ ! -d "$bdir" ]; then echo MISSING; exit 0; fi
+-stage=$(mktemp -d "$base/.undo-stage.XXXXXX") || exit 1
+-trap 'rm -rf "$stage"' EXIT
+-for f in "$bdir"/*.conf; do
+-	[ -e "$f" ] || [ -L "$f" ] || continue
+-	[ -f "$f" ] && [ ! -L "$f" ] && cp "$f" "$stage/" || exit 1
+-done
+-for f in "$stage"/*.conf; do
+-	[ -f "$f" ] || continue
+-	dst="$base/\${f##*/}"
+-	[ ! -d "$dst" ] && [ ! -L "$dst" ] && mv "$f" "$dst" || exit 1
+-done
+-rm -rf "$bdir" || exit 1
+-echo OK
+-)`);
+-	if (restored.trim() === "MISSING") {
++	if (!await runConfigTransaction("undo")) {
+ 		showToast(t("没有找到可还原的备份。"));
+ 		await refreshConfig();
+ 		return;
+ 	}
+-	if (restored.trim() !== "OK") throw new Error(t("还原备份失败，请检查配置目录权限。"));
+ 	ruleScopeDraft = "";
+ 	await refreshConfig();
+ 	showToast(t("已还原上次恢复前的配置。"));
+@@ -6048,37 +6159,82 @@ async function probePathStatusMap(rawPaths) {
+ 	return map;
+ }
+ 
+-async function writeEncodedAppProfiles(text, expected) {
+-	const prefix = CONFIGDIR + "/.profile-write.";
+-	const work = (await execShell(`umask 077; mkdir -p ${shellQuote(CONFIGDIR)} && mktemp -d ${shellQuote(prefix + "XXXXXX")}`)).trim();
++// Stage large edits outside the lock. The locked commit verifies the exact
++// source bytes before replacing any file, including edits on other pages.
++async function commitPrune(edits) {
++	const prefix = CONFIGDIR + "/.prune-write.";
++	const work = (await execShell(`(umask 077; [ ! -L ${shellQuote(CONFIGDIR)} ] && mktemp -d ${shellQuote(prefix + "XXXXXX")})`)).trim();
+ 	if (!work.startsWith(prefix) || !/^[a-zA-Z0-9]{6}$/.test(work.slice(prefix.length)))
+ 		throw new Error(t("无法创建规则暂存文件。"));
+-	const candidate = work + "/candidate";
+-	const cleanup = `rm -f ${shellQuote(candidate)}; rmdir ${shellQuote(work)} 2>/dev/null`;
++	const prepare = [];
++	const names = [];
+ 	try {
+-		await execShell(`umask 077; : > ${shellQuote(candidate)}`);
+-		const lines = text.match(/[^\n]*\n/g) || [];
+-		for (let i = 0; i < lines.length; i += 24) {
+-			const chunk = lines.slice(i, i + 24).join("");
+-			await execShell(`printf '%s' ${shellQuote(chunk)} >> ${shellQuote(candidate)}`);
++		for (const [path, original, replacement] of edits) {
++			const name = path.slice(CONFIGDIR.length + 1);
++			if (!/^[a-z_]+\.conf$/.test(name) || !original || original.includes("\0"))
++				throw new Error(t("配置已发生变化，已停止覆盖。请刷新后重试。"));
++			names.push(name);
++			const prev = shellQuote(work + "/" + name + ".old");
++			const next = shellQuote(work + "/" + name);
++			for (const [file, text] of [[prev, original], [next, replacement]]) {
++				await execShell(`(umask 077; : > ${file})`);
++				// Split on code points so a UTF-16 surrogate pair is never cut.
++				let chunk = "";
++				for (const ch of text) {
++					chunk += ch;
++					if (chunk.length >= 4096) {
++						await execShell(`printf '%s' ${shellQuote(chunk)} >> ${file}`);
++						chunk = "";
++					}
++				}
++				if (chunk) await execShell(`printf '%s' ${shellQuote(chunk)} >> ${file}`);
++			}
++			// Some bridges drop the last line separator from a plain cat.
++			// Accept only that byte difference, never an incomplete last line.
++			const allowFinalLf = path !== files.appProfiles && !original.endsWith("\n");
++			prepare.push(`regular "$base/${name}" || exit 24
++if ! cmp -s "$base/${name}" ${prev}; then
++	${allowFinalLf ? `printf '\\n' >> ${prev} && cmp -s "$base/${name}" ${prev} || exit 24` : "exit 24"}
++fi
++[ "$(wc -c < ${next})" -eq ${new Blob([replacement]).size} ] || exit 1
++mv ${next} "$stage/next/${name}" || exit 1`);
+ 		}
+-		await execShell(withReloadLock(`${appProfileSnapshotShell()}
+-profile_snapshot && [ "$fingerprint" = ${shellQuote(expected)} ] || exit 24
+-chmod 0600 ${shellQuote(candidate)} && mv ${shellQuote(candidate)} ${shellQuote(files.appProfiles)} || exit 28
+-rmdir ${shellQuote(work)} 2>/dev/null || true`));
+-	} catch (error) {
+-		await execShell(cleanup).catch(() => {});
+-		throw error;
++		await runConfigTransaction("prune", `names=${shellQuote(names.join(" "))}\n${prepare.join("\n")}`);
++	} finally {
++		await execShell(`rm -rf ${shellQuote(work)}`).catch(() => {});
+ 	}
+ }
+ 
++// A partial package list must never be interpreted as an uninstall.
++async function checkedPrunePackages(user) {
++	const output = await safeExec(`(
++packages=$(cmd package list packages --user ${user} -U 2>/dev/null < /dev/null) ||
++	packages=$(pm list packages --user ${user} -U 2>/dev/null < /dev/null) || exit 1
++printf 'PM_BEGIN ${user}\\n%s\\nPM_END ${user}\\n' "$packages"
++)`);
++	const lines = output.trim().split(/\r?\n/);
++	const invalid = () => new Error(t("用户 {0} 的应用列表读取不完整，已停止清理。", [user]));
++	if (lines.shift() !== `PM_BEGIN ${user}` || lines.pop() !== `PM_END ${user}`) throw invalid();
++	const installed = new Set();
++	for (const line of lines) {
++		const match = /^package:([A-Za-z0-9_.]+)\s+uid:(\d+)$/.exec(line.trim());
++		if (!match || Math.floor(Number(match[2]) / 100000) !== user) throw invalid();
++		installed.add(match[1]);
++	}
++	if (!installed.size) throw invalid();
++	return installed;
++}
++
+ async function pruneStaleConfigs() {
+ 	const codec = window.PathMaskProfileDrafts;
+-	const profileInfo = await readAppProfileConfig().catch(() => null);
+-	const loaded = !!(lastSnapshot.moduleText || "").trim();
+-	const runningScope = loaded ? runningRuleScope() : "";
++	const snapshot = lastSnapshot;
++	const profileInfo = await readAppProfileConfig();
++	const savedGlobal = linesFromText(snapshot.globalTargetText);
++	const savedAllow = linesFromText(snapshot.allowTargetText);
++	const loaded = !!(snapshot.moduleText || "").trim();
++	const runningScope = loaded ? runningRuleScope(snapshot) : "";
+ 	const skipGlobalPaths = runningScope === "global";
+-	const exemptUids = (lastSnapshot.sysDenyUids || "").split(",").map(s => s.trim()).filter(Boolean);
++	const exemptUids = (snapshot.sysDenyUids || "").split(",").map(s => s.trim()).filter(Boolean);
+ 	const skipAllowPaths = runningScope === "allow" && !exemptUids.includes("0");
+ 
+ 	const usersToQuery = new Set();
+@@ -6088,7 +6244,7 @@ async function pruneStaleConfigs() {
+ 			if (m) usersToQuery.add(Number(m[1]));
+ 		}
+ 	}
+-	const allowPkgs = sortedAllowPackages();
++	const allowPkgs = linesFromText(snapshot.allowPkgText);
+ 	if (allowPkgs.length) usersToQuery.add(0);
+ 
+ 	const literalPaths = new Set();
+@@ -6098,35 +6254,26 @@ async function pruneStaleConfigs() {
+ 		}
+ 	}
+ 	if (!skipGlobalPaths && codec) {
+-		for (const p of modePaths.global) if (!codec.isDynamicPath(p)) literalPaths.add(p);
++		for (const p of savedGlobal) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+ 	}
+ 	if (!skipAllowPaths && codec) {
+-		for (const p of modePaths.allow) if (!codec.isDynamicPath(p)) literalPaths.add(p);
++		for (const p of savedAllow) if (!codec.isDynamicPath(p)) literalPaths.add(p);
+ 	}
+ 
+ 	const userList = [...usersToQuery];
+-	const [pathStatus, ...pkgOutputs] = await Promise.all([
++	const [pathStatus, ...inventories] = await Promise.all([
+ 		probePathStatusMap([...literalPaths]),
+-		...userList.map(u => safeExec(
+-			`(cmd package list packages --user ${u} -U 2>/dev/null < /dev/null || pm list packages --user ${u} -U 2>/dev/null < /dev/null)` +
+-			(u === 0 ? ` | { grep '^package:' || awk '{ print "package:" $1 }' /data/system/packages.list 2>/dev/null || true; }` : "")
+-		)),
++		...userList.map(checkedPrunePackages),
+ 	]);
+-
+-	const installedByUser = new Map();
+-	userList.forEach((u, idx) => {
+-		const pkgs = new Set();
+-		for (const line of (pkgOutputs[idx] || "").split(/\r?\n/)) {
+-			const m = /^package:([A-Za-z0-9_.]+)/.exec(line.trim());
+-			if (m) pkgs.add(m[1]);
+-		}
+-		if (pkgs.size > 0) installedByUser.set(u, pkgs);
+-	});
++	const installedByUser = new Map(userList.map((user, i) => [user, inventories[i]]));
++	if ([...literalPaths].some(path => !pathStatus.has(path)))
++		throw new Error(t("部分路径未能检查，已停止清理。"));
+ 
+ 	const items = [];
+ 	let removedApps = 0;
+ 	let removedPaths = 0;
+ 	const prunedProfiles = new Map();
++	const removedKeys = new Set();
+ 	let profilesChanged = false;
+ 	if (profileInfo && codec) {
+ 		for (const [key, rule] of profileInfo.profiles) {
+@@ -6137,6 +6284,7 @@ async function pruneStaleConfigs() {
+ 				const installed = installedByUser.get(uidUser);
+ 				if (installed && !installed.has(pkg)) {
+ 					removedApps += 1;
++					removedKeys.add(key);
+ 					profilesChanged = true;
+ 					items.push({ level: "bad", title: t("[黑名单] 已卸载应用（用户 {0}）", [uidUser]), body: pkg });
+ 					continue;
+@@ -6147,7 +6295,8 @@ async function pruneStaleConfigs() {
+ 				removedPaths += miss.length;
+ 				profilesChanged = true;
+ 				items.push({ level: "warn", title: t("[黑名单] 不存在路径"), body: `${key}: ${miss.join(", ")}` });
+-				const kept = rule.paths.filter(p => !miss.includes(p));
++				const missing = new Set(miss);
++				const kept = rule.paths.filter(p => !missing.has(p));
+ 				if (kept.length) prunedProfiles.set(key, { ...rule, paths: kept });
+ 			} else {
+ 				prunedProfiles.set(key, { ...rule, paths: rule.paths.slice() });
+@@ -6162,13 +6311,13 @@ async function pruneStaleConfigs() {
+ 		items.push({ level: "bad", title: t("[白名单] 已卸载应用"), body: pkg });
+ 	}
+ 	const staleGlobalPaths = !skipGlobalPaths && codec
+-		? modePaths.global.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
++		? savedGlobal.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
+ 	for (const p of staleGlobalPaths) {
+ 		removedPaths += 1;
+ 		items.push({ level: "warn", title: t("[全局] 不存在路径"), body: p });
+ 	}
+ 	const staleAllowPaths = !skipAllowPaths && codec
+-		? modePaths.allow.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
++		? savedAllow.filter(p => !codec.isDynamicPath(p) && pathStatus.get(p)?.status === "miss") : [];
+ 	for (const p of staleAllowPaths) {
+ 		removedPaths += 1;
+ 		items.push({ level: "warn", title: t("[白名单] 不存在路径"), body: p });
+@@ -6181,40 +6330,48 @@ async function pruneStaleConfigs() {
+ 		return;
+ 	}
+ 
++	const actions = [];
++	if (removedApps && removedPaths) actions.push({ id: "apps", label: t("仅移除已卸载应用"), cls: "primary" });
++	actions.push({ id: "confirm", label: removedPaths ? t("删除所列项目（含暂缺路径）") : t("确认移除"), cls: removedPaths ? "textButton" : "primary" });
++	actions.push({ id: "cancel", label: t("取消"), cls: "textButton" });
+ 	const choice = await openConfirmDialog({
+ 		title: t("确定移除过时配置"),
+-		message: t("以下配置对应已卸载应用或当前不存在的静态路径（动态通配规则已跳过，正由全局/白名单对 root 自身隐藏的路径也已跳过）："),
++		message: t("暂缺路径可能在稍后出现。删除已卸载应用会一并删除其规则。请选择清理范围。"),
+ 		items,
+-		actions: [
+-			{ id: "confirm", label: t("确认移除"), cls: "primary" },
+-			{ id: "cancel", label: t("取消"), cls: "textButton" },
+-		],
++		actions,
+ 	});
+-	if (choice !== "confirm") return;
+-
++	if (choice !== "confirm" && choice !== "apps") return;
++	const removeMissing = choice === "confirm";
+ 	await runAction(t("正在移除过时配置..."), async () => {
+-		await execShell(snapshotConfBackupShell());
+-		const tasks = [];
+-		if (profilesChanged && codec) {
+-			const encoded = codec.encodeRules(prunedProfiles);
+-			if (!encoded) throw new Error(t("合并后的规则无效或超过上限。"));
+-			await writeEncodedAppProfiles(encoded.text, profileInfo.fingerprint);
++		const edits = [];
++		if (removedApps) {
++			const latest = await Promise.all(userList.map(checkedPrunePackages));
++			if (latest.some((pkgs, i) => pkgs.size !== inventories[i].size ||
++				[...pkgs].some(pkg => !inventories[i].has(pkg)))) {
++				throw new Error(t("配置已发生变化，已停止覆盖。请刷新后重试。"));
++			}
+ 		}
+-		if (staleGlobalPaths.length) {
+-			const nextGlobal = modePaths.global.filter(p => !staleGlobalPaths.includes(p));
+-			tasks.push(writeLines(files.globalTargets, nextGlobal));
++		if (profilesChanged && codec && (removeMissing || removedKeys.size)) {
++			const kept = removeMissing ? prunedProfiles :
++				new Map([...profileInfo.profiles].filter(([key]) => !removedKeys.has(key)));
++			const encoded = codec.encodeRules(kept);
++			if (!encoded) throw new Error(t("合并后的规则无效或超过上限。"));
++			edits.push([files.appProfiles, profileInfo.sourceText, encoded.text]);
+ 		}
+-		if (staleAllowPaths.length) {
+-			const nextAllow = modePaths.allow.filter(p => !staleAllowPaths.includes(p));
+-			tasks.push(writeLines(files.allowTargets, nextAllow));
++		function removeLines(path, text, stale) {
++			if (!stale.length) return;
++			const blocked = new Set(stale);
++			const next = text.split("\n").filter(line => !blocked.has(line.trim())).join("\n");
++			edits.push([path, text, next]);
+ 		}
+-		if (staleAllowPkgs.length) {
+-			const nextAllowPkgs = allowPkgs.filter(p => !staleAllowPkgs.includes(p));
+-			tasks.push(writeLines(files.allowPackages, nextAllowPkgs));
++		if (removeMissing) {
++			removeLines(files.globalTargets, snapshot.globalTargetText, staleGlobalPaths);
++			removeLines(files.allowTargets, snapshot.allowTargetText, staleAllowPaths);
+ 		}
+-		await Promise.all(tasks);
++		removeLines(files.allowPackages, snapshot.allowPkgText, staleAllowPkgs);
++		await commitPrune(edits);
+ 		await refreshConfig();
+-		showToast(t("已移除 {0} 个过时应用与 {1} 条失效路径（已自动备份，可点「撤销上次恢复」还原）。", [removedApps, removedPaths]));
++		showToast(t("已移除 {0} 个过时应用与 {1} 条失效路径（已自动备份，可点「撤销上次恢复」还原）。", [removedApps, removeMissing ? removedPaths : 0]));
+ 	});
+ }
+ 
+@@ -6949,6 +7106,7 @@ printf '%s %s\n%s' "$fingerprint" "$((size + 0))" "$encoded"
+ 	const match = /^(missing|[a-f0-9]{64}) (0|[1-9][0-9]*)(?:\r?\n([\s\S]*))?$/.exec(output);
+ 	const codec = window.PathMaskProfileDrafts;
+ 	let report = null;
++	let sourceText;
+ 	if (match && codec) {
+ 		try {
+ 			const bytes = Uint8Array.from(atob(match[3] || ""), ch => ch.charCodeAt(0));
+@@ -6959,7 +7117,10 @@ printf '%s %s\n%s' "$fingerprint" "$((size + 0))" "$encoded"
+ 			} catch (_) {
+ 				report = { error: { line: 0, reason: "invalid Unicode in configuration" } };
+ 			}
+-			if (text !== undefined) report = codec.decodeRulesReport(text);
++			if (text !== undefined) {
++				sourceText = text;
++				report = codec.decodeRulesReport(text);
++			}
+ 		} catch (_) {
+ 			// Invalid encoding is not safe to replace with a newly saved file.
+ 		}
+@@ -6967,7 +7128,7 @@ printf '%s %s\n%s' "$fingerprint" "$((size + 0))" "$encoded"
+ 	if (report?.profiles) {
+ 		// Ignored lines (orphan / repeated paths) are dropped by the next save.
+ 		const warnings = report.warnings.map(item => localizeProfileLine(`line ${item.line}: ${item.reason}: ${item.text}`, true));
+-		return { fingerprint: match[1], profiles: report.profiles, warnings };
++		return { fingerprint: match[1], profiles: report.profiles, warnings, sourceText };
+ 	}
+ 	const detail = report?.error
+ 		? (report.error.line
+diff --git a/tools/tests/test-allocation-review.py b/tools/tests/test-allocation-review.py
+index 45da21e..24e798c 100644
+--- a/tools/tests/test-allocation-review.py
++++ b/tools/tests/test-allocation-review.py
+@@ -44,3 +44,76 @@ with TemporaryDirectory() as tmp:
+                         "-fno-omit-frame-pointer","-no-pie",str(path),"-o",str(exe)],check=True)
+         subprocess.run([str(exe)],check=True)
+         print("PASS host ASan + UBSan:", name)
++
++# Run the shipped parser and cleanup functions with only the filesystem and
++# allocator boundaries replaced. A failure in the middle must not be masked by
++# an earlier success or by a subsequent valid entry.
++def definition(source, signature):
++    start = source.index(signature)
++    return source[start:source.index("\n}", start) + 2]
++
++source = (root / "pathmask.c").read_text()
++fixture = r"""
++#define _GNU_SOURCE
++#include <stdlib.h>
++#include <errno.h>
++#include <string.h>
++#include <assert.h>
++#define kfree free
++#define kvfree free
++#define kstrdup(value, flags) (fail_dup ? NULL : strdup(value))
++#define strim(x) (x)
++static unsigned int target_count, target_cap, deny_uid_count, deny_uid_cap;
++static void *targets, *pm_target_ino_ht, *deny_uid_list;
++static int fail_dup, indexed, attempts;
++static char *pm_app_hide_path;
++static void pm_build_target_indices(void) { indexed++; }
++static int add_target_path(const char *item) {
++    attempts++;
++    if (!strcmp(item,"oom")) return -ENOMEM;
++    if (!strcmp(item,"invalid")) return -EINVAL;
++    target_count++;
++    return 0;
++}
++"""
++fixture += "\n".join(definition(source, sig) for sig in (
++    "static int resolve_target_paths(",
++    "static void pm_free_init_allocs(",
++    "static int pm_set_app_hide_path_str_locked(",
++))
++fixture += r"""
++int main(void) {
++    pm_target_ino_ht = malloc(32);
++    targets = malloc(16);
++    deny_uid_list = malloc(8);
++    target_cap = 64;
++    deny_uid_count = 1;
++    deny_uid_cap = 4;
++    assert(resolve_target_paths("good,oom,third") == -ENOMEM);
++    assert(target_count == 1 && !indexed && attempts == 2);
++    pm_free_init_allocs();
++    pm_free_init_allocs();
++    assert(!targets && !pm_target_ino_ht && !deny_uid_list);
++    assert(!target_count && !target_cap && !deny_uid_count && !deny_uid_cap);
++    assert(resolve_target_paths("oom,good") == -ENOMEM && !indexed);
++    assert(resolve_target_paths("") == -ENOENT);
++    assert(!pm_set_app_hide_path_str_locked("old"));
++    fail_dup = 1;
++    assert(resolve_target_paths("good") == -ENOMEM && !indexed);
++    assert(pm_set_app_hide_path_str_locked("new") == -ENOMEM);
++    assert(!strcmp(pm_app_hide_path,"old"));
++    assert(!pm_set_app_hide_path_str_locked("") && !pm_app_hide_path);
++    fail_dup = 0;
++    assert(!resolve_target_paths("invalid,good") && indexed == 1 && target_count == 1);
++    pm_free_init_allocs();
++}
++"""
++with TemporaryDirectory() as tmp:
++    path = Path(tmp) / "failure.c"
++    path.write_text(fixture)
++    exe = path.with_suffix("")
++    subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
++                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
++                    "-no-pie", str(path), "-o", str(exe)], check=True)
++    subprocess.run([str(exe)], check=True)
++    print("PASS host ASan + UBSan: partial OOM, duplicate cleanup, string preservation")
+diff --git a/tools/tests/webui/smoke.test.mjs b/tools/tests/webui/smoke.test.mjs
+index 8fd62cf..47082a4 100644
+--- a/tools/tests/webui/smoke.test.mjs
++++ b/tools/tests/webui/smoke.test.mjs
+@@ -12,7 +12,9 @@
+  * Run: node tools/tests/webui/smoke.test.mjs
+  */
+ 
+-import { readFileSync } from "node:fs";
++import { readFileSync, mkdtempSync, writeFileSync, existsSync, readdirSync, rmSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { spawnSync } from "node:child_process";
+ import { fileURLToPath } from "node:url";
+ import { dirname, join } from "node:path";
+ import { JSDOM } from "jsdom";
+@@ -1905,6 +1907,29 @@ test("pre-apply missing literal path dialog supports prune, disable, and cancel"
+ 	}
+ });
+ 
++// Exercise the generated transaction shell instead of assuming a series of
++// successful writes. Only the local fixture directory is accessible here.
++function configFixture(conf) {
++	const root = "/data/adb/pathmask";
++	const dir = mkdtempSync(join(tmpdir(), "pm-config-"));
++	for (const [path, text] of Object.entries(conf)) writeFileSync(join(dir, path.slice(root.length + 1)), text);
++	return {
++		close: () => rmSync(dir, { recursive: true, force: true }),
++		respond(command) {
++			if (command.includes(".last-reset-backup") && command.includes("echo yes"))
++				return { stdout: existsSync(join(dir, ".last-reset-backup")) ? "yes" : "" };
++			if (!command.includes("finish_config()") && !command.includes(".prune-write.")) return;
++			const script = command.replaceAll(root, dir);
++			assert(!/\/data\/adb|insmod |rmmod |\/sys\/module/.test(script), "fixture path isolation");
++			const result = spawnSync("/bin/sh", ["-c", script], { cwd: dir, encoding: "utf8" });
++			for (const key of Object.keys(conf)) if (key.endsWith(".conf")) delete conf[key];
++			for (const name of readdirSync(dir))
++				if (name.endsWith(".conf")) conf[root + "/" + name] = readFileSync(join(dir, name), "utf8");
++			return { stdout: result.stdout.replaceAll(dir, root), errno: result.status, stderr: result.stderr };
++		},
++	};
++}
++
+ test("reset confirmation modal backs up config and undo restores it", async () => {
+ 	const root = "/data/adb/pathmask/";
+ 	const conf = {
+@@ -1912,31 +1937,8 @@ test("reset confirmation modal backs up config and undo restores it", async () =
+ 		[root + "global_target_path.conf"]: "/data/local/tmp/before-reset\n",
+ 		[root + "boot_state"]: "state=loaded\nrule_mode=global",
+ 	};
+-	const backup = {};
+-	const stagedRef = { value: "" };
+-	const page = await bootReady(await bootPage({
+-		stub: {
+-			conf,
+-			respond(command) {
+-				if (command.includes(".last-reset-backup") && command.includes("cp ")) {
+-					if (command.includes('for f in "$bdir"/*.conf')) {
+-						for (const [k, v] of Object.entries(backup)) conf[k] = v;
+-						for (const k of Object.keys(backup)) delete backup[k];
+-						return { stdout: "OK\n" };
+-					}
+-					for (const [k, v] of Object.entries(conf)) {
+-						if (k.endsWith(".conf")) backup[k] = v;
+-					}
+-					return { stdout: "" };
+-				}
+-				if (command.includes("[ -d ") && command.includes(".last-reset-backup") && command.includes("echo yes")) {
+-					return { stdout: Object.keys(backup).length ? "yes\n" : "" };
+-				}
+-				const written = applyShellConfWrite(command, conf, stagedRef);
+-				if (written) return written;
+-			},
+-		},
+-	}));
++	const fixture = configFixture(conf);
++	const page = await bootReady(await bootPage({stub:{conf, respond:fixture.respond}}));
+ 	try {
+ 		assertEqual(page.$("#undoResetBtn").hidden, true, "undo button hidden initially");
+ 		page.$("#dock-settings").click();
+@@ -1968,12 +1970,14 @@ test("reset confirmation modal backs up config and undo restores it", async () =
+ 	} finally {
+ 		await settle(page);
+ 		page.close();
++		fixture.close();
+ 	}
+ });
+ 
+-test("prune stale configs removes uninstalled apps and missing paths while sparing globs and active global mode", async () => {
++for (const appsOnly of [true, false, "truncated", "changed"]) test("prune removes uninstalled apps with explicit missing-path choice, appsOnly=" + appsOnly, async () => {
+ 	const root = "/data/adb/pathmask/";
+ 	let runningMode = "deny";
++	let queries = 0;
+ 	const conf = {
+ 		[root + "rule_mode.conf"]: "deny",
+ 		[root + "boot_state"]: "state=loaded\nrule_mode=deny",
+@@ -1987,8 +1991,9 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
+ 		].join("\n") + "\n",
+ 		[root + "allow_packages.conf"]: "luna.safe.luna\ncom.uninstalled.allow\n",
+ 		[root + "global_target_path.conf"]: "/data/local/tmp/global-miss\n",
++		[root + "allow_target_path.conf"]: "",
+ 	};
+-	const stagedRef = { value: "" };
++	const fixture = configFixture(conf);
+ 	const page = await bootReady(await bootPage({
+ 		stub: {
+ 			conf,
+@@ -1998,25 +2003,16 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
+ 					const body = conf[root + "app_profiles.conf"] || "";
+ 					return { stdout: "a".repeat(64) + " " + Buffer.byteLength(body) + "\n" + Buffer.from(body).toString("base64") };
+ 				}
+-				if (command.includes("profile-write.mock00/candidate' '/data/adb/pathmask/app_profiles.conf'")) {
+-					conf[root + "app_profiles.conf"] = stagedRef.value;
+-					return { stdout: "" };
+-				}
+-				if (command.includes('mv "$candidate"') || command.includes("PATHMASK_APP_PROFILES_OK")) {
+-					conf[root + "app_profiles.conf"] = stagedRef.value;
+-					return { stdout: "PATHMASK_APP_PROFILES_OK 12345 1\n" };
+-				}
+ 				if (command.includes("#PM_PROFILE_PROBE")) {
+ 					return { stdout: "OK\t/data/local/tmp/ok\nMISS\t/data/local/tmp/missing\nMISS\t/data/local/tmp/global-miss\n" };
+ 				}
+-				if (command.includes("list packages --user 0")) {
+-					return { stdout: "package:luna.safe.luna uid:10123\n" };
+-				}
+-				if (command.includes(".last-reset-backup") && command.includes("cp ")) {
+-					return { stdout: "" };
++				if (command.includes("PM_BEGIN 0")) {
++					queries++;
++					const reinstalled = appsOnly === "changed" && queries > 1 ? "package:com.uninstalled.app uid:10124\n" : "";
++					return { stdout: "PM_BEGIN 0\npackage:luna.safe.luna uid:10123\n" + reinstalled +
++						(appsOnly === "truncated" ? "" : "PM_END 0\n") };
+ 				}
+-				const written = applyShellConfWrite(command, conf, stagedRef);
+-				if (written) return written;
++				return fixture.respond(command);
+ 			},
+ 		},
+ 	}));
+@@ -2024,6 +2020,12 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
+ 		page.$("#dock-settings").click();
+ 		page.$('.tab[data-tab="diagnosis"]').click();
+ 		page.$("#pruneStaleBtn").click();
++		if (appsOnly === "truncated") {
++			await waitFor(page, () => page.$("#toast").textContent.includes("应用列表读取不完整"), "truncated package warning");
++			assert(page.$("#confirmModal").hidden, "no deletion proposed for partial package output");
++			assert(conf[root + "app_profiles.conf"].includes("com.uninstalled.app"), "keeps config after truncated read");
++			return;
++		}
+ 		await waitFor(page, () => page.$("#confirmModal").hidden === false, "prune modal opens");
+ 		const listText = page.$("#confirmModalList").textContent;
+ 		assert(listText.includes("com.uninstalled.app"), "flags uninstalled blacklist app");
+@@ -2032,17 +2034,23 @@ test("prune stale configs removes uninstalled apps and missing paths while spari
+ 		assert(listText.includes("/data/local/tmp/global-miss"), "flags missing global path when deny active");
+ 		assert(!listText.includes("dir:/dev/???/scene_mode_category"), "spares wildcard rule");
+ 
+-		page.$$("#confirmModalActions button").find(b => b.textContent.includes("确认移除")).click();
+-		await waitFor(page, () => page.$("#toast").textContent.includes("已移除 2 个过时应用与 2 条失效路径"), "prune toast reports exact removals");
++		page.$$("#confirmModalActions button").find(b => b.textContent.includes(appsOnly ? "仅移除已卸载应用" : "删除所列项目（含暂缺路径）")).click();
++		if (appsOnly === "changed") {
++			await waitFor(page, () => page.$("#toast").textContent.includes("配置已发生变化"), "reinstalled during prompt");
++			assert(conf[root + "app_profiles.conf"].includes("com.uninstalled.app"), "keeps newly reinstalled app");
++			return;
++		}
++		await waitFor(page, () => page.$("#toast").textContent.includes("已移除 2 个过时应用与 " + (appsOnly ? 0 : 2) + " 条失效路径"), "prune toast reports exact removals");
+ 		assert(conf[root + "app_profiles.conf"].includes("luna.safe.luna"), "keeps installed app");
+ 		assert(conf[root + "app_profiles.conf"].includes("dir:/dev/???/scene_mode_category"), "keeps wildcard path");
+-		assert(!conf[root + "app_profiles.conf"].includes("/data/local/tmp/missing"), "removes missing literal path");
++		assertEqual(conf[root + "app_profiles.conf"].includes("/data/local/tmp/missing"), appsOnly, "per-app removal choice");
+ 		assert(!conf[root + "app_profiles.conf"].includes("com.uninstalled.app"), "removes uninstalled app");
+ 		assertEqual(conf[root + "allow_packages.conf"].trim(), "luna.safe.luna", "removes uninstalled whitelist pkg");
+-		assertEqual(conf[root + "global_target_path.conf"].trim(), "", "removes missing global path");
++		assertEqual(conf[root + "global_target_path.conf"].trim(), appsOnly ? "/data/local/tmp/global-miss" : "", "global removal choice");
+ 	} finally {
+ 		await settle(page);
+ 		page.close();
++		fixture.close();
+ 	}
+ });
+ 
+diff --git a/tools/tests/webui/storage.test.mjs b/tools/tests/webui/storage.test.mjs
+index d6900d1..d718e58 100644
+--- a/tools/tests/webui/storage.test.mjs
++++ b/tools/tests/webui/storage.test.mjs
+@@ -1,6 +1,6 @@
+ // Exercise real shell fragments with a local temporary store, never the device.
+ import assert from "node:assert/strict";
+-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, readdirSync } from "node:fs";
++import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, readdirSync, symlinkSync, mkdirSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { spawnSync } from "node:child_process";
+@@ -16,12 +16,15 @@ const part = (a,b) => {
+ const base = mkdtempSync(join(tmpdir(), "pm-review-"));
+ const files = { appProfiles: join(base,"app_profiles.conf"), ruleMode: join(base,"rule_mode.conf"),
+ 	resetBackupDir: join(base,".last-reset-backup"), service: join(base,"fixture.sh") };
++Object.assign(files, runInNewContext(part("const files = {", "let apps =") + "files", {CONFIGDIR:base,MODDIR:base}), {service:join(base,"fixture.sh")});
+ writeFileSync(files.ruleMode, "deny\n");
+ writeFileSync(files.service, "exit 0\n");
+ let fault = "", calls = 0;
+ const shell = async command => {
+ 	assert(!/\/data\/adb|insmod\s|rmmod|\/sys\/module/.test(command));
+-	const fail = fault === "copy" ? "cp() { return 1; }\n" : fault === "move" ? "mv() { return 1; }\n" : "";
++	const fail = fault === "partial" ? 'mv() { case "$*" in */next/global_hide_dirents.conf*) return 1;; esac; command mv "$@"; }\n'
++		: fault === "publish" ? 'mv() { case "$1" in */before) return 1;; esac; command mv "$@"; }\n'
++		: fault === "copy" ? "cp() { return 1; }\n" : fault === "move" ? "mv() { return 1; }\n" : "";
+ 	const p = spawnSync("/bin/sh", ["-c", fail + command], {cwd:base, encoding:"utf8", maxBuffer:4*1024*1024});
+ 	if (p.status !== 0) throw Object.assign(new Error("status "+p.status+" "+p.stderr),{errno:p.status});
+ 	if (fault === "truncate" && command.includes("profile_snapshot || exit 22")) return p.stdout.slice(0,-8);
+@@ -29,7 +32,7 @@ const shell = async command => {
+ 	return p.stdout;
+ };
+ const ctx = {
+-	window:{}, files, CONFIGDIR:base, RELOAD_LOCK:join(base,"lock"), execShell:shell, safeExec:shell, TextDecoder, atob,
++	window:{}, Blob, DEFAULT_AUTO_SCENE_DEBUGFS:false, DEFAULT_WAIT_SECONDS:60, DEFAULT_ALLOW_SYSTEM_UIDS:["0","1000","2000"], DEFAULT_SYSCALL_HOOKS:["example"], files, CONFIGDIR:base, RELOAD_LOCK:join(base,"lock"), execShell:shell, safeExec:shell, TextDecoder, atob,
+ 	mutationBusy:false, savedRuleMode:()=>"deny", currentScope:()=>"deny", t:v=>v,
+ 	runAction:(_,f)=>f(), refreshConfig:async()=>{}, setLogContent:()=>{}, showToast:()=>{}, ruleScopeDraft:"",
+ 	parseSkippedProfilePaths:()=>[], reloadCommand:()=>`
+@@ -48,8 +51,7 @@ try {
+ 	runInNewContext(readFileSync(new URL("profile-drafts.js",here),"utf8") +
+ 		part("function shellQuote(", "function getKsuBridge(") +
+ 		part("function reloadLockShell(", "function reloadCommand(") +
+-		part("function snapshotConfBackupShell(", "async function confirmAndRestoreDefaults(") +
+-		part("async function undoLastReset(", "async function pruneStaleConfigs(") +
++		part("function configTransactionShell(", "async function pruneStaleConfigs(") +
+ 		part("function appProfileSnapshotShell(", "appDirectory = window.PathMaskAppDirectory"),ctx);
+ 	const codec=ctx.window.PathMaskProfileDrafts;
+ 	const text=Array.from({length:1500},(_,i)=>"app 0 org.example.app"+i+" 1 0\n"+
+@@ -77,25 +79,73 @@ try {
+ 	assert.equal(calls,3);
+ 	console.log("PASS quoted filenames and three probe batches");
+ 	writeFileSync(files.appProfiles,"# before\n");
+-	await shell(ctx.snapshotConfBackupShell());
+-	writeFileSync(files.appProfiles,"# after\n");
+-	fault="copy";
+-	await assert.rejects(shell(ctx.snapshotConfBackupShell()));
+-	await assert.rejects(ctx.undoLastReset());
++
++	writeFileSync(files.globalTargets,"# old\n");
++	writeFileSync(files.globalHideDirents,"0\n");
++	writeFileSync(files.migrationReport,"keep this report");
++	rmSync(files.ruleMode);
++	const state=()=>Object.fromEntries(readdirSync(base).filter(n=>n.endsWith(".conf")||n==="v2_migration_report")
++		.map(n=>[n,readFileSync(join(base,n),"utf8")]));
++	const original=state();
++	const clean=()=>assert(!readdirSync(base).some(n=>/^\.(?:config-txn|prune-write)\./.test(n)||n==="lock"));
++	fault="partial";
++	await assert.rejects(ctx.restoreDefaults());
++	assert.deepEqual(state(),original);
++	assert(!existsSync(files.resetBackupDir));
++	clean();
++	fault="";
++	await ctx.restoreDefaults();
++	const reset=state();
++	assert.equal(reset["rule_mode.conf"],"deny\n");
++	assert.equal(reset["app_profiles.conf"],"");
++	assert(!existsSync(files.migrationReport));
+ 	const backup=join(files.resetBackupDir,"app_profiles.conf");
+-	assert.equal(readFileSync(backup,"utf8"),"# before\n");
+-	assert.equal(readFileSync(files.appProfiles,"utf8"),"# after\n");
++	for (fault of ["copy","partial","publish"]) {
++		await assert.rejects(ctx.restoreDefaults());
++		if(fault!=="publish") await assert.rejects(ctx.undoLastReset());
++		assert.equal(readFileSync(backup,"utf8"),"# before\n");
++		assert.deepEqual(state(),reset);
++		clean();
++	}
+ 	fault="";
++	writeFileSync(files.globalTargets,"# newer\n");
++	await assert.rejects(ctx.undoLastReset(),/配置已发生变化/);
++	assert.equal(readFileSync(files.globalTargets,"utf8"),"# newer\n");
++	writeFileSync(files.globalTargets,"");
++	writeFileSync(files.clockguardConf,"external\n");
+ 	await ctx.undoLastReset();
+-	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
++	assert.deepEqual(state(),{...original,"clockguard.conf":"external\n"});
++	assert(!existsSync(files.ruleMode));
+ 	assert(!existsSync(files.resetBackupDir));
+-	console.log("PASS backup and undo copy failures preserve the previous backup");
+-	const prev=await ctx.readAppProfileConfig();
+-	await assert.rejects(ctx.writeEncodedAppProfiles("","outdated"));
++	clean();
++	console.log("PASS reset/undo, absence, report, unrelated edits, stale backup, copy/rename/publication failures");
++	symlinkSync(files.globalTargets,files.ruleMode);
++	await assert.rejects(ctx.restoreDefaults());
++	rmSync(files.ruleMode);
++	mkdirSync(files.resetBackupDir);
++	writeFileSync(backup,"# R1 backup\n");
++	await ctx.undoLastReset();
++	assert.equal(readFileSync(files.appProfiles,"utf8"),"# R1 backup\n");
++	writeFileSync(files.appProfiles,"# before\n");
++	writeFileSync(files.ruleMode,"deny\n");
++	clean();
++	console.log("PASS symbolic link refusal and R1 backup import");
++	const next="# "+"x".repeat(4093)+"🌐'目录\n";
++	const edits=[[files.appProfiles,"# before\n",next],[files.globalTargets,"# old\n",""]];
++	await assert.rejects(ctx.commitPrune([...edits.slice(0,1),[files.globalTargets,"stale",""]]),/配置已发生变化/);
++	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
+ 	fault="move";
+-	await assert.rejects(ctx.writeEncodedAppProfiles("",prev.fingerprint));
++	await assert.rejects(ctx.commitPrune(edits));
++	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
++	fault="";
++	await ctx.commitPrune(edits);
++	assert.equal(readFileSync(files.appProfiles,"utf8"),next);
++	assert.equal(readFileSync(files.globalTargets,"utf8"),"");
++	await ctx.undoLastReset();
+ 	assert.equal(readFileSync(files.appProfiles,"utf8"),"# before\n");
+-	console.log("PASS cleanup conflict and rename failure");
++	assert.equal(readFileSync(files.globalTargets,"utf8"),"# old\n");
++	clean();
++	console.log("PASS prune, conflict, multibyte chunk boundary, failed rename and undo");
+ 	const changes=new Map([["0:org.example.test",{enabled:true,filterDirectory:false,paths:["/fixture/*"]}]]);
+ 	const run=()=>ctx.applyAppProfileChanges(changes,new Map());
+ 	for(const [what,status] of Object.entries({wrong:27,duplicate:27,large:27,bad:27,reload:26,move:28,mismatch:24})){

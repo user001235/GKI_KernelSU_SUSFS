@@ -76,6 +76,7 @@
 		const editing = new Map(), saved = new Map();
 		const manualSessionUids = new Set();
 		let state = "idle", entries = [], request = 0;
+		let loadedSystemFilter = null;
 		let current = null, selectedKey = null, previousScroll = 0, pathError = "";
 		let manualErrorText = "";
 		let detailProbeToken = 0;
@@ -566,12 +567,14 @@
 
 		async function refresh({ reloadStored = false } = {}) {
 			const token = ++request;
+			const requestedFilter = includeSystem.checked;
 			state = "loading";
 			renderList();
 			renderBatchPanel();
 			try {
-				const [apps] = await Promise.all([readApps(includeSystem.checked), loadStoredRules({ force: reloadStored })]);
+				const [apps] = await Promise.all([readApps(requestedFilter), loadStoredRules({ force: reloadStored })]);
 				if (token !== request) return;
+				loadedSystemFilter = requestedFilter;
 				byKey = new Map(apps.map(app => [draftKey(app), app]));
 				entries = [...byKey.values()];
 				sortEntries();
@@ -588,10 +591,15 @@
 					batchStatus.textContent = t("应用列表已更新，已取消选择 {0} 个不在列表中的应用。", [dropped]);
 			} catch (_) {
 				if (token !== request) return;
-				entries = [];
-				byKey.clear();
-				byUid.clear();
-				state = "error";
+				if (loadedSystemFilter === null) {
+					state = "error";
+				} else {
+					// Keep the previous index and cross-page selection together.
+					includeSystem.checked = loadedSystemFilter;
+					if (batchSystemInput) batchSystemInput.checked = loadedSystemFilter;
+					state = "ready";
+					notify(t("应用列表刷新失败，已保留上次的列表和选择。"));
+				}
 			}
 			renderList();
 			renderBatchPanel();
