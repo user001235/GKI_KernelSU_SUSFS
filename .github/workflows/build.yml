@@ -651,7 +651,7 @@ jobs:
           install -Dm 0644 "$artifact_dir/hma_prio_shield.ko" "$stage/hma_prio_shield.ko"
           chmod 0755 "$stage"/*.sh "$stage/bin/hma_prio_sync"
           chmod 0644 "$stage/module.prop" "$stage/config.conf"
-          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.19-R4.zip" .)
+          (cd "$stage" && zip -qr9 "$artifact_dir/hma_prio_shield_ksu_v1.0.19-R4-gki66-users.zip" .)
 
       - name: Upload HMA Priority UID Shield artifacts
         if: steps.kernel-build.outputs.hma_prio_shield_ko != ''

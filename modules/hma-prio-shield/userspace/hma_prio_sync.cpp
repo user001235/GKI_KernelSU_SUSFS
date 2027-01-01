@@ -800,9 +800,17 @@ public:
         return sum==total;
     }
 
-    bool refreshDirs(DirRefreshReport* repOut = nullptr) {
+    bool refreshDirs(DirRefreshReport* repOut = nullptr,
+                     const std::vector<uint32_t>* userIds = nullptr) {
+        std::vector<std::pair<uint16_t, std::vector<uint8_t>>> attrs;
+        if (userIds && !userIds->empty()) {
+            const size_t n = std::min<size_t>(userIds->size(), HMA_MAX_DIR_USERS);
+            std::vector<uint8_t> b(n * sizeof(uint32_t));
+            memcpy(b.data(), userIds->data(), b.size());
+            attrs.emplace_back(HMA_PRIO_ATTR_USER_IDS, std::move(b));
+        }
         MsgBuf reply{};
-        if (!transact(familyId_, HMA_PRIO_CMD_DIR_REFRESH, HMA_PRIO_GENL_VERSION, {}, &reply))
+        if (!transact(familyId_, HMA_PRIO_CMD_DIR_REFRESH, HMA_PRIO_GENL_VERSION, attrs, &reply))
             return false;
         if (!repOut) return true;
         *repOut = {};
@@ -1640,7 +1648,30 @@ const char* syncAuxKernelTables(GenlClient& nl, const char*& notice, bool forceF
     if (forceFullApk) globalApkState().reset();
     const bool apksOk = packagesOk && pushApksIncremental(nl, apks, apkDirCount);
     DirRefreshReport rep{};
-    const bool dirsOk = nl.refreshDirs(&rep);
+    std::vector<uint32_t> discoveredUsers;
+    {
+        auto scanUserIds = [&](const char* root) {
+            DIR* d = opendir(root);
+            if (!d) return;
+            while (auto* ent = readdir(d)) {
+                if (!isAllDigits(ent->d_name)) continue;
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long v = strtoul(ent->d_name, &end, 10);
+                if (errno == 0 && end && *end == '\0' && v <= 0x7fffffffUL) {
+                    const uint32_t u = uint32_t(v);
+                    if (std::find(discoveredUsers.begin(), discoveredUsers.end(), u) == discoveredUsers.end() &&
+                        discoveredUsers.size() < HMA_MAX_DIR_USERS)
+                        discoveredUsers.push_back(u);
+                }
+            }
+            closedir(d);
+        };
+        scanUserIds("/data/user");
+        scanUserIds("/data/user_de");
+        scanUserIds("/data/misc/profiles/cur");
+    }
+    const bool dirsOk = nl.refreshDirs(&rep, &discoveredUsers);
     if (dirsOk && !rep.ok) {
         notice="目录刷新回执不完整";
         fprintf(stderr,"hma_prio_sync: %s\n",notice);

@@ -292,6 +292,8 @@ static const struct nla_policy hma_prio_nl_policy[HMA_PRIO_ATTR_MAX + 1] = {
 					  .len = HMA_PKG_NAME_MAX - 1 },
 	[HMA_PRIO_ATTR_APK_DIR_COUNT] = { .type = NLA_U32 },
 	[HMA_PRIO_ATTR_DATA_DIR_COUNT]= { .type = NLA_U32 },
+	[HMA_PRIO_ATTR_USER_IDS]      = { .type = NLA_BINARY,
+					  .len = HMA_MAX_DIR_USERS * sizeof(u32) },
 };
 
 static struct genl_family hma_prio_genl_family;
@@ -783,8 +785,19 @@ static int cmd_dir_refresh(struct sk_buff *skb, struct genl_info *info)
 	struct hma_dir_refresh_report rep;
 	struct sk_buff *reply;
 	void *hdr;
+	const u32 *extra_uids = NULL;
+	u32 extra_count = 0;
 
-	hma_dir_refresh(&rep);
+	if (info->attrs[HMA_PRIO_ATTR_USER_IDS]) {
+		int len = nla_len(info->attrs[HMA_PRIO_ATTR_USER_IDS]);
+
+		if (len < 0 || (len % sizeof(u32)) != 0)
+			return -EINVAL;
+		extra_uids = nla_data(info->attrs[HMA_PRIO_ATTR_USER_IDS]);
+		extra_count = (u32)(len / sizeof(u32));
+	}
+
+	hma_dir_refresh(&rep, extra_uids, extra_count);
 
 	reply = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
 	if (!reply)

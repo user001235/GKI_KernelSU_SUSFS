@@ -1,3 +1,13 @@
+HMA Prio Shield v1.0.19 R4 — GKI 6.6 用户目录兼容更新（2027-01-02）
+
+来源：用户上传 hma_prio_shield_v1.0.19_R4_gki66_users_src.zip。
+- 原样同步上传包内的 27 个文件，更新其中与分支不同的 7 个文件。
+- 移除内核 iterate_dir() 扫描依赖，改为合并常见用户、用户态发现用户及当前策略用户。
+- 用户态扫描 /data/user、/data/user_de、/data/misc/profiles/cur，新增 USER_IDS 属性配套传输。
+- 补充 VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver 命名空间声明。
+- 配套更新用户态同步程序、UAPI 与测试桩；版本保留 v1.0.19、versionCode=119。
+- 打包文件名为 hma_prio_shield_ksu_v1.0.19-R4-gki66-users.zip。
+
 HMA Prio Shield v1.0.19 R4 — GKI 382 接入（2027-01-02）
 
 来源：用户上传 hma_prio_shield_v1.0.19_R4_src_only.zip。

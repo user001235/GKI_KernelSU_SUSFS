@@ -928,58 +928,56 @@ static void hma_guard_add_path(const char *pathname, u8 kind)
 	path_put(&path);
 }
 
-struct hma_user_scan {
-	struct dir_context ctx;
-	char names[HMA_DIR_SCAN_MAX][12];
-	u32 count;
-};
-
-static bool hma_user_scan_actor(struct dir_context *ctx, const char *name,
-				int len, loff_t pos, u64 ino, unsigned int type)
+static void hma_append_unique_uid(u32 *out_uids, u32 *count, u32 cap, u32 uid)
 {
-	struct hma_user_scan *s = container_of(ctx, struct hma_user_scan, ctx);
+	u32 j;
 
-	(void)pos;
-	(void)ino;
-	(void)type;
-	if (len <= 0 || len > 8 || !hma_is_digits(name, (u32)len))
-		return true;
-	if (s->count < HMA_DIR_SCAN_MAX) {
-		memcpy(s->names[s->count], name, len);
-		s->names[s->count][len] = '\0';
-		s->count++;
+	if (*count >= cap)
+		return;
+	for (j = 0; j < *count; ++j) {
+		if (out_uids[j] == uid)
+			return;
 	}
-	return true;
+	out_uids[(*count)++] = uid;
 }
 
-static void hma_scan_user_subdirs(const char *root, u8 kind)
+static u32 hma_collect_user_ids(u32 *out_uids, u32 cap,
+				const u32 *extra_uids, u32 extra_count)
 {
-	struct hma_user_scan *s;
-	struct file *f;
+	static const u32 common_users[] = { 0U, 10U, 11U, 12U, 999U };
+	const struct hma_policy_table *tbl;
+	u32 count = 0, i;
+
+	for (i = 0; i < ARRAY_SIZE(common_users); ++i)
+		hma_append_unique_uid(out_uids, &count, cap, common_users[i]);
+
+	for (i = 0; i < extra_count; ++i)
+		hma_append_unique_uid(out_uids, &count, cap, extra_uids[i]);
+
+	rcu_read_lock();
+	tbl = rcu_dereference(g_active_policy);
+	if (tbl) {
+		for (i = 0; i < tbl->extra_user_count; ++i)
+			hma_append_unique_uid(out_uids, &count, cap,
+					      tbl->extra_users[i]->user_id);
+	}
+	rcu_read_unlock();
+	return count;
+}
+
+static void hma_scan_user_subdirs(const char *root, u8 kind,
+				  const u32 *uids, u32 uid_count)
+{
 	char buf[HMA_PATH_BUF_MAX];
 	u32 i;
 
-	s = kzalloc(sizeof(*s), GFP_KERNEL);
-	if (!s)
-		return;
-	f = filp_open(root, O_RDONLY | O_DIRECTORY, 0);
-	if (!IS_ERR(f)) {
-		s->ctx.actor = hma_user_scan_actor;
-		iterate_dir(f, &s->ctx);
-		filp_close(f, NULL);
-	}
-	if (s->count == 0) {
-		strscpy(s->names[0], "0", sizeof(s->names[0]));
-		s->count = 1;
-	}
-	for (i = 0; i < s->count; ++i) {
-		snprintf(buf, sizeof(buf), "%s/%s", root, s->names[i]);
+	for (i = 0; i < uid_count; ++i) {
+		snprintf(buf, sizeof(buf), "%s/%u", root, uids[i]);
 		hma_guard_add_path(buf, kind);
 	}
-	kfree(s);
 }
 
-static void hma_scan_storage_users(void)
+static void hma_scan_storage_users(const u32 *uids, u32 uid_count)
 {
 	static const char *const subdirs[] = { "data", "obb", "media" };
 	static const char *const fuse_roots[] = {
@@ -989,52 +987,35 @@ static void hma_scan_storage_users(void)
 		"/mnt/runtime/default/emulated", "/mnt/runtime/read/emulated",
 		"/mnt/runtime/write/emulated",   "/mnt/runtime/full/emulated",
 	};
-	struct hma_user_scan *s;
-	struct file *f;
 	char buf[HMA_PATH_BUF_MAX];
 	u32 i;
 	size_t d, r;
 
-	s = kzalloc(sizeof(*s), GFP_KERNEL);
-	if (!s)
-		return;
-	f = filp_open("/data/user", O_RDONLY | O_DIRECTORY, 0);
-	if (!IS_ERR(f)) {
-		s->ctx.actor = hma_user_scan_actor;
-		iterate_dir(f, &s->ctx);
-		filp_close(f, NULL);
-	}
-	if (s->count == 0) {
-		strscpy(s->names[0], "0", sizeof(s->names[0]));
-		s->count = 1;
-	}
-
-	for (i = 0; i < s->count; ++i) {
+	for (i = 0; i < uid_count; ++i) {
 		for (d = 0; d < ARRAY_SIZE(subdirs); ++d) {
-			snprintf(buf, sizeof(buf), "/data/media/%s/Android/%s",
-				 s->names[i], subdirs[d]);
+			snprintf(buf, sizeof(buf), "/data/media/%u/Android/%s",
+				 uids[i], subdirs[d]);
 			hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
 
-			snprintf(buf, sizeof(buf), "/storage/emulated/%s/Android/%s",
-				 s->names[i], subdirs[d]);
+			snprintf(buf, sizeof(buf), "/storage/emulated/%u/Android/%s",
+				 uids[i], subdirs[d]);
 			hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
 
 			for (r = 0; r < ARRAY_SIZE(fuse_roots); ++r) {
-				snprintf(buf, sizeof(buf), "%s/%s/emulated/%s/Android/%s",
-					 fuse_roots[r], s->names[i], s->names[i], subdirs[d]);
+				snprintf(buf, sizeof(buf), "%s/%u/emulated/%u/Android/%s",
+					 fuse_roots[r], uids[i], uids[i], subdirs[d]);
 				hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
 			}
 			for (r = 0; r < ARRAY_SIZE(rt_roots); ++r) {
-				snprintf(buf, sizeof(buf), "%s/%s/Android/%s",
-					 rt_roots[r], s->names[i], subdirs[d]);
+				snprintf(buf, sizeof(buf), "%s/%u/Android/%s",
+					 rt_roots[r], uids[i], subdirs[d]);
 				hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
 			}
 		}
 	}
-	kfree(s);
 }
 
-void hma_dir_refresh(struct hma_dir_refresh_report *rep)
+void hma_dir_refresh(struct hma_dir_refresh_report *rep, const u32 *extra_uids, u32 extra_count)
 {
 	static const char *const cgroup_dirs[] = {
 		"/sys/fs/cgroup", "/sys/fs/cgroup/apps", "/sys/fs/cgroup/system",
@@ -1052,16 +1033,21 @@ void hma_dir_refresh(struct hma_dir_refresh_report *rep)
 
 	hma_prune_stale_guards();
 
-	/* Directory metadata (st_nlink/st_size/st_blocks) guards */
-	hma_guard_add_path("/data/app", HMA_PARENT_STAT_ONLY);
-	hma_guard_add_path("/data/data", HMA_PARENT_DATA_DIR);
-	hma_scan_user_subdirs("/data/user", HMA_PARENT_DATA_DIR);
-	hma_scan_user_subdirs("/data/user_de", HMA_PARENT_DATA_DIR);
-	hma_scan_user_subdirs("/data/misc/profiles/cur", HMA_PARENT_DATA_DIR);
-	hma_guard_add_path("/data/misc/profiles/ref", HMA_PARENT_DATA_DIR);
+	{
+		u32 uids[HMA_DIR_SCAN_MAX];
+		u32 uid_count = hma_collect_user_ids(uids, ARRAY_SIZE(uids), extra_uids, extra_count);
 
-	/* External storage & Cgroup UID readdir guards */
-	hma_scan_storage_users();
+		/* Directory metadata (st_nlink/st_size/st_blocks) guards */
+		hma_guard_add_path("/data/app", HMA_PARENT_STAT_ONLY);
+		hma_guard_add_path("/data/data", HMA_PARENT_DATA_DIR);
+		hma_scan_user_subdirs("/data/user", HMA_PARENT_DATA_DIR, uids, uid_count);
+		hma_scan_user_subdirs("/data/user_de", HMA_PARENT_DATA_DIR, uids, uid_count);
+		hma_scan_user_subdirs("/data/misc/profiles/cur", HMA_PARENT_DATA_DIR, uids, uid_count);
+		hma_guard_add_path("/data/misc/profiles/ref", HMA_PARENT_DATA_DIR);
+
+		/* External storage & Cgroup UID readdir guards */
+		hma_scan_storage_users(uids, uid_count);
+	}
 	for (i = 0; i < ARRAY_SIZE(cgroup_dirs); ++i)
 		hma_guard_add_path(cgroup_dirs[i], HMA_PARENT_CGROUP);
 
@@ -1173,7 +1159,7 @@ int hma_dir_init(void)
 	WRITE_ONCE(g_dir_hooks_mask, mask);
 	WRITE_ONCE(g_dir_degrade_mask, deg);
 
-	hma_dir_refresh(NULL);
+	hma_dir_refresh(NULL, NULL, 0);
 	return 0;
 }
 
@@ -1246,3 +1232,5 @@ void hma_dir_exit(void)
 	WRITE_ONCE(g_dir_degrade_mask, 0);
 	mutex_unlock(&g_guard_lock);
 }
+
+MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);

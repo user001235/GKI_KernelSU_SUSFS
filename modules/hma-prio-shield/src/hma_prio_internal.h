@@ -40,7 +40,7 @@ struct hma_dir_refresh_report {
 /* Directory hiding, metadata guard & readdir filtering (hma_prio_dir.c) */
 int hma_dir_init(void);
 void hma_dir_exit(void);
-void hma_dir_refresh(struct hma_dir_refresh_report *rep);
+void hma_dir_refresh(struct hma_dir_refresh_report *rep, const u32 *extra_uids, u32 extra_count);
 void hma_dir_get_last_report(struct hma_dir_refresh_report *rep);
 void hma_dir_get_cats(u32 cats[HMA_DIR_CAT_COUNT]);
 u32 hma_dir_hooks_mask(void);

@@ -257,8 +257,8 @@ static u32 hma_dir_degrade_mask(void) { return HMA_DEG_DO_FILP_OPEN; }
 static u64 hma_dir_hit_count(void) { return 0; }
 static u64 hma_stat_hit_count(void) { return 0; }
 static u64 hma_tag_named_count(void) { return 0; }
-static void hma_dir_refresh(struct hma_dir_refresh_report *r) { memset(r, 0, sizeof(*r)); r->total = 7; r->cats[0] = 1; r->cats[1] = 2; r->cats[2] = 2; r->cats[3] = 2; strscpy(r->detail, "added=7 pruned=0 errors=0", sizeof(r->detail)); }
-static void hma_dir_get_last_report(struct hma_dir_refresh_report *r) { hma_dir_refresh(r); }
+static void hma_dir_refresh(struct hma_dir_refresh_report *r, const u32 *u, u32 c) { (void)u; (void)c; memset(r, 0, sizeof(*r)); r->total = 7; r->cats[0] = 1; r->cats[1] = 2; r->cats[2] = 2; r->cats[3] = 2; strscpy(r->detail, "added=7 pruned=0 errors=0", sizeof(r->detail)); }
+static void hma_dir_get_last_report(struct hma_dir_refresh_report *r) { hma_dir_refresh(r, NULL, 0); }
 static u32 nla_get_u32(const struct nlattr *a) { return a->u32val; }
 static u8 nla_get_u8(const struct nlattr *a) { return a->u8val; }
 static void *nla_data(const struct nlattr *a) { return (void *)a->buf; }

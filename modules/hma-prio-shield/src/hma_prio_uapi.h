@@ -34,6 +34,7 @@
 #define HMA_MAX_PKG_BLOB_BYTES  49152U
 #define HMA_DIR_DETAIL_MAX      192U
 #define HMA_DEGRADE_REASON_MAX  192U
+#define HMA_MAX_DIR_USERS       64U
 
 /* Wire record for APK/lib inode -> owning app_id (0..9999) */
 struct hma_apk_wire {
@@ -152,6 +153,7 @@ enum hma_prio_attr {
 	HMA_PRIO_ATTR_QUERY_APP_ID,  /* u32: resolved target app_id (0..9999 or HMA_INVALID_SLOT) */
 	HMA_PRIO_ATTR_APK_DIR_COUNT, /* u32: actual distinct APK install dirs tracked under /data/app */
 	HMA_PRIO_ATTR_DATA_DIR_COUNT,/* u32: actual distinct app data dirs tracked under /data/{data,user,user_de} */
+	HMA_PRIO_ATTR_USER_IDS,      /* binary: optional array of u32 Android user IDs from userspace */
 	__HMA_PRIO_ATTR_MAX,
 };
 #define HMA_PRIO_ATTR_MAX (__HMA_PRIO_ATTR_MAX - 1)

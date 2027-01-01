@@ -1,8 +1,18 @@
-# HMA Prio Shield 1.0.19 R4
+# HMA Prio Shield 1.0.19 R4 — GKI 6.6 users
 
-本目录接入用户上传的 `hma_prio_shield_v1.0.19_R4_src_only.zip`，用于
+本目录接入用户上传的 `hma_prio_shield_v1.0.19_R4_gki66_users_src.zip`，用于
 `user001235/GKI_KernelSU_SUSFS` 的 `gki-6.6-382-modules-v2` 分支。
 上传包内的 27 个文件原样同步；模块版本保留 `v1.0.19`、`versionCode=119`。
+
+## 本次兼容更新
+
+- 内核侧取消 `iterate_dir()` 目录扫描；常见 Android 用户 ID、用户态发现的 ID
+  和当前策略中的用户 ID 合并去重后，用于刷新目录保护。
+- 同步程序扫描 `/data/user`、`/data/user_de` 和 `/data/misc/profiles/cur`，通过
+  新增的 `HMA_PRIO_ATTR_USER_IDS` 属性提交最多 64 个 Android 用户 ID。
+- 声明 `VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver` 命名空间，
+  配合 GKI 6.6 的 VFS 符号导出要求。
+- 内核与同步程序使用同一份更新后的 UAPI，并在同一次构建中配套打包。
 
 ## 构建与打包
 
@@ -27,7 +37,7 @@
 构建产物为：
 
 - `hma_prio_shield.ko`
-- `hma_prio_shield_ksu_v1.0.19-R4.zip`
+- `hma_prio_shield_ksu_v1.0.19-R4-gki66-users.zip`
 
 ZIP 包含 `ksu_module/` 内的脚本、配置、同步程序和当前 KO。
 `customize.sh` 在 KernelSU 分阶段升级时保留原 `config.conf`。

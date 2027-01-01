@@ -62,7 +62,7 @@ public:
     bool pushPackages(const std::vector<std::pair<std::string, uint32_t>>&, uint32_t=0){return aux("pkg-fail");}
     bool pushApks(const std::vector<hma_apk_wire>&, uint32_t=0){return aux("apk-fail");}
     bool patchApks(const std::vector<hma_apk_wire>&, const std::vector<hma_apk_del_wire>&, uint32_t=0){return aux("apk-fail");}
-    bool refreshDirs(DirRefreshReport* rep=nullptr) {
+    bool refreshDirs(DirRefreshReport* rep=nullptr, const std::vector<uint32_t>* =nullptr) {
         if(rep) {
             *rep={};
             rep->ok=access("malformed-report",F_OK)!=0;
