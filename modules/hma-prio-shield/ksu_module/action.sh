@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# KernelSU Action：守护进程存活时发 SIGHUP 立即同步；若已退出则完全脱离终端重新拉起守护进程
+# Action 仅按对应请求的回执报告结果
 MODDIR="${0%/*}"
 BB="/data/adb/ksu/bin/busybox"
 SYNC_BIN="$MODDIR/bin/hma_prio_sync"
@@ -28,41 +28,24 @@ if [ ! -x "$SYNC_BIN" ]; then
     exit 1
 fi
 
-ISOLATED_UNION=1
-[ -f "$CONF" ] && . "$CONF"
-EXTRA_FLAG=""
-[ "$ISOLATED_UNION" = "1" ] && EXTRA_FLAG="--isolated-union"
-
-if [ -f "$PIDFILE" ]; then
-    PID="$($BB cat "$PIDFILE" 2>/dev/null)"
-else
-    PID=""
+INSTALLED="$("$BB" sed -n 's/^version=//p' "$MODDIR/module.prop")"
+RUNNING="$("$BB" cat /sys/module/hma_prio_shield/version 2>/dev/null)"
+echo "安装包 ${INSTALLED:-未知}  运行 KO ${RUNNING:-未知}"
+if [ -n "$RUNNING" ] && [ "${INSTALLED#v}" != "${RUNNING#v}" ]; then
+    echo "版本不同，更新 KO 后需要完整重启"
 fi
-
-if is_sync_pid "$PID"; then
-    if ! $BB kill -HUP "$PID" 2>/dev/null; then
-        echo "错误：向同步守护进程($PID)发送 SIGHUP 失败"
-        exit 1
-    fi
-    $BB sleep 1
-    if ! is_sync_pid "$PID"; then
-        $BB rm -f "$PIDFILE"
-        echo "错误：同步守护进程($PID)在触发同步后已退出，请检查 $LOG"
-        "$SYNC_BIN" status 2>&1 || true
-        exit 1
-    fi
-else
-    $BB rm -f "$PIDFILE"
-    HMA_ISOLATED_UNION="$ISOLATED_UNION" $BB setsid "$SYNC_BIN" $EXTRA_FLAG --daemon </dev/null >>"$LOG" 2>&1 &
-    NEW_PID="$!"
-    echo "$NEW_PID" > "$PIDFILE"
-    $BB sleep 1
-    if ! is_sync_pid "$NEW_PID"; then
-        $BB rm -f "$PIDFILE"
-        echo "错误：同步守护进程启动失败，请检查 $LOG"
-        "$SYNC_BIN" status 2>&1 || true
-        exit 1
-    fi
+PID="$("$BB" cat "$PIDFILE" 2>/dev/null)"
+if ! is_sync_pid "$PID"; then
+    "$BB" setsid "$SYNC_BIN" --config "$CONF" --daemon </dev/null >>"$LOG" 2>&1 &
 fi
-
-"$SYNC_BIN" status
+"$SYNC_BIN" refresh
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "刷新命令返回码 $rc"
+fi
+echo "当前内核状态"
+"$SYNC_BIN" status || {
+    echo "状态查询失败或回执不完整，请查看上方输出和 sync.log"
+    exit 1
+}
+exit "$rc"

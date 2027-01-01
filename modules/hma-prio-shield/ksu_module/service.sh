@@ -54,11 +54,6 @@ while [ "$(getprop sys.boot_completed)" != "1" ]; do
 done
 [ ! -e "$MODDIR/disable" ] && [ ! -e "$MODDIR/remove" ] || exit 0
 
-ISOLATED_UNION=1
-[ -f "$CONF" ] && . "$CONF"
-
-# 启动基于 inotify 事件驱动的 HMA 规则同步守护进程
-EXTRA_FLAG=""
-[ "$ISOLATED_UNION" = "1" ] && EXTRA_FLAG="--isolated-union"
-HMA_ISOLATED_UNION="$ISOLATED_UNION" $BB setsid "$SYNC_BIN" $EXTRA_FLAG --daemon </dev/null >>"$LOG" 2>&1 &
-echo "$!" > "$PIDFILE"
+# PID 仅由成功取得独占锁的进程写入。
+"$BB" setsid "$SYNC_BIN" --config "$CONF" --daemon </dev/null >>"$LOG" 2>&1 &
+exit 0

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * hma_prio_policy.c - Compact O(1) per-caller 10,000-bit AppID matrix.
+ * hma_prio_policy.c - Compact O(1) per-caller 10,000-bit AppID matrix,
+ * plus RCU open-addressed hash tables for package->app_id and APK (dev,ino)->app_id.
  *
  * User 0's index is embedded directly inside struct hma_policy_table to
  * eliminate pointer chasing on the hot path; additional Android users
@@ -177,4 +178,281 @@ void hma_policy_finalize(struct hma_policy_table *tbl)
 		for (w = 0; w < HMA_BITMAP_WORDS; ++w)
 			uidx->isolated_union_bits[w] |= tbl->rows[r].bits[w];
 	}
+}
+
+/* --- Package Name -> AppID hash table --- */
+
+static u32 hma_pow2_slots(u32 capacity, u32 min_slots, u32 max_slots)
+{
+	u32 slots = min_slots;
+
+	while (slots < capacity * 2U && slots < max_slots)
+		slots <<= 1;
+	return slots;
+}
+
+static inline u32 hma_fnv1a(const char *s, u32 len)
+{
+	u32 h = 2166136261U;
+	u32 i;
+
+	for (i = 0; i < len; ++i) {
+		h ^= (u8)s[i];
+		h *= 16777619U;
+	}
+	return h ? h : 1U;
+}
+
+struct hma_pkg_table *hma_pkg_table_alloc(u32 capacity)
+{
+	struct hma_pkg_table *tbl;
+	u32 slots;
+	u32 str_cap;
+
+	if (capacity == 0 || capacity > HMA_MAX_PACKAGES)
+		capacity = HMA_MAX_PACKAGES;
+	slots = hma_pow2_slots(capacity, 64U, 32768U);
+	str_cap = capacity * 48U;
+	if (str_cap < 4096U)
+		str_cap = 4096U;
+	if (str_cap > 1024U * 1024U)
+		str_cap = 1024U * 1024U;
+
+	tbl = kvzalloc(struct_size(tbl, entries, slots), GFP_KERNEL);
+	if (!tbl)
+		return NULL;
+	tbl->strings = kvzalloc(str_cap, GFP_KERNEL);
+	if (!tbl->strings) {
+		kvfree(tbl);
+		return NULL;
+	}
+	tbl->mask = slots - 1U;
+	tbl->str_cap = str_cap;
+	return tbl;
+}
+
+void hma_pkg_table_free(struct hma_pkg_table *tbl)
+{
+	if (!tbl)
+		return;
+	kvfree(tbl->strings);
+	kvfree(tbl);
+}
+
+int hma_pkg_table_add(struct hma_pkg_table *tbl, const char *name, u16 len, u32 app_id)
+{
+	u32 h, idx, probe;
+
+	if (!tbl || !name || len == 0 || len >= HMA_PKG_NAME_MAX || app_id >= HMA_APP_ID_COUNT)
+		return -EINVAL;
+	if (tbl->count >= HMA_MAX_PACKAGES)
+		return -ENOSPC;
+
+	h = hma_fnv1a(name, len);
+	idx = h & tbl->mask;
+	for (probe = 0; probe <= tbl->mask; ++probe) {
+		struct hma_pkg_entry *e = &tbl->entries[(idx + probe) & tbl->mask];
+
+		if (!e->occupied) {
+			if (tbl->str_used + len + 1U > tbl->str_cap)
+				return -ENOSPC;
+			memcpy(tbl->strings + tbl->str_used, name, len);
+			tbl->strings[tbl->str_used + len] = '\0';
+			e->hash = h;
+			e->app_id = app_id;
+			e->name_len = len;
+			e->name_off = tbl->str_used;
+			e->occupied = 1;
+			tbl->str_used += len + 1U;
+			tbl->count++;
+			return 0;
+		}
+		if (e->hash == h && e->name_len == len &&
+		    memcmp(tbl->strings + e->name_off, name, len) == 0) {
+			e->app_id = app_id;
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+bool hma_pkg_table_lookup(const struct hma_pkg_table *tbl, const char *name, u32 len,
+			  u32 *out_app_id)
+{
+	u32 h, idx, probe;
+
+	if (unlikely(!tbl || !tbl->count || !name || len == 0 || len >= HMA_PKG_NAME_MAX))
+		return false;
+
+	h = hma_fnv1a(name, len);
+	idx = h & tbl->mask;
+	for (probe = 0; probe <= tbl->mask; ++probe) {
+		const struct hma_pkg_entry *e = &tbl->entries[(idx + probe) & tbl->mask];
+
+		if (!e->occupied)
+			return false;
+		if (e->hash == h && e->name_len == len &&
+		    memcmp(tbl->strings + e->name_off, name, len) == 0) {
+			if (out_app_id)
+				*out_app_id = e->app_id;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* --- APK/lib (dev, ino) -> AppID hash table --- */
+
+static inline u32 hma_apk_hash(u32 dev, u64 ino)
+{
+	u64 x = ino ^ ((u64)dev * 0x9e3779b97f4a7c15ULL);
+
+	x ^= x >> 33;
+	x *= 0xff51afd7ed558ccdULL;
+	x ^= x >> 33;
+	return (u32)x;
+}
+
+struct hma_apk_table *hma_apk_table_alloc(u32 capacity)
+{
+	struct hma_apk_table *tbl;
+	u32 slots, i;
+
+	if (capacity == 0 || capacity > HMA_MAX_APKS)
+		capacity = HMA_MAX_APKS;
+	slots = hma_pow2_slots(capacity, 64U, 32768U);
+
+	tbl = kvzalloc(struct_size(tbl, entries, slots), GFP_KERNEL);
+	if (!tbl)
+		return NULL;
+	for (i = 0; i < slots; ++i)
+		tbl->entries[i].app_id = HMA_INVALID_SLOT;
+	tbl->mask = slots - 1U;
+	return tbl;
+}
+
+void hma_apk_table_free(struct hma_apk_table *tbl)
+{
+	kvfree(tbl);
+}
+
+int hma_apk_table_add(struct hma_apk_table *tbl, u32 dev, u64 ino, u32 app_id)
+{
+	u32 idx, probe;
+
+	if (!tbl || ino == 0 || app_id >= HMA_APP_ID_COUNT)
+		return -EINVAL;
+	if (tbl->count >= HMA_MAX_APKS)
+		return -ENOSPC;
+
+	idx = hma_apk_hash(dev, ino) & tbl->mask;
+	for (probe = 0; probe <= tbl->mask; ++probe) {
+		struct hma_apk_entry *e = &tbl->entries[(idx + probe) & tbl->mask];
+
+		if (e->app_id == HMA_INVALID_SLOT) {
+			e->dev = dev;
+			e->ino = ino;
+			e->app_id = app_id;
+			tbl->count++;
+			return 0;
+		}
+		if (e->dev == dev && e->ino == ino) {
+			e->app_id = app_id;
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+bool hma_apk_table_lookup(const struct hma_apk_table *tbl, u32 dev, u64 ino,
+			  u32 *out_app_id)
+{
+	u32 idx, probe;
+
+	if (unlikely(!tbl || !tbl->count || ino == 0))
+		return false;
+
+	idx = hma_apk_hash(dev, ino) & tbl->mask;
+	for (probe = 0; probe <= tbl->mask; ++probe) {
+		const struct hma_apk_entry *e = &tbl->entries[(idx + probe) & tbl->mask];
+
+		if (e->app_id == HMA_INVALID_SLOT)
+			return false;
+		if (e->dev == dev && e->ino == ino) {
+			if (out_app_id)
+				*out_app_id = e->app_id;
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool hma_apk_is_deleted(const struct hma_apk_del_wire *dels, u32 del_count,
+			       u32 dev, u64 ino)
+{
+	u32 i;
+
+	for (i = 0; i < del_count; ++i) {
+		if (dels[i].dev == dev && dels[i].ino == ino)
+			return true;
+	}
+	return false;
+}
+
+struct hma_apk_table *hma_apk_table_clone_patch(const struct hma_apk_table *base,
+						const struct hma_apk_del_wire *dels,
+						u32 del_count,
+						const struct hma_apk_wire *adds,
+						u32 add_count,
+						int *err_out)
+{
+	struct hma_apk_table *next;
+	u32 est = add_count;
+	u32 i, base_slots;
+	int rc = 0;
+
+	if (base)
+		est += base->count;
+	if (est > HMA_MAX_APKS)
+		est = HMA_MAX_APKS;
+	if (est < 64U)
+		est = 64U;
+
+	next = hma_apk_table_alloc(est);
+	if (!next) {
+		if (err_out)
+			*err_out = -ENOMEM;
+		return NULL;
+	}
+
+	if (base) {
+		base_slots = base->mask + 1U;
+		for (i = 0; i < base_slots; ++i) {
+			const struct hma_apk_entry *e = &base->entries[i];
+
+			if (e->app_id == HMA_INVALID_SLOT)
+				continue;
+			if (del_count && hma_apk_is_deleted(dels, del_count, e->dev, e->ino))
+				continue;
+			rc = hma_apk_table_add(next, e->dev, e->ino, e->app_id);
+			if (rc)
+				goto fail;
+		}
+	}
+
+	for (i = 0; i < add_count; ++i) {
+		rc = hma_apk_table_add(next, adds[i].dev, adds[i].ino, adds[i].app_id);
+		if (rc)
+			goto fail;
+	}
+
+	if (err_out)
+		*err_out = 0;
+	return next;
+
+fail:
+	hma_apk_table_free(next);
+	if (err_out)
+		*err_out = rc;
+	return NULL;
 }

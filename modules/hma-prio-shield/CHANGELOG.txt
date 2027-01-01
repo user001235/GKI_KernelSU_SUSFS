@@ -1,3 +1,13 @@
+HMA Prio Shield v1.0.19 R4 — GKI 382 接入（2027-01-02）
+
+来源：用户上传 hma_prio_shield_v1.0.19_R4_src_only.zip。
+- 从 1.0.16 更新到上传的 1.0.19 R4，保留源码包内实现、UAPI、脚本与回归测试。
+- Kleaf 源码清单及 Kbuild 同步包含 hma_prio_tag.c、hma_prio_dir.c、hma_prio_internal.h。
+- 保留目标 GKI 的 KERNEL_SRC/M/O 与签名策略；同步程序继续由 NDK r27c 从当前源码重建。
+- 打包文件更新为 hma_prio_shield_ksu_v1.0.19-R4.zip；模块自带 version=v1.0.19、versionCode=119。
+- customize.sh 使用上传版的配置保留逻辑，升级时复制现有 config.conf。
+- 其他模块、SUSFS 自动兼容补丁及内核构建触发方式沿用原分支。
+
 HMA Prio Shield v1.0.16 变更说明（对比 v1.0.15）
 
 移除开机异常熔断保护

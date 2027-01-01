@@ -1,6 +1,6 @@
 id=hma_prio_shield
-name=HMA 优先级 UID 内核护盾
-version=v1.0.16
-versionCode=116
+name=HMA 优先级与目录 UID 内核护盾
+version=v1.0.19
+versionCode=119
 author=HMA-OSS Local Kernel Shield
-description=基于 RCU 无锁 O(1) 位图矩阵（最高 2048×10000）的 GKI 6.6 Kleaf 内核级优先级 UID 隐藏模块，原生同步 HMA-OSS 规则，覆盖 getpriority/setpriority/ioprio 与隔离进程
+description=基于 RCU 无锁 O(1) 位图矩阵（最高 2048×10000）的 GKI 6.6 Kleaf 内核护盾，支持四项优先级接口、隔离进程精确归属与 APK 跟踪、应用数据/user_de/ART profiles/Android 存储/Cgroup UID 目录隐藏及目录元数据修正

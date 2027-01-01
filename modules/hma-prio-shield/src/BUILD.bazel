@@ -5,9 +5,12 @@ kernel_module(
     srcs = [
         "Kbuild",
         "Makefile",
+        "hma_prio_dir.c",
+        "hma_prio_internal.h",
         "hma_prio_main.c",
         "hma_prio_policy.c",
         "hma_prio_policy.h",
+        "hma_prio_tag.c",
         "hma_prio_uapi.h",
     ],
     outs = ["hma_prio_shield.ko"],

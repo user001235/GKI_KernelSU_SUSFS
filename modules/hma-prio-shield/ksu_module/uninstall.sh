@@ -9,12 +9,29 @@ is_sync_pid() {
     "$BB" tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null | "$BB" grep -qx -- '--daemon'
 }
 
-if [ -f "$PIDFILE" ]; then
-    PID="$($BB cat "$PIDFILE" 2>/dev/null)"
+PID="$("$BB" cat "$PIDFILE" 2>/dev/null)"
+if is_sync_pid "$PID"; then
+    "$BB" kill "$PID" 2>/dev/null || ! is_sync_pid "$PID" || exit 1
+    i=0
+    while is_sync_pid "$PID" && [ "$i" -lt 100 ]; do
+        "$BB" sleep 0.1
+        i=$((i+1))
+    done
     if is_sync_pid "$PID"; then
-        $BB kill "$PID" 2>/dev/null
+        echo "守护进程未退出，跳过并发清理，完整重启后生效"
+        exit 1
     fi
-    $BB rm -f "$PIDFILE"
 fi
-[ -x "$MODDIR/bin/hma_prio_sync" ] && "$MODDIR/bin/hma_prio_sync" clear 2>/dev/null
-$BB rmmod hma_prio_shield 2>/dev/null || true
+modules=$("$BB" lsmod) || { echo "无法读取模块列表，未执行卸载"; exit 1; }
+if printf '%s\n' "$modules" | "$BB" grep -q '^hma_prio_shield '; then
+    "$MODDIR/bin/hma_prio_sync" clear || {
+        echo "规则清空未确认，未执行模块卸载" >&2
+        exit 1
+    }
+    "$BB" rmmod hma_prio_shield || {
+        echo "内核模块卸载失败。规则已清空，模块仍可能驻留，请保留上方错误信息。"
+        echo "如模块被引用，请在停用该模块后正常重启，勿强制卸载。"
+        exit 1
+    }
+    echo "规则已清空，内核模块已卸载"
+fi
