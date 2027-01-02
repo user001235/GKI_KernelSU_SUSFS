@@ -1,10 +1,20 @@
-# HMA Prio Shield 1.0.19 R4 — GKI 6.6 users
+# HMA Prio Shield 1.0.19 R4_clean
 
-本目录接入用户上传的 `hma_prio_shield_v1.0.19_R4_gki66_users_src.zip`，用于
+本目录接入用户上传的 `hma_prio_shield_v1.0.19_R4_clean_src.zip`，用于
 `user001235/GKI_KernelSU_SUSFS` 的 `gki-6.6-382-modules-v2` 分支。
 上传包内的 27 个文件原样同步；模块版本保留 `v1.0.19`、`versionCode=119`。
 
-## 本次兼容更新
+## 本次目录并发更新
+
+- 原样同步 R4_clean 的 27 个文件，其中目录实现和两份测试与原分支不同。
+- 父目录遍历记录各节点的 `d_seq`，整条目录链校验通过后返回判断结果，并提供有限重试。
+- 目录回调从对应操作表包装对象读取原始回调，刷新不再复用回调依赖的可变 guard 槽位。
+- 刷新使用独立互斥锁，报告作为参数传递，统计与状态标志在解锁前一并更新。
+- 临时路径查询错误保留现有 guard；`ESTALE` 不再触发清退，常见临时查询错误不计入刷新错误。
+- 同种原始操作表和目录类别共享包装对象，两类对象池分别最多保留 64 个对象。
+  已存在对象可复用，新操作表在池满时记录 `ENOSPC`。
+
+## 保留的 GKI 6.6 兼容更新
 
 - 内核侧取消 `iterate_dir()` 目录扫描；常见 Android 用户 ID、用户态发现的 ID
   和当前策略中的用户 ID 合并去重后，用于刷新目录保护。
@@ -37,7 +47,7 @@
 构建产物为：
 
 - `hma_prio_shield.ko`
-- `hma_prio_shield_ksu_v1.0.19-R4-gki66-users.zip`
+- `hma_prio_shield_ksu_v1.0.19-R4-clean.zip`
 
 ZIP 包含 `ksu_module/` 内的脚本、配置、同步程序和当前 KO。
 `customize.sh` 在 KernelSU 分阶段升级时保留原 `config.conf`。

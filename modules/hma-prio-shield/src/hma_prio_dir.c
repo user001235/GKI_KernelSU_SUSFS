@@ -35,6 +35,7 @@
 #include <linux/percpu.h>
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
+#include <linux/seqlock.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/string.h>
@@ -47,6 +48,7 @@
 
 #define HMA_AID_MEDIA_RW      1023U
 #define HMA_MAX_PARENT_GUARDS 128U
+#define HMA_MAX_OPS_POOL      64U
 #define HMA_DIR_SCAN_MAX      64U
 #define HMA_PATH_BUF_MAX      160U
 
@@ -57,21 +59,32 @@ enum hma_parent_kind {
 	HMA_PARENT_CGROUP    = 3, /* /sys/fs/cgroup*, /acct, /dev/cpuctl*: readdir uid_ filter */
 };
 
+/*
+ * Immutable op-table wrappers: callbacks recover orig_iop/orig_fop/kind via
+ * container_of() without ever reading g_guards[], completely eliminating races
+ * with hma_dir_refresh() / hma_retire_guard_locked() / slot reuse.
+ */
+struct hma_iop_wrapper {
+	struct inode_operations ops;
+	const struct inode_operations *orig_iop;
+	struct hma_iop_wrapper *next;
+	u8 kind;
+};
+
+struct hma_fop_wrapper {
+	struct file_operations ops;
+	const struct file_operations *orig_fop;
+	struct hma_fop_wrapper *next;
+	u8 kind;
+};
+
 struct hma_parent_guard {
 	struct inode *inode;
-	const struct inode_operations *orig_iop;
-	struct inode_operations *fake_iop;
-	const struct file_operations *orig_fop;
-	struct file_operations *fake_fop;
+	struct hma_iop_wrapper *iop_wrap;
+	struct hma_fop_wrapper *fop_wrap;
 	u8 kind;
 	u8 active;
 	char path[HMA_PATH_BUF_MAX];
-};
-
-struct hma_retired_ops {
-	struct hma_retired_ops *next;
-	struct inode_operations *fake_iop;
-	struct file_operations *fake_fop;
 };
 
 struct hma_lookup_ctx {
@@ -94,15 +107,18 @@ struct hma_put_work {
 static struct hma_parent_guard g_guards[HMA_MAX_PARENT_GUARDS];
 static u32 g_guard_count;
 static DEFINE_MUTEX(g_guard_lock);
+static DEFINE_MUTEX(g_refresh_lock);
 static u32 g_dir_hooks_mask __read_mostly;
 static u32 g_dir_degrade_mask __read_mostly;
 static bool g_lookup_registered;
 static bool g_open_registered;
 static struct workqueue_struct *g_put_wq;
 static bool g_iop_pinned;
-static struct hma_retired_ops *g_retired_ops;
+static struct hma_iop_wrapper *g_iop_pool;
+static struct hma_fop_wrapper *g_fop_pool;
+static u32 g_iop_pool_count;
+static u32 g_fop_pool_count;
 static struct hma_dir_refresh_report g_last_report;
-static struct hma_dir_refresh_report *g_cur_report;
 static u32 g_cat_counts[HMA_DIR_CAT_COUNT];
 static atomic_t g_getattr_inflight = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(g_getattr_wq);
@@ -217,98 +233,188 @@ static bool hma_is_hidden_uid_rcu(u32 caller_uid, u32 target_uid)
 }
 
 /*
- * Check a resolved dentry chain against all HMA-protected directory families.
- * Runs under RCU read lock (atomic-safe).
+ * Locklessly snapshot a single dentry's (name, len, parent) under RCU using
+ * d_seq retry + NUL-bounded copy so concurrent d_move()/rename() can never
+ * expose a torn (name, len) pair or read past the string terminator.
  */
+static bool hma_snapshot_dentry_rcu(const struct dentry *d, char *buf,
+				    u32 buf_cap, u32 *out_len,
+				    const struct dentry **out_parent,
+				    unsigned int *out_seq)
+{
+	int tries;
+
+	if (unlikely(!d))
+		return false;
+
+	for (tries = 0; tries < 3; ++tries) {
+		unsigned int seq = raw_seqcount_begin(&d->d_seq);
+		const unsigned char *name = READ_ONCE(d->d_name.name);
+		u32 len = READ_ONCE(d->d_name.len);
+		const struct dentry *parent = READ_ONCE(d->d_parent);
+		u32 k = 0;
+
+		if (unlikely(!name))
+			return false;
+		if (buf && buf_cap) {
+			u32 limit = len < buf_cap ? len : buf_cap;
+
+			while (k < limit && name[k] != '\0') {
+				buf[k] = (char)name[k];
+				++k;
+			}
+		}
+		if (!read_seqcount_retry(&d->d_seq, seq)) {
+			if (buf && buf_cap && k < len && k < buf_cap)
+				return false;
+			if (out_len)
+				*out_len = len;
+			if (out_parent)
+				*out_parent = parent;
+			if (out_seq)
+				*out_seq = seq;
+			return true;
+		}
+	}
+	return false; /* Concurrent rename in progress: fail safe */
+}
+
+/*
+ * Check a resolved dentry chain against all HMA-protected directory families.
+ * Runs under RCU read lock (atomic-safe) with d_seq consistency checks.
+ */
+static bool hma_chain_seqs_valid(const struct dentry *const *chain,
+				 const unsigned int *seqs, int depth)
+{
+	int k;
+
+	for (k = 0; k < depth; ++k) {
+		if (read_seqcount_retry(&chain[k]->d_seq, seqs[k]))
+			return false;
+	}
+	return true;
+}
+
 static bool hma_dentry_is_hidden(const struct dentry *dentry, u32 caller_uid)
 {
 	const struct dentry *chain[12];
-	int depth = 0, i;
-	const struct dentry *cur = dentry;
+	unsigned int seqs[12];
+	int attempt, depth, i;
 	bool media_exempt = false;
+	bool media_checked = false;
+	char pkg_buf[HMA_PKG_NAME_MAX];
+	char p1_buf[16], p2_buf[16], p3_buf[16];
 
-	if (!dentry || !dentry->d_sb)
+	if (unlikely(!dentry || !dentry->d_sb))
 		return false;
 
-	while (cur && depth < 12) {
-		chain[depth++] = cur;
-		if (IS_ROOT(cur) || cur->d_parent == cur)
-			break;
-		cur = cur->d_parent;
-	}
+	for (attempt = 0; attempt < 2; ++attempt) {
+		const struct dentry *cur = dentry;
+		bool hidden = false;
+		bool chain_ok = true;
 
-	/* 1. Cgroup UID directory check: <cgroup_parent>/uid_<UID>[/...] */
-	if (dentry->d_sb->s_magic == CGROUP_SUPER_MAGIC ||
-	    dentry->d_sb->s_magic == CGROUP2_SUPER_MAGIC ||
-	    dentry->d_sb->s_magic == TMPFS_MAGIC) {
-		for (i = 0; i + 1 < depth; ++i) {
-			const struct qstr *nm = &chain[i]->d_name;
-			const struct qstr *pnm = &chain[i + 1]->d_name;
-			u32 uid;
+		depth = 0;
+		while (cur && depth < 12) {
+			const struct dentry *parent = NULL;
+			unsigned int seq = 0;
 
-			if (hma_parse_cgroup_uid(nm->name, nm->len, &uid) &&
-			    hma_is_cgroup_parent_name(pnm->name, pnm->len)) {
-				if (hma_is_hidden_uid_rcu(caller_uid, uid))
-					return true;
+			if (!hma_snapshot_dentry_rcu(cur, NULL, 0, NULL, &parent, &seq)) {
+				chain_ok = false;
+				break;
 			}
+			chain[depth] = cur;
+			seqs[depth] = seq;
+			depth++;
+			if (!parent || parent == cur)
+				break;
+			cur = parent;
 		}
-	}
+		if (!chain_ok)
+			continue;
 
-	/* 2. Package directory checks along the dentry chain */
-	for (i = 0; i + 2 < depth; ++i) {
-		const struct qstr *pkg = &chain[i]->d_name;
-		const struct qstr *p1 = &chain[i + 1]->d_name;
-		const struct qstr *p2 = &chain[i + 2]->d_name;
+		/* 1. Cgroup UID directory check: <cgroup_parent>/uid_<UID>[/...] */
+		if (dentry->d_sb->s_magic == CGROUP_SUPER_MAGIC ||
+		    dentry->d_sb->s_magic == CGROUP2_SUPER_MAGIC ||
+		    dentry->d_sb->s_magic == TMPFS_MAGIC) {
+			for (i = 0; i + 1 < depth; ++i) {
+				u32 nlen = 0, plen = 0, uid;
 
-		/* Android/{data,obb,media}/<pkg> */
-		if (hma_ascii_ieq(p2->name, p2->len, "android") &&
-		    (hma_ascii_ieq(p1->name, p1->len, "data") ||
-		     hma_ascii_ieq(p1->name, p1->len, "obb") ||
-		     hma_ascii_ieq(p1->name, p1->len, "media"))) {
-			if (!media_exempt)
-				media_exempt = in_group_p(KGIDT_INIT(HMA_AID_MEDIA_RW)) != 0;
-			if (!media_exempt &&
-			    hma_is_hidden_pkg_rcu(caller_uid, pkg->name, pkg->len))
-				return true;
-		}
-
-		/* /data/data/<pkg> */
-		if (p1->len == 4 && memcmp(p1->name, "data", 4) == 0 &&
-		    p2->len == 4 && memcmp(p2->name, "data", 4) == 0) {
-			if (hma_is_hidden_pkg_rcu(caller_uid, pkg->name, pkg->len))
-				return true;
-		}
-
-		/* /data/user/<n>/<pkg> or /data/user_de/<n>/<pkg> */
-		if (i + 3 < depth && hma_is_digits(p1->name, p1->len)) {
-			const struct qstr *p3 = &chain[i + 3]->d_name;
-
-			if (p3->len == 4 && memcmp(p3->name, "data", 4) == 0 &&
-			    ((p2->len == 4 && memcmp(p2->name, "user", 4) == 0) ||
-			     (p2->len == 7 && memcmp(p2->name, "user_de", 7) == 0))) {
-				if (hma_is_hidden_pkg_rcu(caller_uid, pkg->name, pkg->len))
-					return true;
+				if (!hma_snapshot_dentry_rcu(chain[i], p1_buf, sizeof(p1_buf), &nlen, NULL, NULL))
+					continue;
+				if (nlen < 5 || nlen > 14 || !hma_parse_cgroup_uid(p1_buf, nlen, &uid))
+					continue;
+				if (!hma_snapshot_dentry_rcu(chain[i + 1], p2_buf, sizeof(p2_buf), &plen, NULL, NULL))
+					continue;
+				if (plen <= sizeof(p2_buf) &&
+				    hma_is_cgroup_parent_name(p2_buf, plen) &&
+				    hma_is_hidden_uid_rcu(caller_uid, uid)) {
+					hidden = true;
+					break;
+				}
 			}
 		}
 
-		/* /data/misc/profiles/ref/<pkg> */
-		if (p1->len == 3 && memcmp(p1->name, "ref", 3) == 0 &&
-		    p2->len == 8 && memcmp(p2->name, "profiles", 8) == 0) {
-			if (hma_is_hidden_pkg_rcu(caller_uid, pkg->name, pkg->len))
-				return true;
-		}
+		/* 2. Package directory checks along the dentry chain */
+		for (i = 0; !hidden && i + 2 < depth; ++i) {
+			u32 p1_len = 0, p2_len = 0, p3_len = 0, pkg_len = 0;
+			bool matched_ext = false, matched_internal = false;
 
-		/* /data/misc/profiles/{cur,ref}/<n>/<pkg> */
-		if (i + 3 < depth && hma_is_digits(p1->name, p1->len)) {
-			const struct qstr *p3 = &chain[i + 3]->d_name;
+			if (!hma_snapshot_dentry_rcu(chain[i + 1], p1_buf, sizeof(p1_buf), &p1_len, NULL, NULL) ||
+			    p1_len == 0 || p1_len > sizeof(p1_buf))
+				continue;
+			if (!hma_snapshot_dentry_rcu(chain[i + 2], p2_buf, sizeof(p2_buf), &p2_len, NULL, NULL) ||
+			    p2_len == 0 || p2_len > sizeof(p2_buf))
+				continue;
 
-			if (p3->len == 8 && memcmp(p3->name, "profiles", 8) == 0 &&
-			    ((p2->len == 3 && memcmp(p2->name, "cur", 3) == 0) ||
-			     (p2->len == 3 && memcmp(p2->name, "ref", 3) == 0))) {
-				if (hma_is_hidden_pkg_rcu(caller_uid, pkg->name, pkg->len))
-					return true;
+			/* Android/{data,obb,media}/<pkg> */
+			if (p2_len == 7 && hma_ascii_ieq(p2_buf, 7, "android") &&
+			    ((p1_len == 4 && hma_ascii_ieq(p1_buf, 4, "data")) ||
+			     (p1_len == 3 && hma_ascii_ieq(p1_buf, 3, "obb")) ||
+			     (p1_len == 5 && hma_ascii_ieq(p1_buf, 5, "media")))) {
+				matched_ext = true;
+			} else if (p1_len == 4 && memcmp(p1_buf, "data", 4) == 0 &&
+				   p2_len == 4 && memcmp(p2_buf, "data", 4) == 0) {
+				matched_internal = true;
+			} else if (p1_len == 3 && memcmp(p1_buf, "ref", 3) == 0 &&
+				   p2_len == 8 && memcmp(p2_buf, "profiles", 8) == 0) {
+				matched_internal = true;
+			} else if (i + 3 < depth && hma_is_digits(p1_buf, p1_len)) {
+				if (hma_snapshot_dentry_rcu(chain[i + 3], p3_buf, sizeof(p3_buf), &p3_len, NULL, NULL) &&
+				    p3_len > 0 && p3_len <= sizeof(p3_buf)) {
+					if ((p3_len == 4 && memcmp(p3_buf, "data", 4) == 0 &&
+					     ((p2_len == 4 && memcmp(p2_buf, "user", 4) == 0) ||
+					      (p2_len == 7 && memcmp(p2_buf, "user_de", 7) == 0))) ||
+					    (p3_len == 8 && memcmp(p3_buf, "profiles", 8) == 0 &&
+					     ((p2_len == 3 && memcmp(p2_buf, "cur", 3) == 0) ||
+					      (p2_len == 3 && memcmp(p2_buf, "ref", 3) == 0))))
+						matched_internal = true;
+				}
+			}
+
+			if (!matched_ext && !matched_internal)
+				continue;
+
+			if (matched_ext) {
+				if (!media_checked) {
+					media_exempt = in_group_p(KGIDT_INIT(HMA_AID_MEDIA_RW)) != 0;
+					media_checked = true;
+				}
+				if (media_exempt)
+					continue;
+			}
+
+			if (!hma_snapshot_dentry_rcu(chain[i], pkg_buf, sizeof(pkg_buf), &pkg_len, NULL, NULL) ||
+			    pkg_len == 0 || pkg_len >= HMA_PKG_NAME_MAX)
+				continue;
+			if (hma_is_hidden_pkg_rcu(caller_uid, pkg_buf, pkg_len)) {
+				hidden = true;
+				break;
 			}
 		}
+
+		/* Validate whole-chain consistency before accepting the result. */
+		if (hma_chain_seqs_valid(chain, seqs, depth))
+			return hidden;
 	}
 
 	return false;
@@ -430,12 +536,13 @@ static int entry_filename_lookup(struct kretprobe_instance *ri, struct pt_regs *
 	struct path *path = (struct path *)regs->regs[3];
 	u32 caller;
 
-	if (!path || !hma_caller_scoped_fast(&caller))
+	if (IS_ERR_OR_NULL(path) || IS_ERR_OR_NULL(fname) ||
+	    !hma_caller_scoped_fast(&caller))
 		return 1;
 
 	ctx->path = path;
 	ctx->caller_uid = caller;
-	if (fname && fname->name)
+	if (!IS_ERR_OR_NULL(fname->name))
 		strscpy(ctx->name, fname->name, sizeof(ctx->name));
 	else
 		ctx->name[0] = '\0';
@@ -500,12 +607,15 @@ static int entry_do_filp_open(struct kretprobe_instance *ri, struct pt_regs *reg
 	const struct filename *fname = (const struct filename *)regs->regs[1];
 	u32 caller;
 
-	if (!hma_caller_scoped_fast(&caller))
+	if (IS_ERR_OR_NULL(fname) || !hma_caller_scoped_fast(&caller))
 		return 1;
 
 	ctx->caller_uid = caller;
-	ctx->preserve_success = hma_preserve_open_success((const void *)regs->regs[2]);
-	if (fname && fname->name)
+	{
+		const void *op = (const void *)regs->regs[2];
+		ctx->preserve_success = hma_preserve_open_success(IS_ERR(op) ? NULL : op);
+	}
+	if (!IS_ERR_OR_NULL(fname->name))
 		strscpy(ctx->name, fname->name, sizeof(ctx->name));
 	else
 		ctx->name[0] = '\0';
@@ -622,13 +732,13 @@ static void hma_stat_adjust(struct kstat *stat)
 	this_cpu_inc(g_stat_hits_pcpu);
 }
 
-static struct hma_parent_guard *hma_find_guard_by_inode(const struct inode *inode)
+/* Called ONLY under g_guard_lock; VFS callbacks never read g_guards[]. */
+static struct hma_parent_guard *hma_find_guard_locked(const struct inode *inode)
 {
-	u32 n = smp_load_acquire(&g_guard_count);
 	u32 i;
 
-	for (i = 0; i < n && i < HMA_MAX_PARENT_GUARDS; ++i) {
-		if (READ_ONCE(g_guards[i].active) && g_guards[i].inode == inode)
+	for (i = 0; i < g_guard_count && i < HMA_MAX_PARENT_GUARDS; ++i) {
+		if (g_guards[i].active && g_guards[i].inode == inode)
 			return &g_guards[i];
 	}
 	return NULL;
@@ -638,15 +748,22 @@ static int hma_parent_getattr(struct mnt_idmap *idmap, const struct path *path,
 			      struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = (path && path->dentry) ? d_inode(path->dentry) : NULL;
-	struct hma_parent_guard *g;
+	const struct inode_operations *cur_iop;
+	const struct inode_operations *orig_iop = NULL;
 	int ret;
 
 	atomic_inc(&g_getattr_inflight);
-	g = hma_find_guard_by_inode(inode);
-	if (!g || !g->orig_iop || !g->orig_iop->getattr) {
+	cur_iop = inode ? READ_ONCE(inode->i_op) : NULL;
+	if (cur_iop) {
+		if (cur_iop->getattr == hma_parent_getattr)
+			orig_iop = container_of(cur_iop, struct hma_iop_wrapper, ops)->orig_iop;
+		else
+			orig_iop = cur_iop;
+	}
+	if (!orig_iop || !orig_iop->getattr) {
 		ret = -EOPNOTSUPP;
 	} else {
-		ret = g->orig_iop->getattr(idmap, path, stat, request_mask, flags);
+		ret = orig_iop->getattr(idmap, path, stat, request_mask, flags);
 		if (ret == 0)
 			hma_stat_adjust(stat);
 	}
@@ -691,20 +808,25 @@ static bool hma_filldir_filter(struct dir_context *ctx, const char *name, int na
 
 static int hma_parent_iterate_shared(struct file *file, struct dir_context *ctx)
 {
-	struct inode *inode = file_inode(file);
-	struct hma_parent_guard *g = hma_find_guard_by_inode(inode);
+	const struct hma_fop_wrapper *wrap;
+	const struct file_operations *orig_fop;
 	u32 caller;
 	int ret;
 
-	if (!g || !g->orig_fop || !g->orig_fop->iterate_shared)
+	if (!file || !file->f_op || file->f_op->iterate_shared != hma_parent_iterate_shared)
+		return -ENOTDIR;
+
+	wrap = container_of(file->f_op, struct hma_fop_wrapper, ops);
+	orig_fop = wrap->orig_fop;
+	if (!orig_fop || !orig_fop->iterate_shared)
 		return -ENOTDIR;
 
 	if (!hma_caller_scoped_fast(&caller))
-		return g->orig_fop->iterate_shared(file, ctx);
+		return orig_fop->iterate_shared(file, ctx);
 
-	if (g->kind == HMA_PARENT_EXT_PKG &&
+	if (wrap->kind == HMA_PARENT_EXT_PKG &&
 	    in_group_p(KGIDT_INIT(HMA_AID_MEDIA_RW)))
-		return g->orig_fop->iterate_shared(file, ctx);
+		return orig_fop->iterate_shared(file, ctx);
 
 	{
 		struct hma_readdir_ctx w = {
@@ -714,64 +836,77 @@ static int hma_parent_iterate_shared(struct file *file, struct dir_context *ctx)
 			},
 			.orig       = ctx,
 			.caller_uid = caller,
-			.kind       = g->kind,
+			.kind       = wrap->kind,
 		};
 
-		ret = g->orig_fop->iterate_shared(file, &w.ctx);
+		ret = orig_fop->iterate_shared(file, &w.ctx);
 		ctx->pos = w.ctx.pos;
 		return ret;
 	}
 }
 
-static void hma_record_dir_err(const char *pathname, int err)
+static void hma_record_dir_err(struct hma_dir_refresh_report *rep,
+			       const char *pathname, int err)
 {
-	if (!g_cur_report)
+	if (!rep)
 		return;
-	g_cur_report->errors++;
-	if (!g_cur_report->detail[0])
-		snprintf(g_cur_report->detail, sizeof(g_cur_report->detail),
+	rep->errors++;
+	if (!rep->detail[0])
+		snprintf(rep->detail, sizeof(rep->detail),
 			 "%s:%d", pathname ? pathname : "?", err);
 }
 
-static void hma_retire_guard_locked(struct hma_parent_guard *g)
+static struct hma_iop_wrapper *hma_find_iop_pool_locked(const struct inode_operations *orig, u8 kind)
 {
-	struct hma_retired_ops *ret;
+	struct hma_iop_wrapper *w;
 
+	for (w = g_iop_pool; w; w = w->next) {
+		if (w->orig_iop == orig && w->kind == kind)
+			return w;
+	}
+	return NULL;
+}
+
+static struct hma_fop_wrapper *hma_find_fop_pool_locked(const struct file_operations *orig, u8 kind)
+{
+	struct hma_fop_wrapper *w;
+
+	for (w = g_fop_pool; w; w = w->next) {
+		if (w->orig_fop == orig && w->kind == kind)
+			return w;
+	}
+	return NULL;
+}
+
+static void hma_retire_guard_locked(struct hma_parent_guard *g,
+				    struct hma_dir_refresh_report *rep)
+{
 	if (!g->inode)
 		return;
-	WRITE_ONCE(g->active, 0);
+	g->active = 0;
 	inode_lock(g->inode);
-	if (g->fake_iop &&
-	    READ_ONCE(g->inode->i_op) == (const struct inode_operations *)g->fake_iop)
-		WRITE_ONCE(g->inode->i_op, g->orig_iop);
-	if (g->fake_fop &&
-	    READ_ONCE(g->inode->i_fop) == (const struct file_operations *)g->fake_fop)
-		WRITE_ONCE(g->inode->i_fop, g->orig_fop);
+	if (g->iop_wrap &&
+	    READ_ONCE(g->inode->i_op) == &g->iop_wrap->ops)
+		WRITE_ONCE(g->inode->i_op, g->iop_wrap->orig_iop);
+	if (g->fop_wrap &&
+	    READ_ONCE(g->inode->i_fop) == &g->fop_wrap->ops)
+		WRITE_ONCE(g->inode->i_fop, g->fop_wrap->orig_fop);
 	inode_unlock(g->inode);
 
 	/*
-	 * Keep retired wrapper structs pinned until rmmod so concurrent VFS
-	 * readers outside RCU can never dereference freed op tables.
+	 * Wrapper objects are owned by the deduplicated g_iop_pool / g_fop_pool
+	 * (reused across remounts, zero per-retire allocation, freed only on exit).
 	 */
-	ret = kmalloc(sizeof(*ret), GFP_KERNEL);
-	if (ret) {
-		ret->fake_iop = g->fake_iop;
-		ret->fake_fop = g->fake_fop;
-		ret->next = g_retired_ops;
-		g_retired_ops = ret;
-	}
 	iput(g->inode);
 	g->inode = NULL;
-	g->orig_iop = NULL;
-	g->orig_fop = NULL;
-	g->fake_iop = NULL;
-	g->fake_fop = NULL;
+	g->iop_wrap = NULL;
+	g->fop_wrap = NULL;
 	g->path[0] = '\0';
-	if (g_cur_report)
-		g_cur_report->pruned++;
+	if (rep)
+		rep->pruned++;
 }
 
-static void hma_prune_stale_guards(void)
+static void hma_prune_stale_guards(struct hma_dir_refresh_report *rep)
 {
 	u32 i, n;
 
@@ -782,21 +917,26 @@ static void hma_prune_stale_guards(void)
 		struct path path;
 		struct inode *cur_inode = NULL;
 		bool stale = false;
+		int rc;
 
 		if (!g->active || !g->inode)
 			continue;
 		if (g->inode->i_nlink == 0) {
 			stale = true;
-		} else if (kern_path(g->path, LOOKUP_FOLLOW, &path) != 0) {
-			stale = true;
 		} else {
-			cur_inode = d_backing_inode(path.dentry);
-			if (!cur_inode || !S_ISDIR(cur_inode->i_mode) || cur_inode != g->inode)
+			rc = kern_path(g->path, LOOKUP_FOLLOW, &path);
+			if (rc == 0) {
+				cur_inode = d_backing_inode(path.dentry);
+				if (!cur_inode || !S_ISDIR(cur_inode->i_mode) || cur_inode != g->inode)
+					stale = true;
+				path_put(&path);
+			} else if (rc == -ENOENT || rc == -ENOTDIR) {
+				/* Only definitive gone-path errors retire a live guard; ignore transient lookup errors. */
 				stale = true;
-			path_put(&path);
+			}
 		}
 		if (stale)
-			hma_retire_guard_locked(g);
+			hma_retire_guard_locked(g, rep);
 	}
 	mutex_unlock(&g_guard_lock);
 }
@@ -817,20 +957,22 @@ static void hma_recompute_cats_locked(u32 cats[HMA_DIR_CAT_COUNT], u32 *total_ou
 		*total_out = total;
 }
 
-static void hma_guard_add_path(const char *pathname, u8 kind)
+static void hma_guard_add_path(const char *pathname, u8 kind, bool optional,
+			       struct hma_dir_refresh_report *rep)
 {
 	struct path path;
 	struct inode *inode;
 	struct hma_parent_guard *g;
-	struct inode_operations *fake_iop = NULL;
-	struct file_operations *fake_fop = NULL;
+	struct hma_iop_wrapper *iop_wrap = NULL;
+	struct hma_fop_wrapper *fop_wrap = NULL;
 	u32 idx, i;
 	int rc;
 
 	rc = kern_path(pathname, LOOKUP_FOLLOW, &path);
 	if (rc != 0) {
-		if (rc != -ENOENT)
-			hma_record_dir_err(pathname, rc);
+		if (!optional && rc != -ENOENT && rc != -EAGAIN &&
+		    rc != -EINTR && rc != -EBUSY && rc != -ESTALE)
+			hma_record_dir_err(rep, pathname, rc);
 		return;
 	}
 	inode = d_backing_inode(path.dentry);
@@ -840,7 +982,7 @@ static void hma_guard_add_path(const char *pathname, u8 kind)
 	}
 
 	mutex_lock(&g_guard_lock);
-	if (hma_find_guard_by_inode(inode)) {
+	if (hma_find_guard_locked(inode)) {
 		mutex_unlock(&g_guard_lock);
 		path_put(&path);
 		return;
@@ -854,46 +996,78 @@ static void hma_guard_add_path(const char *pathname, u8 kind)
 		}
 	}
 	if (idx >= HMA_MAX_PARENT_GUARDS) {
-		hma_record_dir_err(pathname, -ENOSPC);
+		hma_record_dir_err(rep, pathname, -ENOSPC);
 		mutex_unlock(&g_guard_lock);
 		path_put(&path);
 		return;
 	}
 	if (!igrab(inode)) {
-		hma_record_dir_err(pathname, -EBUSY);
+		if (!optional)
+			hma_record_dir_err(rep, pathname, -EBUSY);
 		mutex_unlock(&g_guard_lock);
 		path_put(&path);
 		return;
 	}
 
 	if ((kind == HMA_PARENT_STAT_ONLY || kind == HMA_PARENT_DATA_DIR) &&
-	    inode->i_op && inode->i_op->getattr) {
-		/*
-		 * vfs_getattr_nosec() reads inode->i_op outside RCU. Pin the module
-		 * once any fake_iop is published so live rmmod cannot unmap
-		 * hma_parent_getattr() or free fake_iop while a caller holds it.
-		 */
-		if (g_iop_pinned || try_module_get(THIS_MODULE)) {
-			fake_iop = kmemdup(inode->i_op, sizeof(*fake_iop), GFP_KERNEL);
-			if (fake_iop) {
-				g_iop_pinned = true;
-				fake_iop->getattr = hma_parent_getattr;
-			} else if (!g_iop_pinned) {
-				/* No callback was published. Drop only this attempt's reference. */
-				module_put(THIS_MODULE);
+	    inode->i_op && inode->i_op->getattr &&
+	    inode->i_op->getattr != hma_parent_getattr) {
+		iop_wrap = hma_find_iop_pool_locked(inode->i_op, kind);
+		if (!iop_wrap) {
+			/*
+			 * vfs_getattr_nosec() reads inode->i_op outside RCU. Pin the module
+			 * once any wrapper is published so live rmmod cannot unmap
+			 * hma_parent_getattr() or free iop_wrap while a caller holds it.
+			 */
+			if (g_iop_pool_count >= HMA_MAX_OPS_POOL) {
+				hma_record_dir_err(rep, pathname, -ENOSPC);
+			} else if (g_iop_pinned || try_module_get(THIS_MODULE)) {
+				iop_wrap = kmalloc(sizeof(*iop_wrap), GFP_KERNEL);
+				if (iop_wrap) {
+					g_iop_pinned = true;
+					iop_wrap->ops = *inode->i_op;
+					iop_wrap->ops.getattr = hma_parent_getattr;
+					iop_wrap->orig_iop = inode->i_op;
+					iop_wrap->kind = kind;
+					iop_wrap->next = g_iop_pool;
+					g_iop_pool = iop_wrap;
+					g_iop_pool_count++;
+				} else {
+					if (!g_iop_pinned) {
+						/* No callback was published. Drop only this attempt's reference. */
+						module_put(THIS_MODULE);
+					}
+					hma_record_dir_err(rep, pathname, -ENOMEM);
+				}
 			}
 		}
 	}
 	if ((kind == HMA_PARENT_EXT_PKG || kind == HMA_PARENT_CGROUP) &&
-	    inode->i_fop && inode->i_fop->iterate_shared) {
-		fake_fop = kmemdup(inode->i_fop, sizeof(*fake_fop), GFP_KERNEL);
-		if (fake_fop) {
-			fake_fop->owner = THIS_MODULE;
-			fake_fop->iterate_shared = hma_parent_iterate_shared;
+	    inode->i_fop && inode->i_fop->iterate_shared &&
+	    inode->i_fop->iterate_shared != hma_parent_iterate_shared) {
+		fop_wrap = hma_find_fop_pool_locked(inode->i_fop, kind);
+		if (!fop_wrap) {
+			if (g_fop_pool_count >= HMA_MAX_OPS_POOL) {
+				hma_record_dir_err(rep, pathname, -ENOSPC);
+			} else {
+				fop_wrap = kmalloc(sizeof(*fop_wrap), GFP_KERNEL);
+				if (fop_wrap) {
+					fop_wrap->ops = *inode->i_fop;
+					fop_wrap->ops.owner = THIS_MODULE;
+					fop_wrap->ops.iterate_shared = hma_parent_iterate_shared;
+					fop_wrap->orig_fop = inode->i_fop;
+					fop_wrap->kind = kind;
+					fop_wrap->next = g_fop_pool;
+					g_fop_pool = fop_wrap;
+					g_fop_pool_count++;
+				} else {
+					hma_record_dir_err(rep, pathname, -ENOMEM);
+				}
+			}
 		}
 	}
 
-	if (!fake_iop && !fake_fop) {
+	if (!iop_wrap && !fop_wrap) {
 		iput(inode);
 		mutex_unlock(&g_guard_lock);
 		path_put(&path);
@@ -903,26 +1077,22 @@ static void hma_guard_add_path(const char *pathname, u8 kind)
 	g = &g_guards[idx];
 	g->inode = inode;
 	g->kind = kind;
-	g->orig_iop = inode->i_op;
-	g->fake_iop = fake_iop;
-	g->orig_fop = inode->i_fop;
-	g->fake_fop = fake_fop;
+	g->iop_wrap = iop_wrap;
+	g->fop_wrap = fop_wrap;
 	strscpy(g->path, pathname, sizeof(g->path));
-	WRITE_ONCE(g->active, 1);
-
-	/* Publish slot count BEFORE installing i_op/i_fop so callbacks always see g */
+	g->active = 1;
 	if (idx == g_guard_count)
-		smp_store_release(&g_guard_count, idx + 1U);
+		g_guard_count = idx + 1U;
 
 	inode_lock(inode);
-	if (fake_iop)
-		WRITE_ONCE(inode->i_op, (const struct inode_operations *)fake_iop);
-	if (fake_fop)
-		WRITE_ONCE(inode->i_fop, (const struct file_operations *)fake_fop);
+	if (iop_wrap)
+		WRITE_ONCE(inode->i_op, &iop_wrap->ops);
+	if (fop_wrap)
+		WRITE_ONCE(inode->i_fop, &fop_wrap->ops);
 	inode_unlock(inode);
 
-	if (g_cur_report)
-		g_cur_report->added++;
+	if (rep)
+		rep->added++;
 
 	mutex_unlock(&g_guard_lock);
 	path_put(&path);
@@ -948,9 +1118,6 @@ static u32 hma_collect_user_ids(u32 *out_uids, u32 cap,
 	const struct hma_policy_table *tbl;
 	u32 count = 0, i;
 
-	for (i = 0; i < ARRAY_SIZE(common_users); ++i)
-		hma_append_unique_uid(out_uids, &count, cap, common_users[i]);
-
 	for (i = 0; i < extra_count; ++i)
 		hma_append_unique_uid(out_uids, &count, cap, extra_uids[i]);
 
@@ -962,22 +1129,28 @@ static u32 hma_collect_user_ids(u32 *out_uids, u32 cap,
 					      tbl->extra_users[i]->user_id);
 	}
 	rcu_read_unlock();
+
+	for (i = 0; i < ARRAY_SIZE(common_users); ++i)
+		hma_append_unique_uid(out_uids, &count, cap, common_users[i]);
+
 	return count;
 }
 
-static void hma_scan_user_subdirs(const char *root, u8 kind,
-				  const u32 *uids, u32 uid_count)
+static void hma_scan_user_subdirs(const char *root, u8 kind, bool all_optional,
+				  const u32 *uids, u32 uid_count,
+				  struct hma_dir_refresh_report *rep)
 {
 	char buf[HMA_PATH_BUF_MAX];
 	u32 i;
 
 	for (i = 0; i < uid_count; ++i) {
 		snprintf(buf, sizeof(buf), "%s/%u", root, uids[i]);
-		hma_guard_add_path(buf, kind);
+		hma_guard_add_path(buf, kind, all_optional || uids[i] != 0U, rep);
 	}
 }
 
-static void hma_scan_storage_users(const u32 *uids, u32 uid_count)
+static void hma_scan_storage_users(const u32 *uids, u32 uid_count,
+				   struct hma_dir_refresh_report *rep)
 {
 	static const char *const subdirs[] = { "data", "obb", "media" };
 	static const char *const fuse_roots[] = {
@@ -995,21 +1168,21 @@ static void hma_scan_storage_users(const u32 *uids, u32 uid_count)
 		for (d = 0; d < ARRAY_SIZE(subdirs); ++d) {
 			snprintf(buf, sizeof(buf), "/data/media/%u/Android/%s",
 				 uids[i], subdirs[d]);
-			hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
+			hma_guard_add_path(buf, HMA_PARENT_EXT_PKG, true, rep);
 
 			snprintf(buf, sizeof(buf), "/storage/emulated/%u/Android/%s",
 				 uids[i], subdirs[d]);
-			hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
+			hma_guard_add_path(buf, HMA_PARENT_EXT_PKG, true, rep);
 
 			for (r = 0; r < ARRAY_SIZE(fuse_roots); ++r) {
 				snprintf(buf, sizeof(buf), "%s/%u/emulated/%u/Android/%s",
 					 fuse_roots[r], uids[i], uids[i], subdirs[d]);
-				hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
+				hma_guard_add_path(buf, HMA_PARENT_EXT_PKG, true, rep);
 			}
 			for (r = 0; r < ARRAY_SIZE(rt_roots); ++r) {
 				snprintf(buf, sizeof(buf), "%s/%u/Android/%s",
 					 rt_roots[r], uids[i], subdirs[d]);
-				hma_guard_add_path(buf, HMA_PARENT_EXT_PKG);
+				hma_guard_add_path(buf, HMA_PARENT_EXT_PKG, true, rep);
 			}
 		}
 	}
@@ -1023,36 +1196,31 @@ void hma_dir_refresh(struct hma_dir_refresh_report *rep, const u32 *extra_uids, 
 		"/dev/stune", "/dev/freezer",
 	};
 	struct hma_dir_refresh_report local_rep;
+	u32 uids[HMA_DIR_SCAN_MAX];
+	u32 uid_count, total = 0;
 	size_t i;
-	u32 total = 0;
 
 	memset(&local_rep, 0, sizeof(local_rep));
-	mutex_lock(&g_guard_lock);
-	g_cur_report = &local_rep;
-	mutex_unlock(&g_guard_lock);
+	mutex_lock(&g_refresh_lock);
 
-	hma_prune_stale_guards();
+	hma_prune_stale_guards(&local_rep);
 
-	{
-		u32 uids[HMA_DIR_SCAN_MAX];
-		u32 uid_count = hma_collect_user_ids(uids, ARRAY_SIZE(uids), extra_uids, extra_count);
+	uid_count = hma_collect_user_ids(uids, ARRAY_SIZE(uids), extra_uids, extra_count);
 
-		/* Directory metadata (st_nlink/st_size/st_blocks) guards */
-		hma_guard_add_path("/data/app", HMA_PARENT_STAT_ONLY);
-		hma_guard_add_path("/data/data", HMA_PARENT_DATA_DIR);
-		hma_scan_user_subdirs("/data/user", HMA_PARENT_DATA_DIR, uids, uid_count);
-		hma_scan_user_subdirs("/data/user_de", HMA_PARENT_DATA_DIR, uids, uid_count);
-		hma_scan_user_subdirs("/data/misc/profiles/cur", HMA_PARENT_DATA_DIR, uids, uid_count);
-		hma_guard_add_path("/data/misc/profiles/ref", HMA_PARENT_DATA_DIR);
+	/* Directory metadata (st_nlink/st_size/st_blocks) guards */
+	hma_guard_add_path("/data/app", HMA_PARENT_STAT_ONLY, false, &local_rep);
+	hma_guard_add_path("/data/data", HMA_PARENT_DATA_DIR, false, &local_rep);
+	hma_scan_user_subdirs("/data/user", HMA_PARENT_DATA_DIR, false, uids, uid_count, &local_rep);
+	hma_scan_user_subdirs("/data/user_de", HMA_PARENT_DATA_DIR, false, uids, uid_count, &local_rep);
+	hma_scan_user_subdirs("/data/misc/profiles/cur", HMA_PARENT_DATA_DIR, true, uids, uid_count, &local_rep);
+	hma_guard_add_path("/data/misc/profiles/ref", HMA_PARENT_DATA_DIR, true, &local_rep);
 
-		/* External storage & Cgroup UID readdir guards */
-		hma_scan_storage_users(uids, uid_count);
-	}
+	/* External storage & Cgroup UID readdir guards */
+	hma_scan_storage_users(uids, uid_count, &local_rep);
 	for (i = 0; i < ARRAY_SIZE(cgroup_dirs); ++i)
-		hma_guard_add_path(cgroup_dirs[i], HMA_PARENT_CGROUP);
+		hma_guard_add_path(cgroup_dirs[i], HMA_PARENT_CGROUP, i != 0, &local_rep);
 
 	mutex_lock(&g_guard_lock);
-	g_cur_report = NULL;
 	hma_recompute_cats_locked(local_rep.cats, &total);
 	local_rep.total = total;
 	memcpy(g_cat_counts, local_rep.cats, sizeof(g_cat_counts));
@@ -1061,14 +1229,15 @@ void hma_dir_refresh(struct hma_dir_refresh_report *rep, const u32 *extra_uids, 
 			 "added=%u pruned=%u errors=%u",
 			 local_rep.added, local_rep.pruned, local_rep.errors);
 	g_last_report = local_rep;
-	mutex_unlock(&g_guard_lock);
-
 	if (total > 0) {
 		WRITE_ONCE(g_dir_hooks_mask, READ_ONCE(g_dir_hooks_mask) | HMA_HOOK_DIR_GUARD);
 		WRITE_ONCE(g_dir_degrade_mask, READ_ONCE(g_dir_degrade_mask) & ~HMA_DEG_DIR_GUARD);
 	} else {
+		WRITE_ONCE(g_dir_hooks_mask, READ_ONCE(g_dir_hooks_mask) & ~HMA_HOOK_DIR_GUARD);
 		WRITE_ONCE(g_dir_degrade_mask, READ_ONCE(g_dir_degrade_mask) | HMA_DEG_DIR_GUARD);
 	}
+	mutex_unlock(&g_guard_lock);
+	mutex_unlock(&g_refresh_lock);
 
 	if (rep)
 		*rep = local_rep;
@@ -1165,7 +1334,8 @@ int hma_dir_init(void)
 
 void hma_dir_exit(void)
 {
-	struct hma_retired_ops *ret, *next_ret;
+	struct hma_iop_wrapper *iw, *next_iw;
+	struct hma_fop_wrapper *fw, *next_fw;
 	u32 i, n;
 
 	if (g_open_registered) {
@@ -1190,12 +1360,12 @@ void hma_dir_exit(void)
 			continue;
 		WRITE_ONCE(g->active, 0);
 		inode_lock(g->inode);
-		if (g->fake_iop &&
-		    READ_ONCE(g->inode->i_op) == (const struct inode_operations *)g->fake_iop)
-			WRITE_ONCE(g->inode->i_op, g->orig_iop);
-		if (g->fake_fop &&
-		    READ_ONCE(g->inode->i_fop) == (const struct file_operations *)g->fake_fop)
-			WRITE_ONCE(g->inode->i_fop, g->orig_fop);
+		if (g->iop_wrap &&
+		    READ_ONCE(g->inode->i_op) == &g->iop_wrap->ops)
+			WRITE_ONCE(g->inode->i_op, g->iop_wrap->orig_iop);
+		if (g->fop_wrap &&
+		    READ_ONCE(g->inode->i_fop) == &g->fop_wrap->ops)
+			WRITE_ONCE(g->inode->i_fop, g->fop_wrap->orig_fop);
 		inode_unlock(g->inode);
 	}
 	mutex_unlock(&g_guard_lock);
@@ -1212,17 +1382,22 @@ void hma_dir_exit(void)
 
 		if (g->inode)
 			iput(g->inode);
-		kfree(g->fake_iop);
-		kfree(g->fake_fop);
 	}
-	ret = g_retired_ops;
-	g_retired_ops = NULL;
-	while (ret) {
-		next_ret = ret->next;
-		kfree(ret->fake_iop);
-		kfree(ret->fake_fop);
-		kfree(ret);
-		ret = next_ret;
+	iw = g_iop_pool;
+	g_iop_pool = NULL;
+	g_iop_pool_count = 0;
+	while (iw) {
+		next_iw = iw->next;
+		kfree(iw);
+		iw = next_iw;
+	}
+	fw = g_fop_pool;
+	g_fop_pool = NULL;
+	g_fop_pool_count = 0;
+	while (fw) {
+		next_fw = fw->next;
+		kfree(fw);
+		fw = next_fw;
 	}
 	memset(g_guards, 0, sizeof(g_guards));
 	memset(g_cat_counts, 0, sizeof(g_cat_counts));

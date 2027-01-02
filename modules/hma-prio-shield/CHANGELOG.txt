@@ -1,3 +1,18 @@
+HMA Prio Shield v1.0.19 R4_clean 接入更新（2027-01-02）
+
+来源为用户上传的 hma_prio_shield_v1.0.19_R4_clean_src.zip。
+- 上传包内 27 个文件逐字节同步，与原分支不同的文件共 3 个。
+- 目录父节点读取增加 d_seq 快照和整条目录链校验，并限制重试次数。
+- 目录回调使用操作表包装对象中的原始回调，脱离刷新和复用的 guard 槽位。
+- 刷新通过 g_refresh_lock 串行执行，报告显式传递，状态标志在解锁前更新。
+- 共享包装对象池取代退役记录分配，两类池各限 64 个对象，已有操作表可复用。
+- ESTALE 等临时查询错误保留现有 guard，过滤常见临时查询报错。
+- 保留 GKI 6.6 用户目录发现、USER_IDS 属性及 VFS 命名空间兼容。
+- 产物名更新为 hma_prio_shield_ksu_v1.0.19-R4-clean.zip，模块仍为 v1.0.19、versionCode=119。
+- 通过 7 份宿主回归脚本、3 个 Kbuild 包装用例、独立策略测试及完整 C++17 同步程序编译。
+- 工作流及构建 action 的 YAML 解析、16 个 shell 块语法检查通过。
+- 宿主 ASan/UBSan 测试关闭 LeakSanitizer。目标 GKI 编译仍由用户手动触发，设备测试待执行。
+
 HMA Prio Shield v1.0.19 R4 — GKI 6.6 用户目录兼容更新（2027-01-02）
 
 来源：用户上传 hma_prio_shield_v1.0.19_R4_gki66_users_src.zip。

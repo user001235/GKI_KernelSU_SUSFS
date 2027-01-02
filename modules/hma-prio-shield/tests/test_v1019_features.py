@@ -116,7 +116,7 @@ for tok in ["g_joint_pkgs", "cmd_apk_patch", "cmd_query", "hma_format_degrade_re
     assert tok in main_src, tok
 
 dir_src = (src / "src/hma_prio_dir.c").read_text()
-for tok in ["hma_prune_stale_guards", "hma_retire_guard_locked", "g_retired_ops", "g_dir_degrade_mask", "hma_dir_get_cats"]:
+for tok in ["hma_prune_stale_guards", "hma_retire_guard_locked", "g_iop_pool", "g_fop_pool", "g_dir_degrade_mask", "hma_dir_get_cats"]:
     assert tok in dir_src, tok
 
 sync_src = (src / "userspace/hma_prio_sync.cpp").read_text()
