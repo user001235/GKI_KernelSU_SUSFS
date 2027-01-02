@@ -1,18 +1,20 @@
-# HMA Prio Shield 1.0.19 R4_b17_v3
+# HMA Prio Shield 1.0.19 R4_b17_v4
 
-本目录接入用户上传的 `hma_prio_shield_v1.0.19_R4_b17_v3_src.zip`，用于
+本目录接入用户上传的 `hma_prio_shield_v1.0.19_R4_b17_v4_src.zip`，用于
 `user001235/GKI_KernelSU_SUSFS` 的 `gki-6.6-382-modules-v2` 分支。
 上传包内的 27 个文件原样同步；模块版本保留 `v1.0.19`、`versionCode=119`。
 
 ## 本次接入
 
 上传包内 27 个文件逐字节同步，包含内核、用户态、脚本和测试。
-目录监听按设备号与 inode 核对当前路径，在目录替换后重新绑定监听。
-无关文件属性变化经过过滤，数据目录统计不可用或不完整时显示对应提示。
+v4 移除用户态同步程序对 `module.prop` 描述的动态改写，
+同步和退出过程均保留模块描述原文。
+KernelSU 执行按钮仍调用 `refresh` 和 `status`，显示刷新结果与当前内核状态。
+后台规则同步和 v3 的目录监听修复继续保留。
 模块自带版本仍为 `v1.0.19`、`versionCode=119`。
 
 上传包的 `tests/test_sync.py` 仍有 `user_de` 路径重复替换问题。
-接入保留上传文件原文，单独的宿主测试已验证该目录的动态增删和连续替换。
+接入保留上传文件原文，前一轮已单独验证该目录的动态增删和连续替换。
 完整目标内核编译与设备运行验证仍待执行。
 
 ## 保留的 GKI 6.6 兼容更新
@@ -48,7 +50,7 @@
 构建产物为：
 
 - `hma_prio_shield.ko`
-- `hma_prio_shield_ksu_v1.0.19-R4-b17-v3.zip`
+- `hma_prio_shield_ksu_v1.0.19-R4-b17-v4.zip`
 
 ZIP 包含 `ksu_module/` 内的脚本、配置、同步程序和当前 KO。
 `customize.sh` 在 KernelSU 分阶段升级时保留原 `config.conf`。

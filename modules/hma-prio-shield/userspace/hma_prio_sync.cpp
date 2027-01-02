@@ -1797,43 +1797,6 @@ bool pushApksIncremental(GenlClient& nl, const std::vector<hma_apk_wire>& apks,
     return true;
 }
 
-void updateModulePropDescription(const std::string& configPath, const std::string& desc) {
-    if (configPath.empty() || desc.find_first_of("\r\n")!=desc.npos) return;
-    const auto slash=configPath.rfind('/');
-    const auto file=configPath.substr(0,slash==configPath.npos ? 0 : slash+1)+"module.prop";
-    struct stat before{};
-    if (lstat(file.c_str(),&before) || !S_ISREG(before.st_mode) || before.st_nlink!=1 ||
-        before.st_uid!=geteuid() || before.st_gid!=getegid() || (before.st_mode & 07777)!=0644)
-        return;
-    std::string text;
-    if (!readControl(file,text,8192)) return;
-    size_t pos=0, start=text.npos, end=0;
-    unsigned ids=0;
-    while (pos<text.size()) {
-        const auto nl=text.find('\n',pos);
-        const auto stop=nl==text.npos ? text.size() : nl;
-        const auto e=stop>pos && text[stop-1]=='\r' ? stop-1 : stop;
-        const std::string_view line(text.data()+pos,e-pos);
-        if (line.substr(0,3)=="id=") {
-            if (line!="id=hma_prio_shield") return;
-            ++ids;
-        }
-        if (line.substr(0,12)=="description=") {
-            if (start!=text.npos) return;
-            start=pos+12;
-            end=e;
-        }
-        pos=stop+1;
-    }
-    if (ids!=1 || start==text.npos || text.compare(start,end-start,desc)==0) return;
-    text.replace(start,end-start,desc);
-    struct stat now{};
-    if (text.size()>8192 || lstat(file.c_str(),&now) || before.st_dev!=now.st_dev ||
-        before.st_ino!=now.st_ino || before.st_ctim.tv_sec!=now.st_ctim.tv_sec ||
-        before.st_ctim.tv_nsec!=now.st_ctim.tv_nsec) return;
-    if (!atomicWriteFile(file,text)) perror("module.prop");
-}
-
 // Inform the user of logical failures without turning a successful command
 // into another transport retry. Do not alter the main-table ACK.
 const char* syncAuxKernelTables(GenlClient& nl, const char*& notice, bool forceFullApk = false, bool skipPackages = false) {
@@ -2312,7 +2275,7 @@ int runDaemon(uint8_t fallback, const std::string& config) {
             lastAuxError.clear();
         }
         const char* auxError = nullptr;
-        bool auxRecovered = false, auxChecked = false;
+        bool auxRecovered = false;
         const char* notice=nullptr;
         if (nonempty && (auxDirty || manual || force) &&
             (r == Result::Applied || r == Result::Cached)) {
@@ -2321,7 +2284,6 @@ int runDaemon(uint8_t fallback, const std::string& config) {
                 auxFailures = 0;
                 lastAuxError.clear();
             }
-            auxChecked=true;
             auxError = syncAuxKernelTables(nl, notice, manual || force, jointPkgSynced);
             if (auxError) {
                 if (manual || force || lastAuxError != auxError) {
@@ -2348,17 +2310,6 @@ int runDaemon(uint8_t fallback, const std::string& config) {
             printf("sync %s%s\n", describe(r), detail);
             fflush(stdout);
             previous = int(r);
-        }
-        if (r!=Result::Cached || auxChecked) {
-            const char* label=auxError ? auxError : notice;
-            if (!label) {
-                if (r==Result::Empty) label="当前无规则";
-                else if (r==Result::Off) label="已关闭";
-                else if (auxChecked) label="主表及辅助请求完成";
-                else if (r==Result::Applied) label="主表更新完成";
-                else label=describe(r);
-            }
-            updateModulePropDescription(config,std::string("最近同步 · ")+label);
         }
         if (manual) {
             auto reply = id + (success(r) && !auxError && !notice ? " OK " : " ERROR ") + describe(r);
@@ -2501,7 +2452,6 @@ int runDaemon(uint8_t fallback, const std::string& config) {
         }
     }
 stop:
-    updateModulePropDescription(config,"同步器已停止");
     if (lease.current(scope)) {
         if ((nl.connected() || nl.connect()) && cleared(nl) && lease.current(scope)) {
             if (!atomicWriteFile(scope+"/kernel_ack","OFF\n")) revokeAck(scope,lease);

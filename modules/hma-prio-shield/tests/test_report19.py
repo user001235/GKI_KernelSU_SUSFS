@@ -111,10 +111,7 @@ s=s.replace('int main(int argc, char** argv) {','''int main(int argc, char** arg
         printf("complete=%d errors=%u",int(r.ok),r.errors);
         return 0;
     }
-    if(argc==2 && !strcmp(argv[1],"card")) {
-        updateModulePropDescription("config.conf","change");
-        return 0;
-    }''')
+''')
 with tempfile.TemporaryDirectory() as name:
     d=Path(name)
     (d/'reader.cpp').write_text(s)
@@ -158,20 +155,6 @@ with tempfile.TemporaryDirectory() as name:
                  ['query','10000','abc','x'],['status','query','10000'],['status','clear']]:
         run(0,*argv,rc=2)
     print('PASS query summary, 4 invalid replies, 10 invalid CLI forms')
-    file=d/'module.prop'
-    for data in ('id=other\ndescription=old','id=hma_prio_shield\ndescription=a\ndescription=b',
-                 'id=hma_prio_shield\nid=hma_prio_shield\ndescription=a','id=hma_prio_shield\nname=x'):
-        file.write_text(data)
-        file.chmod(0o644)
-        run(0,'card')
-        assert file.read_text()==data
-    real=d/'real'
-    file.unlink()
-    real.write_text('id=hma_prio_shield\ndescription=x')
-    file.symlink_to(real)
-    run(0,'card')
-    assert file.is_symlink() and real.read_text().endswith('=x')
-    print('PASS card rejects unrelated, duplicated or missing fields and symlinks')
 
     for n,apk,data in [(10,'unavailable','unavailable'),(17,6,42),(18,0,0),(19,6,'unavailable'),
                        (20,'unavailable',42),(21,'unavailable',42),(22,'unavailable','unavailable')]:
@@ -237,6 +220,7 @@ with tempfile.TemporaryDirectory() as name:
         stats.write_text(bad)
         assert 'no_sample' in run(17,'status')
     stats.unlink()
+    real=d/'real'
     real.write_text('2 9\n')
     stats.symlink_to(real)
     assert 'no_sample' in run(17,'status')

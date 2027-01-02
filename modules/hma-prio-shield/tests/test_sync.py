@@ -166,8 +166,8 @@ with tempfile.TemporaryDirectory() as tmp:
     original='id=hma_prio_shield\r\nversion=v1.0.19\r\ndescription=before\r\ncustom=unchanged'
     prop.write_bytes(original.encode())
     prop.chmod(0o644)
-    def check_card(label):
-        assert prop.read_bytes()==original.replace("before","最近同步 · "+label).encode(),prop.read_bytes()
+    def check_card(_label=None):
+        assert prop.read_bytes()==original.encode(),prop.read_bytes()
     with open('log','w') as log:
         daemon=sp.Popen(cmd,stdout=log,stderr=log)
         try:
@@ -432,7 +432,7 @@ with tempfile.TemporaryDirectory() as tmp:
             daemon.terminate()
             daemon.wait(timeout=6)
         assert daemon.returncode==0
-        assert '同步器已停止' in prop.read_text()
+        assert prop.read_bytes()==original.encode()
         assert ack.read_text()=='OFF\n' and not locked(lock)
         command('clear')
         print('PASS stop and offline clear')

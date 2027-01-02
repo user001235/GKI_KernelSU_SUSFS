@@ -130,7 +130,6 @@ for tok in [
     "readMountinfoHash",
     "wdUserDe",
     "scheduleAuxDebounce",
-    "updateModulePropDescription",
     "queryRule",
     "degradeReason",
 ]:

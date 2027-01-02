@@ -1,3 +1,16 @@
+HMA Prio Shield v1.0.19 R4_b17_v4 接入更新（2027-01-02）
+
+来源为用户上传的 hma_prio_shield_v1.0.19_R4_b17_v4_src.zip。
+- 上传包内 27 个文件逐字节同步，模块版本保留 v1.0.19、versionCode=119。
+- 相比 v3 更新用户态同步程序及三份测试，内核源码和模块脚本一致。
+- 移除 module.prop 动态状态改写，同步与退出均保留描述原文。
+- KernelSU 执行按钮继续显示刷新结果和当前内核状态，保留后台自动同步。
+- 保留当前分支的 Kleaf、NDK、vermagic 校验及 SUSFS 兼容补丁。
+- 打包产物名为 hma_prio_shield_ksu_v1.0.19-R4-b17-v4.zip。
+- 前一轮已通过 7 组宿主回归测试及 C++17 完整编译。
+- 上传测试脚本的 user_de 路径重复替换问题仍保留并记录。
+- 完整目标 GKI 编译与设备验证待执行，构建继续由用户手动启动。
+
 HMA Prio Shield v1.0.19 R4_b17_v3 接入更新（2027-01-02）
 
 来源为用户上传的 hma_prio_shield_v1.0.19_R4_b17_v3_src.zip。
