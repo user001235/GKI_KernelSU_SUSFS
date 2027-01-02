@@ -34,6 +34,22 @@ SELINUX_SYNC_PATCH = (
 )
 SELINUX_SYNC_PATCH_SHA256 = "5b217432ea293c6aa69f281288f418ca3be27e1971248e260b434cdbfb4e661b"
 
+# KernelSU 0a032391 rewrote my_inode_setxattr(), which the 8fc85e31
+# enable patch removes along with the other function-table hooks. Adapt
+# only that reviewed source/patch pair, preserving the SUSFS postimage
+# a9ed3bb197ade4cb9497f6d725d851dae49e20a2 byte for byte.
+SELINUX_SETXATTR_COMPAT = {
+    STATUS_FILE: (
+        "34df406b24cd89003f9707056216ebe13ab208cf6c2377d038011a96e469ed9d",
+        "71ce64004fc6c8c139f5227d4044697f5b6ea6eb7d381a3aae541918c89be00a",
+    ),
+}
+SELINUX_SETXATTR_PATCH = (
+    Path(__file__).resolve().parent.parent / "patches" / "susfs-ksu"
+    / "compat-0a032391-8fc85e31.patch"
+)
+SELINUX_SETXATTR_PATCH_SHA256 = "e11057feca45464ada1a6e90a89e1da0e5bf8014f2e2009e6e330ebf08c76086"
+
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)\n")
 OLD_STATUS_OPEN = """static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
 {
@@ -133,11 +149,11 @@ def file_section_matches(section, path):
     return section.startswith(f"diff --git a/{path} b/{path}\n")
 
 
-def adapt_selinux_sync(root, patch):
+def adapt_reviewed_sections(root, patch, signatures, asset, asset_sha256):
     """Substitute only reviewed sections whose exact preimages are present."""
     sections = patch_sections(patch)
     matched = {}
-    for path, (section_sha256, source_sha256) in SELINUX_SYNC_COMPAT.items():
+    for path, (section_sha256, source_sha256) in signatures.items():
         indices = [i for i, section in enumerate(sections)
                    if file_section_matches(section, path)]
         source = root / path
@@ -152,9 +168,9 @@ def adapt_selinux_sync(root, patch):
     if not matched:
         return None
 
-    replacement = SELINUX_SYNC_PATCH.read_bytes()
-    if hashlib.sha256(replacement).hexdigest() != SELINUX_SYNC_PATCH_SHA256:
-        raise RuntimeError("SELinux sync compatibility patch checksum mismatch")
+    replacement = asset.read_bytes()
+    if hashlib.sha256(replacement).hexdigest() != asset_sha256:
+        raise RuntimeError("SELinux compatibility patch checksum mismatch")
     replacements = patch_sections(replacement.decode("utf-8"))
     for path, index in matched.items():
         matches = [section for section in replacements if file_section_matches(section, path)]
@@ -162,6 +178,16 @@ def adapt_selinux_sync(root, patch):
             raise RuntimeError(f"missing or duplicate SELinux compatibility section: {path}")
         sections[index] = matches[0]
     return "".join(sections)
+
+
+def adapt_selinux_sync(root, patch):
+    return adapt_reviewed_sections(root, patch, SELINUX_SYNC_COMPAT,
+                                   SELINUX_SYNC_PATCH, SELINUX_SYNC_PATCH_SHA256)
+
+
+def adapt_selinux_setxattr(root, patch):
+    return adapt_reviewed_sections(root, patch, SELINUX_SETXATTR_COMPAT,
+                                   SELINUX_SETXATTR_PATCH, SELINUX_SETXATTR_PATCH_SHA256)
 
 
 def run_patch(root, patch, *, dry_run=True, reverse=False):
@@ -215,6 +241,8 @@ def apply_enable(root, upstream, vendored, *, report=None):
                              lambda: adapt_status_open_lock(original)))
         attempts.append(("KernelSU a3958a6a / SUSFS 07b2a144 SELinux sync",
                          lambda: adapt_selinux_sync(root, original)))
+        attempts.append(("KernelSU 0a032391 / SUSFS 8fc85e31 setxattr sync",
+                         lambda: adapt_selinux_setxattr(root, original)))
         for compatibility, get_patch in attempts:
             patch = get_patch()
             if patch is None:

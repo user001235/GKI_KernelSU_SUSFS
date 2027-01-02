@@ -3,6 +3,7 @@
 
 import difflib
 import hashlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from pathlib import Path
 from apply_susfs_ksu_enable import (
     FIXED_STATUS_OPEN, OLD_STATUS_OPEN, STATUS_FILE,
     SELINUX_SYNC_PATCH, SELINUX_SYNC_PATCH_SHA256,
+    SELINUX_SETXATTR_PATCH, SELINUX_SETXATTR_PATCH_SHA256,
+    patch_sections, file_section_matches,
     adapt_status_open_lock, apply_enable,
 )
 
@@ -339,6 +342,116 @@ class CompatAssetTest(unittest.TestCase):
     def test_reviewed_patch_asset_checksum(self):
         self.assertEqual(hashlib.sha256(SELINUX_SYNC_PATCH.read_bytes()).hexdigest(),
                          SELINUX_SYNC_PATCH_SHA256)
+
+
+class SetxattrCompatTest(unittest.TestCase):
+    """Exercise the actual 0a032391 source and SUSFS target, without network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        folder = Path(self.tmp.name)
+        self.root = folder / "ksu"
+        self.source = self.root / STATUS_FILE
+        self.source.parent.mkdir(parents=True)
+        asset = SELINUX_SETXATTR_PATCH.read_text()
+        self.assertEqual(hashlib.sha256(asset.encode()).hexdigest(),
+                         SELINUX_SETXATTR_PATCH_SHA256)
+        # The reviewed asset contains one full-file hunk. Recover both real
+        # blobs, including the SUSFS target's missing final newline.
+        lines = asset.splitlines(keepends=True)
+        start = next(i for i, line in enumerate(lines) if line.startswith("@@ "))
+        self.assertEqual(sum(line.startswith("@@ ") for line in lines), 1)
+        before, after = [], []
+        previous = None
+        for line in lines[start + 1:]:
+            if line.startswith("\\ No newline"):
+                if previous in " -":
+                    before[-1] = before[-1].removesuffix("\n")
+                if previous in " +":
+                    after[-1] = after[-1].removesuffix("\n")
+                continue
+            self.assertIn(line[0], " +-")
+            if line[0] in " -":
+                before.append(line[1:])
+            if line[0] in " +":
+                after.append(line[1:])
+            previous = line[0]
+        self.before, self.after = "".join(before), "".join(after)
+        self.assertEqual(self.blob(self.before), "72cdcb4f21a750d5bdf091878c0ef3c5131b7322")
+        self.assertEqual(self.blob(self.after), "a9ed3bb197ade4cb9497f6d725d851dae49e20a2")
+        self.source.write_bytes(self.before.encode())
+        # The previous compatibility asset already contains the exact current
+        # upstream section; only Git's index hash abbreviation differs.
+        original = next(section for section in patch_sections(SELINUX_SYNC_PATCH.read_text())
+                        if file_section_matches(section, STATUS_FILE))
+        self.original = re.sub(
+            r"^index ([0-9a-f]{8})[0-9a-f]*\.\.([0-9a-f]{8})[0-9a-f]* ",
+            r"index \1..\2 ", original, flags=re.M)
+        self.assertEqual(hashlib.sha256(self.original.encode()).hexdigest(),
+                         "34df406b24cd89003f9707056216ebe13ab208cf6c2377d038011a96e469ed9d")
+        self.upstream = folder / "upstream.patch"
+        self.upstream.write_text(self.original)
+        self.vendored = folder / "missing.patch"
+
+    @staticmethod
+    def blob(text):
+        data = text.encode()
+        return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+    def apply(self, **kwargs):
+        return apply_enable(self.root, self.upstream, self.vendored, **kwargs)
+
+    def test_real_source_postimage_and_silent_repeat(self):
+        reports = []
+        self.assertTrue(self.apply(report=reports.append))
+        self.assertEqual(self.source.read_bytes(), self.after.encode())
+        self.assertIn("0a032391", reports[0])
+        self.assertEqual(self.upstream.read_text(), self.original)
+        mtime = self.source.stat().st_mtime_ns
+        self.assertFalse(self.apply(report=reports.append))
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(self.source.stat().st_mtime_ns, mtime)
+        self.assertFalse(list(self.root.rglob("*.rej")))
+        self.assertFalse(list(self.root.rglob("*.orig")))
+
+    def test_fixed_upstream_wins_without_any_adapter(self):
+        updated = self.after + "\n/* later upstream fix */\n"
+        self.upstream.write_text(make_patch(self.before, updated))
+        with mock.patch("apply_susfs_ksu_enable.adapt_selinux_setxattr",
+                        side_effect=AssertionError("compatibility invoked")):
+            self.assertFalse(self.apply())
+        self.assertEqual(self.source.read_text(), updated)
+
+    def test_unknown_source_refuses_all_writes(self):
+        data = self.before + "/* unknown change */\n"
+        self.source.write_text(data)
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.source.read_text(), data)
+
+    def test_unknown_upstream_section_refuses_all_writes(self):
+        self.upstream.write_text(self.original.replace(
+            "+bool ksu_selinux_hide_enabled", "+bool unknown_upstream_change"))
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.source.read_text(), self.before)
+
+    def test_unrelated_file_conflict_refuses_all_writes(self):
+        other = self.root / "kernel/other.c"
+        other.write_text("int actual;\n")
+        self.upstream.write_text(self.original + make_patch(
+            "int expected;\n", "int changed;\n", "kernel/other.c"))
+        with self.assertRaisesRegex(RuntimeError, "checkout unchanged"):
+            self.apply()
+        self.assertEqual(self.source.read_text(), self.before)
+        self.assertEqual(other.read_text(), "int actual;\n")
+
+    def test_changed_asset_is_rejected_before_writing(self):
+        with mock.patch("apply_susfs_ksu_enable.SELINUX_SETXATTR_PATCH_SHA256", "invalid"):
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                self.apply()
+        self.assertEqual(self.source.read_text(), self.before)
 
 
 
