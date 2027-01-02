@@ -621,7 +621,8 @@ public:
                                const std::vector<CallerRow>& rows,
                                uint8_t isolatedMode,
                                const std::vector<std::pair<std::string, uint32_t>>& pkgs,
-                               uint32_t dataDirCount = 0) {
+                               uint32_t dataDirCount = 0,
+                               const std::vector<std::vector<uint8_t>>* dataDirStats = nullptr) {
         if (rows.empty()) return clearPolicy();
         if (rows.size() > HMA_MAX_CALLERS) return false;
         const uint32_t expected = uint32_t(rows.size());
@@ -658,10 +659,14 @@ public:
         }
 
         const uint32_t pkgCount = uint32_t(std::min<size_t>(pkgs.size(), HMA_MAX_PACKAGES));
-        if (!transact(familyId_, HMA_PRIO_CMD_PKG_BEGIN, HMA_PRIO_GENL_VERSION,
-                      {{HMA_PRIO_ATTR_TX_ID, packPod(txId)},
-                       {HMA_PRIO_ATTR_EXPECTED_ROWS, packPod(pkgCount)},
-                       {HMA_PRIO_ATTR_DATA_DIR_COUNT, packPod(dataDirCount)}}))
+        std::vector<std::pair<uint16_t, std::vector<uint8_t>>> pkgBegAttrs = {
+            {HMA_PRIO_ATTR_TX_ID, packPod(txId)},
+            {HMA_PRIO_ATTR_EXPECTED_ROWS, packPod(pkgCount)},
+            {HMA_PRIO_ATTR_DATA_DIR_COUNT, packPod(dataDirCount)},
+        };
+        if (dataDirStats && !dataDirStats->empty() && !(*dataDirStats)[0].empty())
+            pkgBegAttrs.emplace_back(HMA_PRIO_ATTR_DATA_DIR_STATS, (*dataDirStats)[0]);
+        if (!transact(familyId_, HMA_PRIO_CMD_PKG_BEGIN, HMA_PRIO_GENL_VERSION, pkgBegAttrs))
             return false;
         std::vector<uint8_t> pblob;
         pblob.reserve(HMA_MAX_PKG_BLOB_BYTES);
@@ -687,6 +692,15 @@ public:
             memcpy(pblob.data() + pos + 6, name.data(), nlen);
         }
         if (!flushPkg()) return false;
+        if (dataDirStats) {
+            for (size_t i = 1; i < dataDirStats->size(); ++i) {
+                if ((*dataDirStats)[i].empty()) continue;
+                if (!transact(familyId_, HMA_PRIO_CMD_PKG_ADD, HMA_PRIO_GENL_VERSION,
+                              {{HMA_PRIO_ATTR_TX_ID, packPod(txId)},
+                               {HMA_PRIO_ATTR_DATA_DIR_STATS, (*dataDirStats)[i]}}))
+                    return false;
+            }
+        }
         return transact(familyId_, HMA_PRIO_CMD_COMMIT, HMA_PRIO_GENL_VERSION,
                         {{HMA_PRIO_ATTR_TX_ID, packPod(txId)}});
     }
@@ -696,11 +710,16 @@ public:
     }
 
     bool pushPackages(const std::vector<std::pair<std::string, uint32_t>>& pkgs,
-                      uint32_t dataDirCount = 0) {
+                      uint32_t dataDirCount = 0,
+                      const std::vector<std::vector<uint8_t>>* dataDirStats = nullptr) {
         const uint32_t count = uint32_t(std::min<size_t>(pkgs.size(), HMA_MAX_PACKAGES));
-        if (!transact(familyId_, HMA_PRIO_CMD_PKG_BEGIN, HMA_PRIO_GENL_VERSION,
-                      {{HMA_PRIO_ATTR_EXPECTED_ROWS, packPod(count)},
-                       {HMA_PRIO_ATTR_DATA_DIR_COUNT, packPod(dataDirCount)}}))
+        std::vector<std::pair<uint16_t, std::vector<uint8_t>>> attrs = {
+            {HMA_PRIO_ATTR_EXPECTED_ROWS, packPod(count)},
+            {HMA_PRIO_ATTR_DATA_DIR_COUNT, packPod(dataDirCount)},
+        };
+        if (dataDirStats && !dataDirStats->empty() && !(*dataDirStats)[0].empty())
+            attrs.emplace_back(HMA_PRIO_ATTR_DATA_DIR_STATS, (*dataDirStats)[0]);
+        if (!transact(familyId_, HMA_PRIO_CMD_PKG_BEGIN, HMA_PRIO_GENL_VERSION, attrs))
             return false;
         std::vector<uint8_t> blob;
         blob.reserve(HMA_MAX_PKG_BLOB_BYTES);
@@ -725,15 +744,28 @@ public:
             memcpy(blob.data() + pos + 6, name.data(), nlen);
         }
         if (!flushBlob()) return false;
+        if (dataDirStats) {
+            for (size_t i = 1; i < dataDirStats->size(); ++i) {
+                if ((*dataDirStats)[i].empty()) continue;
+                if (!transact(familyId_, HMA_PRIO_CMD_PKG_ADD, HMA_PRIO_GENL_VERSION,
+                              {{HMA_PRIO_ATTR_DATA_DIR_STATS, (*dataDirStats)[i]}}))
+                    return false;
+            }
+        }
         return transact(familyId_, HMA_PRIO_CMD_PKG_COMMIT, HMA_PRIO_GENL_VERSION, {});
     }
 
     bool pushApks(const std::vector<hma_apk_wire>& apks,
-                  uint32_t apkDirCount = 0) {
+                  uint32_t apkDirCount = 0,
+                  const std::vector<uint8_t>* apkDirStats = nullptr) {
         const uint32_t count = uint32_t(std::min<size_t>(apks.size(), HMA_MAX_APKS));
-        if (!transact(familyId_, HMA_PRIO_CMD_APK_BEGIN, HMA_PRIO_GENL_VERSION,
-                      {{HMA_PRIO_ATTR_EXPECTED_ROWS, packPod(count)},
-                       {HMA_PRIO_ATTR_APK_DIR_COUNT, packPod(apkDirCount)}}))
+        std::vector<std::pair<uint16_t, std::vector<uint8_t>>> attrs = {
+            {HMA_PRIO_ATTR_EXPECTED_ROWS, packPod(count)},
+            {HMA_PRIO_ATTR_APK_DIR_COUNT, packPod(apkDirCount)},
+        };
+        if (apkDirStats && !apkDirStats->empty())
+            attrs.emplace_back(HMA_PRIO_ATTR_APK_DIR_STATS, *apkDirStats);
+        if (!transact(familyId_, HMA_PRIO_CMD_APK_BEGIN, HMA_PRIO_GENL_VERSION, attrs))
             return false;
         std::vector<uint8_t> blob;
         size_t idx = 0;
@@ -751,8 +783,10 @@ public:
 
     bool patchApks(const std::vector<hma_apk_wire>& adds,
                    const std::vector<hma_apk_del_wire>& dels,
-                   uint32_t apkDirCount = 0) {
-        if (adds.empty() && dels.empty()) return true;
+                   uint32_t apkDirCount = 0,
+                   const std::vector<uint8_t>* apkDirStats = nullptr,
+                   bool forceMeta = false) {
+        if (adds.empty() && dels.empty() && !forceMeta) return true;
         if (adds.size() > HMA_MAX_APKS_PER_MSG || dels.size() > HMA_MAX_APKS_PER_MSG)
             return false;
         std::vector<std::pair<uint16_t, std::vector<uint8_t>>> attrs;
@@ -767,6 +801,8 @@ public:
             attrs.emplace_back(HMA_PRIO_ATTR_APK_DEL_BLOB, std::move(b));
         }
         attrs.emplace_back(HMA_PRIO_ATTR_APK_DIR_COUNT, packPod(apkDirCount));
+        if (apkDirStats)
+            attrs.emplace_back(HMA_PRIO_ATTR_APK_DIR_STATS, *apkDirStats);
         return transact(familyId_, HMA_PRIO_CMD_APK_PATCH, HMA_PRIO_GENL_VERSION, attrs);
     }
 
@@ -1189,6 +1225,7 @@ struct DataDirReport {
     enum class State { Unknown, Partial, Complete };
     State state = State::Unknown;
     uint32_t count = 0;
+    std::vector<std::vector<uint8_t>> dirStatChunks;
     std::string label() const {
         if (state == State::Complete) return std::to_string(count);
         if (state == State::Partial) return "partial(" + std::to_string(count) + ")";
@@ -1267,9 +1304,13 @@ struct ApkKeyHash {
 struct AuxApkState {
     bool baseSynced = false;
     std::unordered_map<ApkKey, uint32_t, ApkKeyHash> active;
+    uint32_t lastApkDirCount = 0;
+    std::vector<uint8_t> lastApkDirStats;
     void reset() {
         baseSynced = false;
         active.clear();
+        lastApkDirCount = 0;
+        lastApkDirStats.clear();
     }
 };
 
@@ -1325,16 +1366,84 @@ bool collectPackagesList(std::vector<std::pair<std::string, uint32_t>>& pkgs,
     return fclose(f) == 0 && valid;
 }
 
+struct ParentDirStat {
+    uint32_t dev = 0;
+    uint64_t ino = 0;
+    uint8_t priority = 0; /* 0 = core data/app parent, 1 = optional ART profile parent */
+    std::vector<hma_dirstat_entry> entries;
+};
+
+std::vector<std::vector<uint8_t>> packDirStatChunks(std::vector<ParentDirStat> parents,
+                                                    bool* truncatedOut = nullptr) {
+    if (truncatedOut) *truncatedOut = false;
+    std::sort(parents.begin(), parents.end(), [](const ParentDirStat& a, const ParentDirStat& b) {
+        if (a.priority != b.priority) return a.priority < b.priority;
+        return a.dev != b.dev ? a.dev < b.dev : a.ino < b.ino;
+    });
+    std::vector<std::vector<uint8_t>> chunks;
+    std::vector<uint8_t> cur;
+    size_t usedParents = 0, usedEntries = 0;
+    for (auto& p : parents) {
+        if (p.ino == 0 || p.entries.empty()) continue;
+        if (usedParents >= HMA_MAX_DIRSTAT_PARENTS) {
+            if (truncatedOut) *truncatedOut = true;
+            break;
+        }
+        std::sort(p.entries.begin(), p.entries.end(), [](const hma_dirstat_entry& a, const hma_dirstat_entry& b) {
+            return a.app_id < b.app_id;
+        });
+        if (p.entries.size() > HMA_APP_ID_COUNT) {
+            p.entries.resize(HMA_APP_ID_COUNT);
+            if (truncatedOut) *truncatedOut = true;
+        }
+        if (usedEntries + p.entries.size() > HMA_MAX_DIRSTAT_TOTAL_ENTRIES) {
+            if (truncatedOut) *truncatedOut = true;
+            break;
+        }
+        const size_t blockBytes = sizeof(hma_dirstat_parent_hdr) + p.entries.size() * sizeof(hma_dirstat_entry);
+        if (blockBytes > HMA_MAX_DIRSTAT_BLOB) {
+            if (truncatedOut) *truncatedOut = true;
+            continue;
+        }
+        if (!cur.empty() && cur.size() + blockBytes > HMA_MAX_DIRSTAT_BLOB) {
+            chunks.push_back(std::move(cur));
+            cur.clear();
+        }
+        const size_t pos = cur.size();
+        cur.resize(pos + blockBytes);
+        const hma_dirstat_parent_hdr hdr{p.dev, uint32_t(p.entries.size()), p.ino};
+        memcpy(cur.data() + pos, &hdr, sizeof(hdr));
+        memcpy(cur.data() + pos + sizeof(hdr), p.entries.data(), p.entries.size() * sizeof(hma_dirstat_entry));
+        ++usedParents;
+        usedEntries += p.entries.size();
+    }
+    if (!cur.empty()) chunks.push_back(std::move(cur));
+    return chunks;
+}
+
 DataDirReport countAppDataDirs(const std::unordered_map<std::string, uint32_t>& pkgToApp) {
     using State = DataDirReport::State;
-    if (pkgToApp.empty()) return {State::Complete, 0};
+    if (pkgToApp.empty()) return {State::Complete, 0, {}};
+    struct ParentAcc {
+        uint8_t priority = 1;
+        std::unordered_set<ApkKey, ApkKeyHash> seenChildren;
+        std::unordered_map<uint32_t, uint32_t> appCounts;
+    };
     std::unordered_set<ApkKey, ApkKeyHash> seen;
+    std::unordered_map<ApkKey, ParentAcc, ApkKeyHash> parentMap;
     bool error = false, readBase = false;
-    auto visit = [&](const std::string& path, bool optional, const auto& consume) {
+    auto visit = [&](const std::string& path, bool optional, bool trackErr, const auto& consume) {
         DIR* d = opendir(path.c_str());
         if (!d) {
-            if (!optional || errno != ENOENT) error = true;
+            if (trackErr && (!optional || errno != ENOENT)) error = true;
             return false;
+        }
+        struct stat pst{};
+        ApkKey pkey{0, 0};
+        if (fstat(dirfd(d), &pst) == 0 && S_ISDIR(pst.st_mode) && pst.st_ino != 0) {
+            pkey = ApkKey{encodeKernelDev(pst.st_dev), uint64_t(pst.st_ino)};
+        } else if (trackErr) {
+            error = true;
         }
         bool finished = false;
         for (;;) {
@@ -1342,45 +1451,84 @@ DataDirReport countAppDataDirs(const std::unordered_map<std::string, uint32_t>& 
             auto* ent = readdir(d);
             if (!ent) {
                 finished = errno == 0;
-                if (!finished) error = true;
+                if (!finished && trackErr) error = true;
                 break;
             }
-            if (ent->d_name[0] != '.') consume(dirfd(d), ent->d_name);
+            if (ent->d_name[0] != '.') consume(dirfd(d), pkey, ent->d_name);
         }
-        if (closedir(d) != 0) error = true;
+        if (closedir(d) != 0 && trackErr) error = true;
         return finished;
     };
-    auto scanBase = [&](const std::string& base) {
-        if (visit(base, false, [&](int fd, const char* name) {
-            if (pkgToApp.find(name) == pkgToApp.end()) return;
+    auto scanBase = [&](const std::string& base, bool countIntoTotal) {
+        if (visit(base, !countIntoTotal, countIntoTotal, [&](int fd, const ApkKey& pkey, const char* name) {
+            auto it = pkgToApp.find(name);
+            if (it == pkgToApp.end()) return;
             struct stat st{};
             if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-                error = true;
+                if (countIntoTotal) error = true;
             } else if (S_ISDIR(st.st_mode)) {
-                seen.insert(ApkKey{encodeKernelDev(st.st_dev), uint64_t(st.st_ino)});
+                const ApkKey ckey{encodeKernelDev(st.st_dev), uint64_t(st.st_ino)};
+                if (countIntoTotal) seen.insert(ckey);
+                if (pkey.ino != 0 && it->second < HMA_APP_ID_COUNT) {
+                    auto& acc = parentMap[pkey];
+                    if (countIntoTotal) acc.priority = 0;
+                    if (acc.seenChildren.insert(ckey).second) {
+                        auto& cnt = acc.appCounts[it->second];
+                        if (cnt < UINT16_MAX) ++cnt;
+                    }
+                }
             }
-        })) readBase = true;
+        })) {
+            if (countIntoTotal) readBase = true;
+        }
     };
-    auto scanUsers = [&](const std::string& root) {
+    auto scanUsers = [&](const std::string& root, bool countIntoTotal) {
         bool any = false;
-        visit(root, true, [&](int, const char* name) {
+        visit(root, true, countIntoTotal, [&](int, const ApkKey&, const char* name) {
             if (!isAllDigits(name)) return;
             any = true;
-            scanBase(root + "/" + name);
+            scanBase(root + "/" + name, countIntoTotal);
         });
         return any;
     };
-    const bool hadUsers = scanUsers("/data/user");
-    scanUsers("/data/user_de");
-    if (!hadUsers) scanBase("/data/data");
+    const bool hadUsers = scanUsers("/data/user", true);
+    scanUsers("/data/user_de", true);
+    if (!hadUsers) scanBase("/data/data", true);
+    /* Optional ART profile parent dirs (guarded by HMA_PARENT_DATA_DIR; excluded from data_dirs total) */
+    scanUsers("/data/misc/profiles/cur", false);
+    scanBase("/data/misc/profiles/ref", false);
+
     if ((!readBase && seen.empty()) || seen.size() > UINT32_MAX) return {};
-    return {error ? State::Partial : State::Complete, uint32_t(seen.size())};
+    std::vector<ParentDirStat> parents;
+    parents.reserve(parentMap.size());
+    for (const auto& kv : parentMap) {
+        ParentDirStat ps{};
+        ps.dev = kv.first.dev;
+        ps.ino = kv.first.ino;
+        ps.priority = kv.second.priority;
+        ps.entries.reserve(kv.second.appCounts.size());
+        for (const auto& ac : kv.second.appCounts) {
+            if (ac.second > 0)
+                ps.entries.push_back(hma_dirstat_entry{uint16_t(ac.first), uint16_t(ac.second)});
+        }
+        if (!ps.entries.empty()) parents.push_back(std::move(ps));
+    }
+    bool truncated = false;
+    auto chunks = packDirStatChunks(std::move(parents), &truncated);
+    if (truncated) {
+        error = true;
+        fprintf(stderr, "hma_prio_sync: data dir_stats truncated (parents=%zu cap=%u)\n",
+                parentMap.size(), unsigned(HMA_MAX_DIRSTAT_PARENTS));
+    }
+    return {error ? State::Partial : State::Complete, uint32_t(seen.size()), std::move(chunks)};
 }
 
 bool collectPackagesAndApks(std::vector<std::pair<std::string, uint32_t>>& pkgs,
                             std::vector<hma_apk_wire>& apks,
                             uint32_t* apkDirsOut = nullptr,
-                            DataDirReport* dataDirsOut = nullptr) {
+                            DataDirReport* dataDirsOut = nullptr,
+                            std::vector<uint8_t>* apkDirStatsOut = nullptr) {
+    if (apkDirStatsOut) apkDirStatsOut->clear();
     if (apkDirsOut) *apkDirsOut = 0;
     if (dataDirsOut) *dataDirsOut = {};
     pkgs.clear();
@@ -1404,13 +1552,20 @@ bool collectPackagesAndApks(std::vector<std::pair<std::string, uint32_t>>& pkgs,
     std::vector<hma_apk_wire> soList;
     size_t soSeen = 0;  // Diagnostic count, independent of the bounded list.
     std::unordered_set<ApkKey, ApkKeyHash> installDirs;
+    std::unordered_map<ApkKey, uint32_t, ApkKeyHash> topDirOwner;
+    auto recordTopDir = [&](const ApkKey& topKey, uint32_t appId) {
+        if (topKey.ino == 0 || appId >= HMA_APP_ID_COUNT) return;
+        auto it = topDirOwner.find(topKey);
+        if (it == topDirOwner.end()) topDirOwner.emplace(topKey, appId);
+        else if (it->second != appId) it->second = UINT32_MAX; /* ambiguous multi-app top dir */
+    };
 
     auto toKey = [](const struct stat& st) -> DirStatKey {
         return DirStatKey{uint64_t(st.st_dev), uint64_t(st.st_ino),
                           int64_t(st.st_mtim.tv_sec), int64_t(st.st_mtim.tv_nsec)};
     };
 
-    auto scanPkgDir = [&](const std::string& dirPath, uint32_t appId) {
+    auto scanPkgDir = [&](const std::string& dirPath, uint32_t appId, const ApkKey& topKey) {
         struct stat dst{};
         if (lstat(dirPath.c_str(), &dst) != 0) {
             if (errno != ENOENT && errno != ENOTDIR) valid = false;
@@ -1429,7 +1584,8 @@ bool collectPackagesAndApks(std::vector<std::pair<std::string, uint32_t>>& pkgs,
             cit->second.appId == appId &&
             cit->second.dirKey == dkey &&
             cit->second.hasLibDir == hasLib &&
-            (!hasLib || cit->second.libKey == lkey)) {
+            (!hasLib || cit->second.libKey == lkey) &&
+            (cit->second.sos.size() == cit->second.soSeen || soList.size() >= HMA_MAX_APKS)) {
             cit->second.seenGen = curGen;
             for (const auto& a : cit->second.apks) {
                 if (apkList.size() >= HMA_MAX_APKS) { valid = false; return; }
@@ -1440,6 +1596,7 @@ bool collectPackagesAndApks(std::vector<std::pair<std::string, uint32_t>>& pkgs,
                 if (soList.size() < HMA_MAX_APKS)
                     soList.push_back(s);
             }
+            if (!cit->second.apks.empty()) recordTopDir(topKey, appId);
             return;
         }
 
@@ -1489,43 +1646,58 @@ bool collectPackagesAndApks(std::vector<std::pair<std::string, uint32_t>>& pkgs,
                             ++soSeen;
                             ++entry.soSeen;
                             const hma_apk_wire rec{encodeKernelDev(st.st_dev), appId, uint64_t(st.st_ino)};
-                            if (soList.size() < HMA_MAX_APKS) {
-                                soList.push_back(rec);
+                            if (entry.sos.size() < HMA_MAX_APKS)
                                 entry.sos.push_back(rec);
-                            }
+                            if (soList.size() < HMA_MAX_APKS)
+                                soList.push_back(rec);
                         }
                     }
                 }
                 closedir(ld);
             } else if (errno != ENOENT && errno != ENOTDIR) valid = false;
         }
-        if (valid) cache.dirCache[dirPath] = std::move(entry);
+        if (valid) {
+            if (!entry.apks.empty()) recordTopDir(topKey, appId);
+            cache.dirCache[dirPath] = std::move(entry);
+        }
     };
 
-    auto matchAndScan = [&](const std::string& parent, const char* entry) {
+    auto matchAndScan = [&](const std::string& parent, const char* entry, const ApkKey& topKey) {
         const char* dash = strchr(entry, '-');
         if (!dash || dash == entry) return;
         auto it = pkgToApp.find(std::string(entry, size_t(dash - entry)));
         if (it != pkgToApp.end())
-            scanPkgDir(parent + "/" + entry, it->second);
+            scanPkgDir(parent + "/" + entry, it->second, topKey);
     };
 
     DIR* appRoot = opendir("/data/app");
     if (!appRoot) return false;
+    struct stat appRootSt{};
+    const bool hasAppRootSt = (fstat(dirfd(appRoot), &appRootSt) == 0 && S_ISDIR(appRootSt.st_mode) && appRootSt.st_ino != 0);
+    if (!hasAppRootSt) valid = false;
     while (auto* ent = nextEntry(appRoot)) {
         const char* n = ent->d_name;
         if (n[0] == '.') continue;
+        struct stat topSt{};
+        ApkKey topKey{0, 0};
+        if (fstatat(dirfd(appRoot), n, &topSt, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISDIR(topSt.st_mode))
+                topKey = ApkKey{encodeKernelDev(topSt.st_dev), uint64_t(topSt.st_ino)};
+        } else if (errno != ENOENT && errno != ENOTDIR) {
+            valid = false;
+            break;
+        }
         if (n[0] == '~' && n[1] == '~') {
             const std::string sub = std::string("/data/app/") + n;
             DIR* sd = opendir(sub.c_str());
             if (sd) {
                 while (auto* se = nextEntry(sd)) {
-                    if (se->d_name[0] != '.') matchAndScan(sub, se->d_name);
+                    if (se->d_name[0] != '.') matchAndScan(sub, se->d_name, topKey);
                 }
                 closedir(sd);
             } else if (errno != ENOENT && errno != ENOTDIR) valid = false;
         } else {
-            matchAndScan("/data/app", n);
+            matchAndScan("/data/app", n, topKey);
         }
     }
     if (closedir(appRoot) != 0 || !valid) return false;
@@ -1535,9 +1707,28 @@ bool collectPackagesAndApks(std::vector<std::pair<std::string, uint32_t>>& pkgs,
             continue;
         }
         const auto& entry = it->second;
-        if (apkDirsOut && !entry.apks.empty())
+        if (!entry.apks.empty() && apkDirsOut)
             installDirs.insert(ApkKey{encodeKernelDev(dev_t(entry.dirKey.dev)), entry.dirKey.ino});
         ++it;
+    }
+    if (apkDirStatsOut && hasAppRootSt && !topDirOwner.empty()) {
+        std::unordered_map<uint32_t, uint32_t> appCounts;
+        for (const auto& kv : topDirOwner) {
+            if (kv.second < HMA_APP_ID_COUNT) {
+                auto& cnt = appCounts[kv.second];
+                if (cnt < UINT16_MAX) ++cnt;
+            }
+        }
+        if (!appCounts.empty()) {
+            ParentDirStat ps{};
+            ps.dev = encodeKernelDev(appRootSt.st_dev);
+            ps.ino = uint64_t(appRootSt.st_ino);
+            ps.entries.reserve(appCounts.size());
+            for (const auto& ac : appCounts)
+                ps.entries.push_back(hma_dirstat_entry{uint16_t(ac.first), uint16_t(ac.second)});
+            auto chunks = packDirStatChunks({std::move(ps)});
+            if (!chunks.empty()) *apkDirStatsOut = std::move(chunks[0]);
+        }
     }
 
     /* Prioritize all *.apk files first; append .so files within remaining HMA_MAX_APKS budget. */
@@ -1555,8 +1746,12 @@ bool collectPackagesAndApks(std::vector<std::pair<std::string, uint32_t>>& pkgs,
 
 // A main-policy ACK and a successful auxiliary refresh are distinct results.
 // Report the latter to the foreground client without changing the ACK format.
-bool pushApksIncremental(GenlClient& nl, const std::vector<hma_apk_wire>& apks, uint32_t apkDirCount = 0) {
+bool pushApksIncremental(GenlClient& nl, const std::vector<hma_apk_wire>& apks,
+                         uint32_t apkDirCount = 0,
+                         const std::vector<uint8_t>* apkDirStats = nullptr) {
     auto& st = globalApkState();
+    const std::vector<uint8_t> emptyStats;
+    const auto& curStats = apkDirStats ? *apkDirStats : emptyStats;
     if (st.baseSynced) {
         std::unordered_map<ApkKey, uint32_t, ApkKeyHash> nextMap;
         nextMap.reserve(apks.size() * 2 + 16);
@@ -1573,17 +1768,22 @@ bool pushApksIncremental(GenlClient& nl, const std::vector<hma_apk_wire>& apks, 
             if (nextMap.find(kv.first) == nextMap.end())
                 dels.push_back(hma_apk_del_wire{kv.first.dev, 0u, kv.first.ino});
         }
-        if (adds.empty() && dels.empty())
+        const bool metaChanged = (st.lastApkDirCount != apkDirCount ||
+                                  st.lastApkDirStats != curStats);
+        if (adds.empty() && dels.empty() && !metaChanged)
             return true;
-        if (adds.size() + dels.size() <= 256 &&
-            adds.size() + dels.size() < apks.size()) {
-            if (nl.patchApks(adds, dels, apkDirCount)) {
+        if ((adds.empty() && dels.empty()) ||
+            (adds.size() + dels.size() <= 256 &&
+             adds.size() + dels.size() < apks.size())) {
+            if (nl.patchApks(adds, dels, apkDirCount, &curStats, metaChanged)) {
                 st.active = std::move(nextMap);
+                st.lastApkDirCount = apkDirCount;
+                st.lastApkDirStats = curStats;
                 return true;
             }
         }
     }
-    if (!nl.pushApks(apks, apkDirCount)) {
+    if (!nl.pushApks(apks, apkDirCount, &curStats)) {
         st.reset();
         return false;
     }
@@ -1591,6 +1791,8 @@ bool pushApksIncremental(GenlClient& nl, const std::vector<hma_apk_wire>& apks, 
     st.active.reserve(apks.size() * 2 + 16);
     for (const auto& rec : apks)
         st.active[ApkKey{rec.dev, rec.ino}] = rec.app_id;
+    st.lastApkDirCount = apkDirCount;
+    st.lastApkDirStats = curStats;
     st.baseSynced = true;
     return true;
 }
@@ -1641,12 +1843,13 @@ const char* syncAuxKernelTables(GenlClient& nl, const char*& notice, bool forceF
     std::vector<hma_apk_wire> apks;
     uint32_t apkDirCount = 0;
     auto data = skipPackages ? globalAuxCache().jointData : DataDirReport{};
-    const bool available = collectPackagesAndApks(pkgs, apks, &apkDirCount, skipPackages ? nullptr : &data);
+    std::vector<uint8_t> apkDirStats;
+    const bool available = collectPackagesAndApks(pkgs, apks, &apkDirCount, skipPackages ? nullptr : &data, &apkDirStats);
     // This readout describes the scan, even if no file records changed.
     saveAppDirs(available ? std::to_string(apkDirCount) : "unavailable", data.label());
-    const bool packagesOk = available && (skipPackages || nl.pushPackages(pkgs, data.count));
+    const bool packagesOk = available && (skipPackages || nl.pushPackages(pkgs, data.count, &data.dirStatChunks));
     if (forceFullApk) globalApkState().reset();
-    const bool apksOk = packagesOk && pushApksIncremental(nl, apks, apkDirCount);
+    const bool apksOk = packagesOk && pushApksIncremental(nl, apks, apkDirCount, &apkDirStats);
     DirRefreshReport rep{};
     std::vector<uint32_t> discoveredUsers;
     {
@@ -1677,6 +1880,10 @@ const char* syncAuxKernelTables(GenlClient& nl, const char*& notice, bool forceF
         fprintf(stderr,"hma_prio_sync: %s\n",notice);
     } else if (dirsOk && rep.errors) {
         notice="目录刷新有错误";
+    } else if (available && data.state != DataDirReport::State::Complete) {
+        notice = (data.state == DataDirReport::State::Partial)
+                 ? "数据目录统计不完整"
+                 : "数据目录统计不可用";
     }
     if (dirsOk && rep.ok && (rep.errors > 0 || rep.pruned > 0)) {
         fprintf(stderr, "hma_prio_sync: dir_refresh added=%u pruned=%u errors=%u total=%u detail=%s\n",
@@ -1821,7 +2028,7 @@ Result syncOnce(GenlClient& nl, const std::string& scope, DaemonLease& lease,
         std::unordered_map<std::string, uint32_t> jointPkgMap;
         if (collectPackagesList(jointPkgs, &jointPkgMap)) {
             const auto data = countAppDataDirs(jointPkgMap);
-            if (nl.pushPolicyAndPackages(snap.generation, snap.rows, mode, jointPkgs, data.count)) {
+            if (nl.pushPolicyAndPackages(snap.generation, snap.rows, mode, jointPkgs, data.count, &data.dirStatChunks)) {
                 globalAuxCache().jointData = data;
                 pushed = true;
                 if (jointPkgOut) *jointPkgOut = true;
@@ -1959,8 +2166,87 @@ int runDaemon(uint8_t fallback, const std::string& config) {
     GenlClient nl;
     DaemonLease lease;
     std::string scope, key, token;
-    int misc = -1, wd = -1, wdSys = -1, wdApp = -1, failures = 0;
-    int wdUser = -1, wdUserDe = -1, wdProf = -1;
+    struct WatchedNode {
+        int wd = -1;
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+    };
+    auto statPathNode = [](const char* path, uint64_t& devOut, uint64_t& inoOut) -> bool {
+        struct stat st{};
+        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+        devOut = uint64_t(st.st_dev);
+        inoOut = uint64_t(st.st_ino);
+        return true;
+    };
+    auto ensureDirWatch = [&](WatchedNode& node, const char* path, uint32_t mask) {
+        uint64_t curDev = 0, curIno = 0;
+        const bool exists = statPathNode(path, curDev, curIno);
+        if (node.wd >= 0 && (!exists || node.dev != curDev || node.ino != curIno)) {
+            inotify_rm_watch(ifd, node.wd);
+            node = {};
+        }
+        if (node.wd < 0 && exists) {
+            const int nwd = inotify_add_watch(ifd, path, mask);
+            if (nwd >= 0) {
+                node.wd = nwd;
+                node.dev = curDev;
+                node.ino = curIno;
+            }
+        }
+    };
+    int misc = -1, wd = -1, failures = 0;
+    WatchedNode wdData{}, wdSys{}, wdApp{}, wdUser{}, wdUserDe{}, wdProf{};
+    std::unordered_map<std::string, WatchedNode> dataPathToWd;
+    std::unordered_map<int, std::string> dataWdToPath;
+    auto refreshDataSubWatches = [&]() {
+        std::unordered_set<std::string> wanted;
+        auto addUserSubdirs = [&](const char* root) {
+            bool any = false;
+            DIR* d = opendir(root);
+            if (!d) return false;
+            while (auto* ent = readdir(d)) {
+                if (!isAllDigits(ent->d_name)) continue;
+                any = true;
+                if (wanted.size() < HMA_MAX_DIRSTAT_PARENTS)
+                    wanted.insert(std::string(root) + "/" + ent->d_name);
+            }
+            closedir(d);
+            return any;
+        };
+        const bool hadUsers = addUserSubdirs("/data/user");
+        addUserSubdirs("/data/user_de");
+        if (!hadUsers && wanted.size() < HMA_MAX_DIRSTAT_PARENTS) wanted.insert("/data/data");
+        addUserSubdirs("/data/misc/profiles/cur");
+        if (wanted.size() < HMA_MAX_DIRSTAT_PARENTS) wanted.insert("/data/misc/profiles/ref");
+
+        for (auto it = dataPathToWd.begin(); it != dataPathToWd.end(); ) {
+            uint64_t curDev = 0, curIno = 0;
+            const bool keep = wanted.find(it->first) != wanted.end() &&
+                              statPathNode(it->first.c_str(), curDev, curIno) &&
+                              it->second.dev == curDev && it->second.ino == curIno;
+            if (!keep) {
+                inotify_rm_watch(ifd, it->second.wd);
+                dataWdToPath.erase(it->second.wd);
+                it = dataPathToWd.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        constexpr uint32_t kSubMask = IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+        for (const auto& path : wanted) {
+            if (dataPathToWd.find(path) != dataPathToWd.end()) continue;
+            uint64_t curDev = 0, curIno = 0;
+            if (!statPathNode(path.c_str(), curDev, curIno)) continue;
+            const int swd = inotify_add_watch(ifd, path.c_str(), kSubMask);
+            if (swd >= 0) {
+                auto oldIt = dataWdToPath.find(swd);
+                if (oldIt != dataWdToPath.end() && oldIt->second != path)
+                    dataPathToWd.erase(oldIt->second);
+                dataPathToWd[path] = WatchedNode{swd, curDev, curIno};
+                dataWdToPath[swd] = path;
+            }
+        }
+    };
     int mountFd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
     uint64_t lastMountHash = 0;
     if (mountFd >= 0) readMountinfoHash(mountFd, lastMountHash);
@@ -1981,12 +2267,17 @@ int runDaemon(uint8_t fallback, const std::string& config) {
         std::string id;
         bool manual = request && readControl(runtime+"/request",id,96) && !id.empty() && id != token;
         if (manual) token = id;
+        auto refreshAllAuxWatches = [&]() {
+            ensureDirWatch(wdData, "/data", IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM|IN_ATTRIB);
+            ensureDirWatch(wdSys, "/data/system", IN_MOVED_TO|IN_CLOSE_WRITE|IN_CREATE|IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF);
+            ensureDirWatch(wdApp, "/data/app", IN_CREATE|IN_MOVED_TO|IN_DELETE|IN_MOVED_FROM|IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF);
+            ensureDirWatch(wdUser, "/data/user", IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM|IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF);
+            ensureDirWatch(wdUserDe, "/data/user_de", IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM|IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF);
+            ensureDirWatch(wdProf, "/data/misc/profiles/cur", IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM|IN_ATTRIB|IN_DELETE_SELF|IN_MOVE_SELF);
+            refreshDataSubWatches();
+        };
         if (misc < 0) misc = inotify_add_watch(ifd,"/data/misc",IN_CREATE|IN_MOVED_TO|IN_DELETE|IN_MOVED_FROM);
-        if (wdSys < 0) wdSys = inotify_add_watch(ifd,"/data/system",IN_MOVED_TO|IN_CLOSE_WRITE|IN_CREATE);
-        if (wdApp < 0) wdApp = inotify_add_watch(ifd,"/data/app",IN_CREATE|IN_MOVED_TO|IN_DELETE|IN_MOVED_FROM);
-        if (wdUser < 0) wdUser = inotify_add_watch(ifd,"/data/user",IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM);
-        if (wdUserDe < 0) wdUserDe = inotify_add_watch(ifd,"/data/user_de",IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM);
-        if (wdProf < 0) wdProf = inotify_add_watch(ifd,"/data/misc/profiles/cur",IN_CREATE|IN_DELETE|IN_MOVED_TO|IN_MOVED_FROM);
+        refreshAllAuxWatches();
         const auto root = findActiveHmaDir();
         const auto next = root.empty() ? std::string() : root+"/uid_scope";
         if (scope != next) {
@@ -2145,21 +2436,55 @@ int runDaemon(uint8_t fallback, const std::string& config) {
                         auxMaxWaitAt = 0;
                         request=rescan=true;
                     }
-                } else if (e->wd==wdSys) {
-                    if (e->mask & IN_IGNORED) { wdSys=-1; scheduleAuxDebounce(); }
-                    else if (name=="packages.list") { scheduleAuxDebounce(); }
-                } else if (e->wd==wdApp) {
-                    if (e->mask & IN_IGNORED) { wdApp=-1; scheduleAuxDebounce(); }
-                    else { scheduleAuxDebounce(); }
-                } else if (e->wd==wdUser || e->wd==wdUserDe || e->wd==wdProf) {
+                } else if (e->wd==wdData.wd) {
                     if (e->mask & IN_IGNORED) {
-                        if (e->wd==wdUser) wdUser=-1;
-                        if (e->wd==wdUserDe) wdUserDe=-1;
-                        if (e->wd==wdProf) wdProf=-1;
+                        wdData={};
                         scheduleAuxDebounce();
-                    } else if (isAllDigits(name)) {
+                    } else if (name=="user" || name=="user_de" || name=="data" || name=="app" || name=="system") {
+                        refreshAllAuxWatches();
+                        scheduleAuxDebounce();
+                    } else if (name.empty() && (e->mask & IN_ATTRIB)) {
+                        refreshAllAuxWatches();
                         scheduleAuxDebounce();
                     }
+                } else if (e->wd==wdSys.wd) {
+                    if (e->mask & (IN_IGNORED|IN_DELETE_SELF|IN_MOVE_SELF)) {
+                        if (!(e->mask & IN_IGNORED)) inotify_rm_watch(ifd, wdSys.wd);
+                        wdSys={};
+                        refreshAllAuxWatches();
+                        scheduleAuxDebounce();
+                    } else if (name=="packages.list" || (name.empty() && (e->mask & IN_ATTRIB))) {
+                        scheduleAuxDebounce();
+                    }
+                } else if (e->wd==wdApp.wd) {
+                    if (e->mask & (IN_IGNORED|IN_DELETE_SELF|IN_MOVE_SELF)) {
+                        if (!(e->mask & IN_IGNORED)) inotify_rm_watch(ifd, wdApp.wd);
+                        wdApp={};
+                        refreshAllAuxWatches();
+                        scheduleAuxDebounce();
+                    } else {
+                        scheduleAuxDebounce();
+                    }
+                } else if (e->wd==wdUser.wd || e->wd==wdUserDe.wd || e->wd==wdProf.wd) {
+                    if (e->mask & (IN_IGNORED|IN_DELETE_SELF|IN_MOVE_SELF)) {
+                        if (!(e->mask & IN_IGNORED)) inotify_rm_watch(ifd, e->wd);
+                        if (e->wd==wdUser.wd) wdUser={};
+                        if (e->wd==wdUserDe.wd) wdUserDe={};
+                        if (e->wd==wdProf.wd) wdProf={};
+                        refreshAllAuxWatches();
+                        scheduleAuxDebounce();
+                    } else if ((name.empty() && (e->mask & IN_ATTRIB)) || isAllDigits(name)) {
+                        refreshAllAuxWatches();
+                        scheduleAuxDebounce();
+                    }
+                } else if (auto sit = dataWdToPath.find(e->wd); sit != dataWdToPath.end()) {
+                    if (e->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) {
+                        if (!(e->mask & IN_IGNORED)) inotify_rm_watch(ifd, e->wd);
+                        dataPathToWd.erase(sit->second);
+                        dataWdToPath.erase(sit);
+                        refreshDataSubWatches();
+                    }
+                    scheduleAuxDebounce();
                 } else if (e->wd==misc) {
                     if (e->mask & IN_IGNORED) { misc=-1; rescan=true; }
                     else if (e->len && isConfigDirName(e->name)) rescan=true;

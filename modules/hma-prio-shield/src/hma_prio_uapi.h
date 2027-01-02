@@ -35,6 +35,9 @@
 #define HMA_DIR_DETAIL_MAX      192U
 #define HMA_DEGRADE_REASON_MAX  192U
 #define HMA_MAX_DIR_USERS       64U
+#define HMA_MAX_DIRSTAT_PARENTS 256U
+#define HMA_MAX_DIRSTAT_BLOB    49152U
+#define HMA_MAX_DIRSTAT_TOTAL_ENTRIES 65536U
 
 /* Wire record for APK/lib inode -> owning app_id (0..9999) */
 struct hma_apk_wire {
@@ -48,6 +51,18 @@ struct hma_apk_del_wire {
 	__u32 dev;
 	__u32 reserved;
 	__u64 ino;
+};
+
+/* Sparse per-parent directory subdir counts by app_id (exact st_nlink guard) */
+struct hma_dirstat_parent_hdr {
+	__u32 dev;   /* stat() st_dev encoding matching hma_encode_dev() */
+	__u32 count; /* number of immediately following struct hma_dirstat_entry items */
+	__u64 ino;   /* parent directory inode number */
+};
+
+struct hma_dirstat_entry {
+	__u16 app_id;    /* 0..9999 */
+	__u16 dir_count; /* >0: top-level subdirs under this parent owned by app_id */
 };
 
 /* Hook bitmask reported in status (bits 0..3 remain 0xf for HMA-OSS ACK compatibility) */
@@ -154,6 +169,8 @@ enum hma_prio_attr {
 	HMA_PRIO_ATTR_APK_DIR_COUNT, /* u32: actual distinct APK install dirs tracked under /data/app */
 	HMA_PRIO_ATTR_DATA_DIR_COUNT,/* u32: actual distinct app data dirs tracked under /data/{data,user,user_de} */
 	HMA_PRIO_ATTR_USER_IDS,      /* binary: optional array of u32 Android user IDs from userspace */
+	HMA_PRIO_ATTR_APK_DIR_STATS, /* binary: packed hma_dirstat_parent_hdr + hma_dirstat_entry[] for /data/app */
+	HMA_PRIO_ATTR_DATA_DIR_STATS,/* binary: packed hma_dirstat_parent_hdr + hma_dirstat_entry[] per data parent */
 	__HMA_PRIO_ATTR_MAX,
 };
 #define HMA_PRIO_ATTR_MAX (__HMA_PRIO_ATTR_MAX - 1)

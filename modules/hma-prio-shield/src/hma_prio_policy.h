@@ -170,6 +170,84 @@ hma_policy_caller_hidden_count(const struct hma_policy_table *tbl, u32 caller_ui
 	return 0;
 }
 
+/* Per-parent exact directory count map keyed by parent (dev, ino) */
+struct hma_dirstat_parent {
+	u64 ino;
+	u32 dev;
+	u32 count;
+	u32 offset;
+};
+
+struct hma_dirstat_map {
+	u32 parent_count;
+	u32 entry_count;
+	struct hma_dirstat_parent *parents;
+	struct hma_dirstat_entry *entries;
+};
+
+void hma_dirstat_free(struct hma_dirstat_map *map);
+int hma_dirstat_clone(struct hma_dirstat_map *dst, const struct hma_dirstat_map *src);
+int hma_dirstat_append_blob(struct hma_dirstat_map *map, const u8 *blob, u32 blob_len);
+
+/*
+ * Return exact hidden subdirectory count for caller under a specific parent
+ * directory (dev, ino). Handles both per-user/per-parent isolation and
+ * sharedUserId (multiple package dirs owning the same app_id).
+ */
+static __always_inline u32
+hma_policy_caller_hidden_dirstat(const struct hma_policy_table *tbl,
+				 u32 caller_uid, const struct hma_dirstat_map *map,
+				 u32 dev, u64 ino)
+{
+	u32 caller_user, caller_app_raw, i, count = 0;
+	const struct hma_user_index *uidx;
+	const struct hma_dirstat_parent *p = NULL;
+	const u64 *bits;
+	u16 slot;
+
+	if (unlikely(!tbl || !tbl->caller_count || !map || !map->parent_count ||
+		     !map->parents || !map->entries || caller_uid > 0x7FFFFFFFU))
+		return 0;
+
+	for (i = 0; i < map->parent_count; ++i) {
+		if (map->parents[i].dev == dev && map->parents[i].ino == ino) {
+			p = &map->parents[i];
+			break;
+		}
+	}
+	if (!p || !p->count)
+		return 0;
+
+	if (likely(caller_uid < HMA_USER_RANGE)) {
+		caller_user = 0;
+		caller_app_raw = caller_uid;
+		uidx = &tbl->user0;
+	} else {
+		caller_user = caller_uid / HMA_USER_RANGE;
+		caller_app_raw = caller_uid % HMA_USER_RANGE;
+		uidx = hma_policy_user_index(tbl, caller_user);
+		if (!uidx)
+			return 0;
+	}
+
+	if (likely(caller_app_raw >= HMA_FIRST_APP_ID &&
+		   caller_app_raw < HMA_FIRST_APP_ID + HMA_APP_ID_COUNT)) {
+		slot = uidx->slots[caller_app_raw - HMA_FIRST_APP_ID];
+		if (slot == HMA_INVALID_SLOT)
+			return 0;
+		bits = tbl->rows[slot].bits;
+		for (i = 0; i < p->count; ++i) {
+			const struct hma_dirstat_entry *e = &map->entries[p->offset + i];
+
+			if (e->app_id < HMA_APP_ID_COUNT &&
+			    (bits[e->app_id >> 6] & (1ULL << (e->app_id & 63U))))
+				count += e->dir_count;
+		}
+		return count;
+	}
+	return 0;
+}
+
 /*
  * Always-inlined O(1) lock-free lookup on the syscall hot path.
  * User 0 path executes zero divisions, zero cross-TU calls, and zero extra
@@ -267,6 +345,7 @@ struct hma_pkg_table {
 	struct rcu_head rcu;
 	u32 count;
 	u32 data_dir_count;
+	struct hma_dirstat_map dir_stats;
 	u32 mask;       /* power-of-2 slots - 1 */
 	u32 str_used;
 	u32 str_cap;
@@ -290,6 +369,7 @@ struct hma_apk_table {
 	struct rcu_head rcu;
 	u32 count;
 	u32 dir_count;
+	struct hma_dirstat_map dir_stats;
 	u32 mask; /* power-of-2 slots - 1 */
 	struct hma_apk_entry entries[];
 };

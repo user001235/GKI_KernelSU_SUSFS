@@ -25,11 +25,14 @@ struct rcu_head { int unused; };
 #define GFP_KERNEL 0
 #define unlikely(x) (x)
 #define HMA_INVALID_SLOT 0xFFFFU
+#define HMA_BITMAP_WORDS ((HMA_APP_ID_COUNT + 63U) / 64U)
 static inline void *kvzalloc(size_t n, int f) { (void)f; return calloc(1, n); }
 static inline void kvfree(void *p) { free(p); }
 #define struct_size(p, member, n) (sizeof(*(p)) + (size_t)(n) * sizeof((p)->member[0]))
 struct hma_apk_entry { u64 ino; u32 dev; u32 app_id; };
-struct hma_apk_table { struct rcu_head rcu; u32 count; u32 mask; struct hma_apk_entry entries[]; };
+struct hma_dirstat_parent { u64 ino; u32 dev; u32 count; u32 offset; };
+struct hma_dirstat_map { u32 parent_count; u32 entry_count; struct hma_dirstat_parent *parents; struct hma_dirstat_entry *entries; };
+struct hma_apk_table { struct rcu_head rcu; u32 count; u32 dir_count; struct hma_dirstat_map dir_stats; u32 mask; struct hma_apk_entry entries[]; };
 static u32 hma_pow2_slots(u32 capacity, u32 min_slots, u32 max_slots) {
     u32 slots = min_slots;
     while (slots < capacity * 2U && slots < max_slots) slots <<= 1;
@@ -183,6 +186,7 @@ struct genl_family { int unused; };
 #define IOPRIO_WHO_USER 3
 #define HMA_GEN_STR_MAX 64U
 #define HMA_INVALID_SLOT 0xFFFFU
+#define HMA_BITMAP_WORDS ((HMA_APP_ID_COUNT + 63U) / 64U)
 #define NLA_U32 1
 #define NLA_U8 2
 #define NLA_BINARY 3
@@ -220,8 +224,46 @@ static size_t strscpy(char *dst, const char *src, size_t size) {
     memcpy(dst, src, n); dst[n] = '\0'; return n;
 }
 struct hma_policy_table { struct rcu_head rcu; u32 capacity, caller_count; u8 isolated_mode; u64 total_pairs; char generation[HMA_GEN_STR_MAX]; };
-struct hma_pkg_table { struct rcu_head rcu; u32 count; u32 data_dir_count; char last_name[64]; u32 last_app_id; };
-struct hma_apk_table { struct rcu_head rcu; u32 count; u32 dir_count; };
+struct hma_dirstat_parent { u64 ino; u32 dev; u32 count; u32 offset; };
+struct hma_dirstat_map { u32 parent_count; u32 entry_count; struct hma_dirstat_parent *parents; struct hma_dirstat_entry *entries; };
+struct hma_pkg_table { struct rcu_head rcu; u32 count; u32 data_dir_count; struct hma_dirstat_map dir_stats; char last_name[64]; u32 last_app_id; };
+struct hma_apk_table { struct rcu_head rcu; u32 count; u32 dir_count; struct hma_dirstat_map dir_stats; };
+static void hma_dirstat_free(struct hma_dirstat_map *m) { free(m->parents); free(m->entries); memset(m, 0, sizeof(*m)); }
+static int hma_dirstat_clone(struct hma_dirstat_map *dst, const struct hma_dirstat_map *src) {
+    memset(dst, 0, sizeof(*dst));
+    if (!src || !src->parent_count) return 0;
+    dst->parents = calloc(src->parent_count, sizeof(*dst->parents));
+    memcpy(dst->parents, src->parents, src->parent_count * sizeof(*dst->parents));
+    dst->parent_count = src->parent_count;
+    if (src->entry_count) {
+        dst->entries = calloc(src->entry_count, sizeof(*dst->entries));
+        memcpy(dst->entries, src->entries, src->entry_count * sizeof(*dst->entries));
+        dst->entry_count = src->entry_count;
+    }
+    return 0;
+}
+static int hma_dirstat_append_blob(struct hma_dirstat_map *m, const u8 *blob, u32 len) {
+    u32 off = 0;
+    while (off < len) {
+        struct hma_dirstat_parent_hdr hdr;
+        if (len - off < sizeof(hdr)) return -EINVAL;
+        memcpy(&hdr, blob + off, sizeof(hdr)); off += sizeof(hdr);
+        if (hdr.ino == 0 || hdr.count > (len - off) / sizeof(struct hma_dirstat_entry)) return -EINVAL;
+        m->parents = realloc(m->parents, (m->parent_count + 1) * sizeof(*m->parents));
+        m->parents[m->parent_count].dev = hdr.dev;
+        m->parents[m->parent_count].ino = hdr.ino;
+        m->parents[m->parent_count].count = hdr.count;
+        m->parents[m->parent_count].offset = m->entry_count;
+        m->parent_count++;
+        if (hdr.count) {
+            m->entries = realloc(m->entries, (m->entry_count + hdr.count) * sizeof(*m->entries));
+            memcpy(m->entries + m->entry_count, blob + off, hdr.count * sizeof(*m->entries));
+            m->entry_count += hdr.count;
+            off += hdr.count * sizeof(*m->entries);
+        }
+    }
+    return 0;
+}
 struct hma_dir_refresh_report { u32 added, pruned, errors, total; u32 cats[HMA_DIR_CAT_COUNT]; char detail[HMA_DIR_DETAIL_MAX]; };
 static struct hma_policy_table *hma_policy_alloc(u32 cap, const char *g, u8 m) {
     struct hma_policy_table *t = calloc(1, sizeof(*t)); t->capacity = cap; t->isolated_mode = m; strscpy(t->generation, g, sizeof(t->generation)); return t;
@@ -235,7 +277,7 @@ static u32 hma_policy_caller_hidden_count(const struct hma_policy_table *t, u32 
 static bool hma_policy_is_hidden(const struct hma_policy_table *t, u32 c, u32 tg) { (void)c; return t && tg == 10002; }
 static bool hma_policy_is_hidden_app(const struct hma_policy_table *t, u32 c, u32 a) { (void)c; return t && a == 2; }
 static struct hma_pkg_table *hma_pkg_table_alloc(u32 cap) { (void)cap; return calloc(1, sizeof(struct hma_pkg_table)); }
-static void hma_pkg_table_free(struct hma_pkg_table *t) { free(t); }
+static void hma_pkg_table_free(struct hma_pkg_table *t) { if (t) hma_dirstat_free(&t->dir_stats); free(t); }
 static int hma_pkg_table_add(struct hma_pkg_table *t, const char *n, u16 l, u32 a) {
     t->count++; if (l < sizeof(t->last_name)) { memcpy(t->last_name, n, l); t->last_name[l] = 0; } t->last_app_id = a; return 0;
 }
@@ -244,7 +286,7 @@ static bool hma_pkg_table_lookup(const struct hma_pkg_table *t, const char *n, u
     return false;
 }
 static struct hma_apk_table *hma_apk_table_alloc(u32 cap) { (void)cap; return calloc(1, sizeof(struct hma_apk_table)); }
-static void hma_apk_table_free(struct hma_apk_table *t) { free(t); }
+static void hma_apk_table_free(struct hma_apk_table *t) { if (t) hma_dirstat_free(&t->dir_stats); free(t); }
 static int hma_apk_table_add(struct hma_apk_table *t, u32 d, u64 i, u32 a) { (void)d; (void)i; (void)a; t->count++; return 0; }
 static struct hma_apk_table *hma_apk_table_clone_patch(const struct hma_apk_table *b, const struct hma_apk_del_wire *d, u32 dc, const struct hma_apk_wire *a, u32 ac, int *e) {
     (void)d; (void)a; struct hma_apk_table *n = calloc(1, sizeof(*n)); n->count = (b ? b->count : 0) + ac - (dc ? 1 : 0); if (e) *e = 0; return n;
@@ -320,6 +362,34 @@ int main(void) {
     assert(g_last_reply.last_query_result == HMA_QUERY_HIDDEN);
 
     /* Cleanup */
+    /* 4. Metadata-only cmd_apk_patch (adds=0, dels=0) updates dir_count & dir_stats */
+    {
+        struct genl_info ainfo = {0};
+        struct nlattr a_dc = { .u32val = 3 };
+        struct nlattr a_ds = {0};
+        struct hma_dirstat_parent_hdr ph = { .dev = 7, .count = 1, .ino = 555 };
+        struct hma_dirstat_entry pe = { .app_id = 42, .dir_count = 2 };
+        memcpy(a_ds.buf, &ph, sizeof(ph));
+        memcpy(a_ds.buf + sizeof(ph), &pe, sizeof(pe));
+        a_ds.len = sizeof(ph) + sizeof(pe);
+        ainfo.attrs[HMA_PRIO_ATTR_APK_DIR_COUNT] = &a_dc;
+        ainfo.attrs[HMA_PRIO_ATTR_APK_DIR_STATS] = &a_ds;
+        assert(cmd_apk_patch(NULL, &ainfo) == 0);
+        assert(g_active_apks != NULL && g_active_apks->dir_count == 3);
+        assert(g_active_apks->dir_stats.parent_count == 1);
+        assert(g_active_apks->dir_stats.entries[0].app_id == 42 &&
+               g_active_apks->dir_stats.entries[0].dir_count == 2);
+
+        /* Explicit 0-byte dir_stats clears dir_stats rather than keeping stale entries */
+        struct nlattr a_dc0 = { .u32val = 0 };
+        struct nlattr a_ds0 = { .len = 0 };
+        ainfo.attrs[HMA_PRIO_ATTR_APK_DIR_COUNT] = &a_dc0;
+        ainfo.attrs[HMA_PRIO_ATTR_APK_DIR_STATS] = &a_ds0;
+        assert(cmd_apk_patch(NULL, &ainfo) == 0);
+        assert(g_active_apks != NULL && g_active_apks->dir_count == 0);
+        assert(g_active_apks->dir_stats.parent_count == 0);
+    }
+
     assert(cmd_clear(NULL, &info) == 0);
     return 0;
 }
@@ -339,3 +409,146 @@ with tempfile.TemporaryDirectory() as td:
     )
     sp.run([str(d / "kmain_check")], check=True)
     print("PASS hma_prio_main.c control-plane compile, joint-tx, cmd_status & cmd_query (ASan/UBSan)")
+
+
+# 4. Real dirstat map + multi-user isolation + sharedUserId exact counts + metadata-only apk_patch (ASan/UBSan)
+dirstat_start = policy_c.index("/* --- Per-parent exact directory subdir count map (for st_nlink guard) --- */")
+dirstat_end = policy_c.index("/* --- Package Name -> AppID hash table --- */")
+dirstat_section = policy_c[dirstat_start:dirstat_end]
+
+polh_src = (src / "src/hma_prio_policy.h").read_text()
+hidden_ds_start = polh_src.index("static __always_inline u32\nhma_policy_caller_hidden_dirstat")
+hidden_ds_end = polh_src.index("/*\n * Always-inlined O(1) lock-free lookup")
+hidden_ds_section = polh_src[hidden_ds_start:hidden_ds_end]
+
+dirstat_test_c = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "hma_prio_uapi.h"
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+struct rcu_head { int unused; };
+#define GFP_KERNEL 0
+#define likely(x) (x)
+#define unlikely(x) (x)
+#ifndef __always_inline
+#define __always_inline inline
+#endif
+#define HMA_BITMAP_WORDS ((HMA_APP_ID_COUNT + 63U) / 64U)
+#define HMA_INVALID_SLOT 0xFFFFU
+#define HMA_GEN_STR_MAX 64U
+static inline void *kvzalloc(size_t n, int f) { (void)f; return calloc(1, n); }
+static inline void kvfree(void *p) { free(p); }
+struct hma_caller_row { u32 caller_uid; u32 hidden_count; u64 bits[HMA_BITMAP_WORDS]; };
+struct hma_user_index { u32 user_id; u32 has_isolated_union; u16 slots[HMA_APP_ID_COUNT]; u64 isolated_union_bits[HMA_BITMAP_WORDS]; };
+struct hma_policy_table {
+    struct rcu_head rcu; u32 capacity; u32 caller_count; u32 extra_user_count;
+    u8 isolated_mode; u64 total_pairs; char generation[HMA_GEN_STR_MAX];
+    struct hma_user_index user0; struct hma_user_index *extra_users[HMA_MAX_EXTRA_USERS];
+    struct hma_caller_row rows[4];
+};
+static inline const struct hma_user_index *hma_policy_user_index(const struct hma_policy_table *tbl, u32 user_id) {
+    if (user_id == 0) return &tbl->user0;
+    for (u32 i = 0; i < tbl->extra_user_count; ++i)
+        if (tbl->extra_users[i]->user_id == user_id) return tbl->extra_users[i];
+    return NULL;
+}
+struct hma_dirstat_parent { u64 ino; u32 dev; u32 count; u32 offset; };
+struct hma_dirstat_map { u32 parent_count; u32 entry_count; struct hma_dirstat_parent *parents; struct hma_dirstat_entry *entries; };
+""" + dirstat_section + hidden_ds_section + r"""
+static void set_bit_u64(u64 *bits, u32 app_id) { bits[app_id >> 6] |= (1ULL << (app_id & 63U)); }
+
+int main(void) {
+    struct hma_policy_table *pol = calloc(1, sizeof(*pol));
+    struct hma_user_index *u999 = calloc(1, sizeof(*u999));
+    for (u32 i = 0; i < HMA_APP_ID_COUNT; ++i) {
+        pol->user0.slots[i] = HMA_INVALID_SLOT;
+        u999->slots[i] = HMA_INVALID_SLOT;
+    }
+    pol->caller_count = 2;
+    pol->extra_user_count = 1;
+    pol->extra_users[0] = u999;
+    u999->user_id = 999;
+
+    /* Caller 10001 (user 0) hides app_id 10, 20 (sharedUserId), 30 */
+    pol->user0.slots[1] = 0;
+    pol->rows[0].caller_uid = 10001;
+    set_bit_u64(pol->rows[0].bits, 10);
+    set_bit_u64(pol->rows[0].bits, 20);
+    set_bit_u64(pol->rows[0].bits, 30);
+
+    /* Caller 99910001 (user 999) hides app_id 10, 20, 30 */
+    u999->slots[1] = 1;
+    pol->rows[1].caller_uid = 99910001;
+    set_bit_u64(pol->rows[1].bits, 10);
+    set_bit_u64(pol->rows[1].bits, 20);
+    set_bit_u64(pol->rows[1].bits, 30);
+
+    /* Build two distinct parent blobs:
+     *   /data/user/0   (dev=1, ino=1000): app 10 -> 1 dir, app 20 -> 3 dirs (sharedUserId), app 30 -> 1 dir, app 40 -> 2 dirs (visible)
+     *   /data/user/999 (dev=1, ino=2000): app 20 -> 1 dir only!
+     */
+    u8 blob1[sizeof(struct hma_dirstat_parent_hdr) + 4 * sizeof(struct hma_dirstat_entry)];
+    struct hma_dirstat_parent_hdr h0 = { .dev = 1, .count = 4, .ino = 1000 };
+    struct hma_dirstat_entry e0[4] = {
+        { .app_id = 10, .dir_count = 1 },
+        { .app_id = 20, .dir_count = 3 },
+        { .app_id = 30, .dir_count = 1 },
+        { .app_id = 40, .dir_count = 2 },
+    };
+    memcpy(blob1, &h0, sizeof(h0));
+    memcpy(blob1 + sizeof(h0), e0, sizeof(e0));
+
+    u8 blob2[sizeof(struct hma_dirstat_parent_hdr) + 1 * sizeof(struct hma_dirstat_entry)];
+    struct hma_dirstat_parent_hdr h999 = { .dev = 1, .count = 1, .ino = 2000 };
+    struct hma_dirstat_entry e999[1] = { { .app_id = 20, .dir_count = 1 } };
+    memcpy(blob2, &h999, sizeof(h999));
+    memcpy(blob2 + sizeof(h999), e999, sizeof(e999));
+
+    struct hma_dirstat_map map = {0};
+    assert(hma_dirstat_append_blob(&map, blob1, sizeof(blob1)) == 0);
+    assert(hma_dirstat_append_blob(&map, blob2, sizeof(blob2)) == 0);
+    /* Duplicate parent must be rejected */
+    assert(hma_dirstat_append_blob(&map, blob2, sizeof(blob2)) == -EINVAL);
+
+    /* User 0 on /data/user/0: 1 + 3 + 1 = 5 (sharedUserId counted accurately, app 40 not hidden) */
+    assert(hma_policy_caller_hidden_dirstat(pol, 10001, &map, 1, 1000) == 5);
+    /* User 999 on /data/user/999: ONLY 1 (no cross-user bleed from user 0!) */
+    assert(hma_policy_caller_hidden_dirstat(pol, 99910001, &map, 1, 2000) == 1);
+    /* Unscanned parent dir returns 0 (never oversubtracts) */
+    assert(hma_policy_caller_hidden_dirstat(pol, 10001, &map, 1, 9999) == 0);
+
+    /* Clone preserves exact stats */
+    struct hma_dirstat_map cloned = {0};
+    assert(hma_dirstat_clone(&cloned, &map) == 0);
+    assert(hma_policy_caller_hidden_dirstat(pol, 10001, &cloned, 1, 1000) == 5);
+    assert(hma_policy_caller_hidden_dirstat(pol, 99910001, &cloned, 1, 2000) == 1);
+
+    hma_dirstat_free(&cloned);
+    hma_dirstat_free(&map);
+    free(u999);
+    free(pol);
+    return 0;
+}
+"""
+
+with tempfile.TemporaryDirectory() as td:
+    d = Path(td)
+    (d / "dirstat_test.c").write_text(dirstat_test_c)
+    sp.run(
+        [
+            "gcc", "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
+            "-fsanitize=address,undefined", "-no-pie",
+            "-I" + str(src / "src"),
+            str(d / "dirstat_test.c"), "-o", str(d / "dirstat_test"),
+        ],
+        check=True,
+    )
+    sp.run([str(d / "dirstat_test")], check=True)
+    print("PASS hma_dirstat multi-user + sharedUserId exact counts (ASan/UBSan)")

@@ -695,20 +695,36 @@ static u64 hma_stat_scale_u64(u64 value, u64 visible, u64 entries)
 	return div_u64(value * visible + entries / 2ULL, entries);
 }
 
-static void hma_stat_adjust(struct kstat *stat)
+static void hma_stat_adjust(struct inode *inode, struct kstat *stat, u8 kind)
 {
 	const struct hma_policy_table *tbl;
-	u32 caller, hidden, entries, visible;
+	const struct hma_apk_table *apks;
+	const struct hma_pkg_table *pkgs;
+	u32 caller, hidden = 0, entries, visible, dev;
+	u64 ino;
 
-	if (stat->nlink <= 2)
+	if (!inode || !inode->i_sb || stat->nlink <= 2)
 		return;
 	caller = hma_current_effective_uid();
 	if (caller < HMA_FIRST_APP_ID)
 		return;
 
+	dev = hma_encode_dev(inode->i_sb->s_dev);
+	ino = (u64)inode->i_ino;
+
 	rcu_read_lock();
 	tbl = rcu_dereference(g_active_policy);
-	hidden = hma_policy_caller_hidden_count(tbl, caller);
+	if (kind == HMA_PARENT_STAT_ONLY) {
+		apks = rcu_dereference(g_active_apks);
+		if (apks)
+			hidden = hma_policy_caller_hidden_dirstat(tbl, caller,
+								  &apks->dir_stats, dev, ino);
+	} else {
+		pkgs = rcu_dereference(g_active_pkgs);
+		if (pkgs)
+			hidden = hma_policy_caller_hidden_dirstat(tbl, caller,
+								  &pkgs->dir_stats, dev, ino);
+	}
 	rcu_read_unlock();
 
 	if (!hidden)
@@ -750,22 +766,29 @@ static int hma_parent_getattr(struct mnt_idmap *idmap, const struct path *path,
 	struct inode *inode = (path && path->dentry) ? d_inode(path->dentry) : NULL;
 	const struct inode_operations *cur_iop;
 	const struct inode_operations *orig_iop = NULL;
+	u8 kind = HMA_PARENT_DATA_DIR;
+	bool wrapped = false;
 	int ret;
 
 	atomic_inc(&g_getattr_inflight);
 	cur_iop = inode ? READ_ONCE(inode->i_op) : NULL;
 	if (cur_iop) {
-		if (cur_iop->getattr == hma_parent_getattr)
-			orig_iop = container_of(cur_iop, struct hma_iop_wrapper, ops)->orig_iop;
-		else
+		if (cur_iop->getattr == hma_parent_getattr) {
+			const struct hma_iop_wrapper *w =
+				container_of(cur_iop, struct hma_iop_wrapper, ops);
+			orig_iop = w->orig_iop;
+			kind = w->kind;
+			wrapped = true;
+		} else {
 			orig_iop = cur_iop;
+		}
 	}
 	if (!orig_iop || !orig_iop->getattr) {
 		ret = -EOPNOTSUPP;
 	} else {
 		ret = orig_iop->getattr(idmap, path, stat, request_mask, flags);
-		if (ret == 0)
-			hma_stat_adjust(stat);
+		if (ret == 0 && wrapped)
+			hma_stat_adjust(inode, stat, kind);
 	}
 	if (atomic_dec_and_test(&g_getattr_inflight))
 		wake_up(&g_getattr_wq);

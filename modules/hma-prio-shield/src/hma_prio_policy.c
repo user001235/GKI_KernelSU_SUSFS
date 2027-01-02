@@ -180,6 +180,172 @@ void hma_policy_finalize(struct hma_policy_table *tbl)
 	}
 }
 
+/* --- Per-parent exact directory subdir count map (for st_nlink guard) --- */
+
+void hma_dirstat_free(struct hma_dirstat_map *map)
+{
+	if (!map)
+		return;
+	kvfree(map->parents);
+	kvfree(map->entries);
+	map->parents = NULL;
+	map->entries = NULL;
+	map->parent_count = 0;
+	map->entry_count = 0;
+}
+
+int hma_dirstat_clone(struct hma_dirstat_map *dst, const struct hma_dirstat_map *src)
+{
+	if (!dst)
+		return -EINVAL;
+	dst->parents = NULL;
+	dst->entries = NULL;
+	dst->parent_count = 0;
+	dst->entry_count = 0;
+	if (!src || !src->parent_count)
+		return 0;
+
+	dst->parents = kvzalloc((size_t)src->parent_count * sizeof(*dst->parents), GFP_KERNEL);
+	if (!dst->parents)
+		return -ENOMEM;
+	memcpy(dst->parents, src->parents, (size_t)src->parent_count * sizeof(*dst->parents));
+	dst->parent_count = src->parent_count;
+
+	if (src->entry_count) {
+		dst->entries = kvzalloc((size_t)src->entry_count * sizeof(*dst->entries), GFP_KERNEL);
+		if (!dst->entries) {
+			hma_dirstat_free(dst);
+			return -ENOMEM;
+		}
+		memcpy(dst->entries, src->entries, (size_t)src->entry_count * sizeof(*dst->entries));
+		dst->entry_count = src->entry_count;
+	}
+	return 0;
+}
+
+static bool hma_dirstat_has_parent(const struct hma_dirstat_parent *parents, u32 count,
+				   u32 dev, u64 ino)
+{
+	u32 i;
+
+	for (i = 0; i < count; ++i) {
+		if (parents[i].dev == dev && parents[i].ino == ino)
+			return true;
+	}
+	return false;
+}
+
+int hma_dirstat_append_blob(struct hma_dirstat_map *map, const u8 *blob, u32 blob_len)
+{
+	struct hma_dirstat_parent *new_parents = NULL;
+	struct hma_dirstat_entry *new_entries = NULL;
+	u32 off = 0, add_parents = 0, add_entries = 0;
+	u32 total_parents, total_entries, p_idx, e_idx;
+
+	if (!map)
+		return -EINVAL;
+	if (!blob_len)
+		return 0;
+	if (!blob)
+		return -EINVAL;
+
+	/* Pass 1: validate entire blob before mutating map */
+	while (off < blob_len) {
+		struct hma_dirstat_parent_hdr hdr;
+		u32 i, prev_app = 0;
+
+		if (blob_len - off < sizeof(hdr))
+			return -EINVAL;
+		memcpy(&hdr, blob + off, sizeof(hdr));
+		off += sizeof(hdr);
+
+		if (hdr.ino == 0 || hdr.count > HMA_APP_ID_COUNT)
+			return -EINVAL;
+		if (hdr.count > (blob_len - off) / sizeof(struct hma_dirstat_entry))
+			return -EINVAL;
+		if (add_parents >= HMA_MAX_DIRSTAT_PARENTS ||
+		    map->parent_count > HMA_MAX_DIRSTAT_PARENTS - add_parents - 1U)
+			return -ENOSPC;
+		if (hma_dirstat_has_parent(map->parents, map->parent_count, hdr.dev, hdr.ino))
+			return -EINVAL;
+		if (add_entries > HMA_MAX_DIRSTAT_TOTAL_ENTRIES - hdr.count ||
+		    map->entry_count > HMA_MAX_DIRSTAT_TOTAL_ENTRIES - add_entries - hdr.count)
+			return -ENOSPC;
+
+		for (i = 0; i < hdr.count; ++i) {
+			struct hma_dirstat_entry e;
+
+			memcpy(&e, blob + off + i * sizeof(e), sizeof(e));
+			if (e.app_id >= HMA_APP_ID_COUNT || e.dir_count == 0)
+				return -EINVAL;
+			if (i > 0 && e.app_id <= prev_app)
+				return -EINVAL;
+			prev_app = e.app_id;
+		}
+		off += hdr.count * sizeof(struct hma_dirstat_entry);
+		add_parents++;
+		add_entries += hdr.count;
+	}
+	if (!add_parents)
+		return 0;
+
+	total_parents = map->parent_count + add_parents;
+	total_entries = map->entry_count + add_entries;
+
+	new_parents = kvzalloc((size_t)total_parents * sizeof(*new_parents), GFP_KERNEL);
+	if (!new_parents)
+		return -ENOMEM;
+	if (total_entries) {
+		new_entries = kvzalloc((size_t)total_entries * sizeof(*new_entries), GFP_KERNEL);
+		if (!new_entries) {
+			kvfree(new_parents);
+			return -ENOMEM;
+		}
+	}
+
+	if (map->parent_count)
+		memcpy(new_parents, map->parents,
+		       (size_t)map->parent_count * sizeof(*new_parents));
+	if (map->entry_count)
+		memcpy(new_entries, map->entries,
+		       (size_t)map->entry_count * sizeof(*new_entries));
+
+	/* Pass 2: populate and reject intra-blob duplicate parents */
+	off = 0;
+	p_idx = map->parent_count;
+	e_idx = map->entry_count;
+	while (off < blob_len) {
+		struct hma_dirstat_parent_hdr hdr;
+
+		memcpy(&hdr, blob + off, sizeof(hdr));
+		off += sizeof(hdr);
+		if (hma_dirstat_has_parent(new_parents, p_idx, hdr.dev, hdr.ino)) {
+			kvfree(new_parents);
+			kvfree(new_entries);
+			return -EINVAL;
+		}
+		new_parents[p_idx].dev = hdr.dev;
+		new_parents[p_idx].ino = hdr.ino;
+		new_parents[p_idx].count = hdr.count;
+		new_parents[p_idx].offset = e_idx;
+		p_idx++;
+		if (hdr.count) {
+			memcpy(new_entries + e_idx, blob + off,
+			       (size_t)hdr.count * sizeof(*new_entries));
+			e_idx += hdr.count;
+			off += hdr.count * sizeof(*new_entries);
+		}
+	}
+
+	kvfree(map->parents);
+	kvfree(map->entries);
+	map->parents = new_parents;
+	map->entries = new_entries;
+	map->parent_count = total_parents;
+	map->entry_count = total_entries;
+	return 0;
+}
+
 /* --- Package Name -> AppID hash table --- */
 
 static u32 hma_pow2_slots(u32 capacity, u32 min_slots, u32 max_slots)
@@ -212,11 +378,11 @@ struct hma_pkg_table *hma_pkg_table_alloc(u32 capacity)
 	if (capacity == 0 || capacity > HMA_MAX_PACKAGES)
 		capacity = HMA_MAX_PACKAGES;
 	slots = hma_pow2_slots(capacity, 64U, 32768U);
-	str_cap = capacity * 48U;
+	str_cap = capacity * HMA_PKG_NAME_MAX;
 	if (str_cap < 4096U)
 		str_cap = 4096U;
-	if (str_cap > 1024U * 1024U)
-		str_cap = 1024U * 1024U;
+	if (str_cap > HMA_MAX_PACKAGES * HMA_PKG_NAME_MAX)
+		str_cap = HMA_MAX_PACKAGES * HMA_PKG_NAME_MAX;
 
 	tbl = kvzalloc(struct_size(tbl, entries, slots), GFP_KERNEL);
 	if (!tbl)
@@ -235,6 +401,7 @@ void hma_pkg_table_free(struct hma_pkg_table *tbl)
 {
 	if (!tbl)
 		return;
+	hma_dirstat_free(&tbl->dir_stats);
 	kvfree(tbl->strings);
 	kvfree(tbl);
 }
@@ -333,6 +500,10 @@ struct hma_apk_table *hma_apk_table_alloc(u32 capacity)
 
 void hma_apk_table_free(struct hma_apk_table *tbl)
 {
+	if (!tbl)
+		return;
+	kvfree(tbl->dir_stats.parents);
+	kvfree(tbl->dir_stats.entries);
 	kvfree(tbl);
 }
 

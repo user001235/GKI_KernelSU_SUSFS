@@ -294,6 +294,10 @@ static const struct nla_policy hma_prio_nl_policy[HMA_PRIO_ATTR_MAX + 1] = {
 	[HMA_PRIO_ATTR_DATA_DIR_COUNT]= { .type = NLA_U32 },
 	[HMA_PRIO_ATTR_USER_IDS]      = { .type = NLA_BINARY,
 					  .len = HMA_MAX_DIR_USERS * sizeof(u32) },
+	[HMA_PRIO_ATTR_APK_DIR_STATS] = { .type = NLA_BINARY,
+					  .len = HMA_MAX_DIRSTAT_BLOB },
+	[HMA_PRIO_ATTR_DATA_DIR_STATS]= { .type = NLA_BINARY,
+					  .len = HMA_MAX_DIRSTAT_BLOB },
 };
 
 static struct genl_family hma_prio_genl_family;
@@ -513,6 +517,22 @@ static int cmd_pkg_begin(struct sk_buff *skb, struct genl_info *info)
 		return -ENOMEM;
 	if (info->attrs[HMA_PRIO_ATTR_DATA_DIR_COUNT])
 		next->data_dir_count = nla_get_u32(info->attrs[HMA_PRIO_ATTR_DATA_DIR_COUNT]);
+	if (info->attrs[HMA_PRIO_ATTR_DATA_DIR_STATS]) {
+		int stats_len = nla_len(info->attrs[HMA_PRIO_ATTR_DATA_DIR_STATS]);
+		int stats_rc;
+
+		if (stats_len < 0) {
+			hma_pkg_table_free(next);
+			return -EINVAL;
+		}
+		stats_rc = hma_dirstat_append_blob(&next->dir_stats,
+						   nla_data(info->attrs[HMA_PRIO_ATTR_DATA_DIR_STATS]),
+						   (u32)stats_len);
+		if (stats_rc) {
+			hma_pkg_table_free(next);
+			return stats_rc;
+		}
+	}
 
 	if (joint) {
 		int rc;
@@ -564,25 +584,37 @@ static int hma_pkg_parse_blob(struct hma_pkg_table *dst, const u8 *blob, int blo
 
 static int cmd_pkg_add(struct sk_buff *skb, struct genl_info *info)
 {
-	const u8 *blob;
-	int blob_len, rc = 0;
+	const u8 *blob = NULL, *stats_blob = NULL;
+	int blob_len = 0, stats_len = 0, rc = 0;
 	bool joint = info->attrs[HMA_PRIO_ATTR_TX_ID] != NULL;
 	u32 tx_id = joint ? nla_get_u32(info->attrs[HMA_PRIO_ATTR_TX_ID]) : 0;
 
-	if (!info->attrs[HMA_PRIO_ATTR_PKG_BLOB])
+	if (!info->attrs[HMA_PRIO_ATTR_PKG_BLOB] &&
+	    !info->attrs[HMA_PRIO_ATTR_DATA_DIR_STATS])
 		return -EINVAL;
-	blob = nla_data(info->attrs[HMA_PRIO_ATTR_PKG_BLOB]);
-	blob_len = nla_len(info->attrs[HMA_PRIO_ATTR_PKG_BLOB]);
-	if (blob_len <= 0)
-		return -EINVAL;
+	if (info->attrs[HMA_PRIO_ATTR_PKG_BLOB]) {
+		blob = nla_data(info->attrs[HMA_PRIO_ATTR_PKG_BLOB]);
+		blob_len = nla_len(info->attrs[HMA_PRIO_ATTR_PKG_BLOB]);
+		if (blob_len <= 0)
+			return -EINVAL;
+	}
+	if (info->attrs[HMA_PRIO_ATTR_DATA_DIR_STATS]) {
+		stats_blob = nla_data(info->attrs[HMA_PRIO_ATTR_DATA_DIR_STATS]);
+		stats_len = nla_len(info->attrs[HMA_PRIO_ATTR_DATA_DIR_STATS]);
+		if (stats_len < 0)
+			return -EINVAL;
+	}
 
 	if (joint) {
 		mutex_lock(&g_policy_lock);
 		rc = hma_check_staging_locked(tx_id);
 		if (!rc && (!g_joint_pkgs || g_joint_tx_id != tx_id))
 			rc = -ESTALE;
-		if (!rc)
+		if (!rc && blob_len > 0)
 			rc = hma_pkg_parse_blob(g_joint_pkgs, blob, blob_len);
+		if (!rc && stats_len > 0)
+			rc = hma_dirstat_append_blob(&g_joint_pkgs->dir_stats,
+						     stats_blob, (u32)stats_len);
 		if (rc)
 			hma_drop_staging_locked();
 		else
@@ -596,7 +628,11 @@ static int cmd_pkg_add(struct sk_buff *skb, struct genl_info *info)
 		mutex_unlock(&g_aux_lock);
 		return -ESTALE;
 	}
-	rc = hma_pkg_parse_blob(g_staging_pkgs, blob, blob_len);
+	if (blob_len > 0)
+		rc = hma_pkg_parse_blob(g_staging_pkgs, blob, blob_len);
+	if (!rc && stats_len > 0)
+		rc = hma_dirstat_append_blob(&g_staging_pkgs->dir_stats,
+					     stats_blob, (u32)stats_len);
 	if (rc) {
 		hma_pkg_table_free(g_staging_pkgs);
 		g_staging_pkgs = NULL;
@@ -640,6 +676,22 @@ static int cmd_apk_begin(struct sk_buff *skb, struct genl_info *info)
 		return -ENOMEM;
 	if (info->attrs[HMA_PRIO_ATTR_APK_DIR_COUNT])
 		next->dir_count = nla_get_u32(info->attrs[HMA_PRIO_ATTR_APK_DIR_COUNT]);
+	if (info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS]) {
+		int stats_len = nla_len(info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS]);
+		int stats_rc;
+
+		if (stats_len < 0) {
+			hma_apk_table_free(next);
+			return -EINVAL;
+		}
+		stats_rc = hma_dirstat_append_blob(&next->dir_stats,
+						   nla_data(info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS]),
+						   (u32)stats_len);
+		if (stats_rc) {
+			hma_apk_table_free(next);
+			return stats_rc;
+		}
+	}
 
 	mutex_lock(&g_aux_lock);
 	hma_apk_table_free(g_staging_apks);
@@ -758,8 +810,13 @@ static int cmd_apk_patch(struct sk_buff *skb, struct genl_info *info)
 		dels = nla_data(info->attrs[HMA_PRIO_ATTR_APK_DEL_BLOB]);
 		del_count = (u32)(len / sizeof(*dels));
 	}
-	if (!add_count && !del_count)
+	if (!add_count && !del_count &&
+	    !info->attrs[HMA_PRIO_ATTR_APK_DIR_COUNT] &&
+	    !info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS])
 		return 0;
+	if (info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS] &&
+	    nla_len(info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS]) < 0)
+		return -EINVAL;
 
 	mutex_lock(&g_aux_lock);
 	old = rcu_dereference_protected(g_active_apks, lockdep_is_held(&g_aux_lock));
@@ -772,6 +829,25 @@ static int cmd_apk_patch(struct sk_buff *skb, struct genl_info *info)
 		next->dir_count = nla_get_u32(info->attrs[HMA_PRIO_ATTR_APK_DIR_COUNT]);
 	else if (old)
 		next->dir_count = old->dir_count;
+	if (info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS]) {
+		int stats_len = nla_len(info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS]);
+
+		rc = hma_dirstat_append_blob(&next->dir_stats,
+					     nla_data(info->attrs[HMA_PRIO_ATTR_APK_DIR_STATS]),
+					     (u32)stats_len);
+		if (rc) {
+			hma_apk_table_free(next);
+			mutex_unlock(&g_aux_lock);
+			return rc;
+		}
+	} else if (old) {
+		rc = hma_dirstat_clone(&next->dir_stats, &old->dir_stats);
+		if (rc) {
+			hma_apk_table_free(next);
+			mutex_unlock(&g_aux_lock);
+			return rc;
+		}
+	}
 	rcu_assign_pointer(g_active_apks, next);
 	mutex_unlock(&g_aux_lock);
 

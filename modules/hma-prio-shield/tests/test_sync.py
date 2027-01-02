@@ -33,7 +33,7 @@ public:
         return true;
     }
     bool pushPolicyAndPackages(const std::string& gen,const std::vector<CallerRow>& rows,uint8_t mode,
-                               const std::vector<std::pair<std::string, uint32_t>>& pkgs, uint32_t=0){
+                               const std::vector<std::pair<std::string, uint32_t>>& pkgs, uint32_t=0, const std::vector<std::vector<uint8_t>>* =nullptr){
         if (rows.empty()) return clearPolicy();
         if (access("commit-fail",F_OK)==0 || access("pkg-fail",F_OK)==0) return false;
         status.enabled = true;
@@ -59,9 +59,9 @@ public:
         }
         return access(name,F_OK)!=0;
     }
-    bool pushPackages(const std::vector<std::pair<std::string, uint32_t>>&, uint32_t=0){return aux("pkg-fail");}
-    bool pushApks(const std::vector<hma_apk_wire>&, uint32_t=0){return aux("apk-fail");}
-    bool patchApks(const std::vector<hma_apk_wire>&, const std::vector<hma_apk_del_wire>&, uint32_t=0){return aux("apk-fail");}
+    bool pushPackages(const std::vector<std::pair<std::string, uint32_t>>&, uint32_t=0, const std::vector<std::vector<uint8_t>>* =nullptr){return aux("pkg-fail");}
+    bool pushApks(const std::vector<hma_apk_wire>&, uint32_t=0, const std::vector<uint8_t>* =nullptr){return aux("apk-fail");}
+    bool patchApks(const std::vector<hma_apk_wire>&, const std::vector<hma_apk_del_wire>&, uint32_t=0, const std::vector<uint8_t>* =nullptr, bool=false){return aux("apk-fail");}
     bool refreshDirs(DirRefreshReport* rep=nullptr, const std::vector<uint32_t>* =nullptr) {
         if(rep) {
             *rep={};
@@ -97,6 +97,7 @@ with tempfile.TemporaryDirectory() as tmp:
     source=source.replace('/data/misc',str(d/'misc')).replace('/dev/.hma',str(d/'.hma'))
     for name in ('/data/system','/data/app','/data/user_de','/data/user','/data/data'):
         source=source.replace(name,str(d/name[1:]))
+    source=source.replace('"/data"','"'+str(d/'data')+'"')
     (d/'host.cpp').write_text(source)
     sp.run(['g++','-Isrc','-O2','-std=c++17','-fno-exceptions','-fno-rtti','-Wall','-Wextra','-Werror',
         d/'host.cpp','-o',d/'test'],check=True,cwd=src)
@@ -107,6 +108,7 @@ with tempfile.TemporaryDirectory() as tmp:
     packages.write_text('example.test 10000 0\n')
     app=d/'data/app'
     app.mkdir()
+    (d/'data/user/0').mkdir(parents=True)
     calls=d/'aux-calls'
     hma=d/'misc/hide_my_applist'
     scope=hma/'uid_scope'
